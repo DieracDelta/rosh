@@ -74,6 +74,8 @@ pub struct DrawState {
     pub mouse_encoding_mode: u16,
     pub application_mode_cursor_keys: bool,
     pub application_keypad: bool,
+    /// The last graphic character printed (for REP). Not displayed.
+    pub last_graphic: Option<char>,
     /// DECSCUSR cursor style (0 = terminal default).
     pub cursor_style: u8,
     pub charsets: [Charset; 2],
@@ -129,6 +131,7 @@ impl DrawState {
             mouse_encoding_mode: MOUSE_ENCODING_DEFAULT,
             application_mode_cursor_keys: false,
             application_keypad: false,
+            last_graphic: None,
             cursor_style: 0,
             charsets: [Charset::Ascii; 2],
             shift_out: false,

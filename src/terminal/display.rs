@@ -29,6 +29,9 @@ pub struct Display {
     pub has_bce: bool,
     /// Emit window title changes.
     pub has_title: bool,
+    /// Hide the cursor while drawing (a real terminal shows it moving
+    /// around otherwise; an emulator fed whole updates does not need it).
+    pub hide_cursor: bool,
 }
 
 impl Display {
@@ -39,6 +42,7 @@ impl Display {
             has_ech: true,
             has_bce: true,
             has_title: true,
+            hide_cursor: false,
         }
     }
 
@@ -62,6 +66,7 @@ impl Display {
             has_ech: true,
             has_bce: bce,
             has_title: true,
+            hide_cursor: true,
         }
     }
 
@@ -83,6 +88,7 @@ impl Display {
             current_hyperlink: None,
             cursor_visible: last.ds.cursor_visible,
             width: f.width() as i64,
+            hide_cursor: self.hide_cursor,
         };
         let mut initialized = initialized;
 
@@ -382,6 +388,7 @@ impl Display {
                 frame.cursor_x = -1;
                 frame.cursor_y = -1;
             }
+            Self::write_through_gap(frame, row, y, x);
             frame.append_silent_move(y as i64, x as i64);
             frame.update_rendition(cell.renditions, false);
             frame.update_hyperlink(cell.hyperlink(), false);
@@ -430,6 +437,37 @@ impl Display {
         false
     }
 
+    /// When the cursor is a few unchanged cells to the left of `x` on row
+    /// `y`, rewriting those cells is shorter than moving over them.
+    fn write_through_gap(frame: &mut FrameState, row: &Row, y: usize, x: usize) {
+        const MAX_GAP: usize = 4;
+        let (cx, cy) = (frame.cursor_x, frame.cursor_y);
+        if cy != y as i64 || cx < 0 || cx as usize >= x || x - cx as usize > MAX_GAP {
+            return;
+        }
+        let start = cx as usize;
+        if start > 0 && row.cells[start - 1].wide {
+            return; // the cursor sits on a placeholder half
+        }
+        let gap = &row.cells[start..x];
+        let plain = gap.iter().all(|c| {
+            !c.wide
+                && c.renditions == frame.current_rendition
+                && c.hyperlink() == frame.current_hyperlink.as_ref()
+        });
+        if !plain {
+            return;
+        }
+        let mut text = String::new();
+        for c in gap {
+            c.write_grapheme(&mut text);
+        }
+        if text.len() < cuf((x - start) as i64).len() {
+            frame.out.push_str(&text);
+            frame.cursor_x = x as i64;
+        }
+    }
+
     fn can_use_erase(&self, frame: &FrameState) -> bool {
         self.has_bce
             || (frame.current_rendition == Renditions::default()
@@ -464,6 +502,22 @@ pub fn render_line(row: &Row) -> String {
     out
 }
 
+fn cup(y: i64, x: i64) -> String {
+    match (y, x) {
+        (0, 0) => "\x1b[H".into(),
+        (_, 0) => format!("\x1b[{}H", y + 1),
+        _ => format!("\x1b[{};{}H", y + 1, x + 1),
+    }
+}
+
+fn cuf(n: i64) -> String {
+    if n == 1 {
+        "\x1b[C".into()
+    } else {
+        format!("\x1b[{n}C")
+    }
+}
+
 struct FrameState {
     out: String,
     /// -1 means unknown.
@@ -473,6 +527,7 @@ struct FrameState {
     current_hyperlink: Option<Arc<Hyperlink>>,
     cursor_visible: bool,
     width: i64,
+    hide_cursor: bool,
 }
 
 impl FrameState {
@@ -484,35 +539,59 @@ impl FrameState {
         if self.cursor_x == x && self.cursor_y == y {
             return;
         }
-        if self.cursor_visible {
+        if self.cursor_visible && self.hide_cursor {
             self.out.push_str("\x1b[?25l");
             self.cursor_visible = false;
         }
         self.append_move(y, x);
     }
 
+    /// Move the cursor with the shortest sequence that does it.
     fn append_move(&mut self, y: i64, x: i64) {
         let (last_x, last_y) = (self.cursor_x, self.cursor_y);
         self.cursor_x = x;
         self.cursor_y = y;
+        let mut best = cup(y, x);
         if last_x >= 0 && last_y >= 0 && last_x < self.width {
-            // CR and LF are cheap.
-            if x == 0 && (0..5).contains(&(y - last_y)) {
-                if last_x != 0 {
-                    self.out.push('\r');
+            let mut consider = |s: String| {
+                if s.len() < best.len() {
+                    best = s;
                 }
-                self.out
-                    .extend(std::iter::repeat_n('\n', (y - last_y) as usize));
-                return;
+            };
+            let dy = y - last_y;
+            let dx = x - last_x;
+            if dy == 0 && dx < 0 && dx > -5 {
+                consider("\x08".repeat(dx.unsigned_abs() as usize));
             }
-            // So are backspaces.
-            if y == last_y && (-4..0).contains(&(x - last_x)) {
-                self.out
-                    .extend(std::iter::repeat_n('\x08', (last_x - x) as usize));
-                return;
+            if dy == 0 && dx > 0 {
+                consider(cuf(dx));
+            }
+            if dy == 0 && dx != 0 {
+                consider(if x == 0 {
+                    "\r".into()
+                } else {
+                    format!("\x1b[{}G", x + 1)
+                });
+            }
+            if (1..5).contains(&dy) {
+                // CR LF... then right: LF never scrolls here (y < height).
+                let mut s = String::new();
+                if last_x != 0 && x < last_x {
+                    s.push('\r');
+                    s.extend(std::iter::repeat_n('\n', dy as usize));
+                    if x > 0 {
+                        s.push_str(&cuf(x));
+                    }
+                } else {
+                    s.extend(std::iter::repeat_n('\n', dy as usize));
+                    if x > last_x {
+                        s.push_str(&cuf(x - last_x));
+                    }
+                }
+                consider(s);
             }
         }
-        let _ = write!(self.out, "\x1b[{};{}H", y + 1, x + 1);
+        self.out.push_str(&best);
     }
 
     fn update_rendition(&mut self, r: Renditions, force: bool) {

@@ -21,6 +21,8 @@ use crate::wire::{Reader, WireError, WireResult, Writer};
 /// Wire protocol version (4 bits). 2: truncated sequence numbers, delta
 /// state numbers, no chaff.
 pub const PROTOCOL_VERSION: u8 = 2;
+/// Id given to single-packet instructions (which carry none on the wire).
+pub const SINGLE_ID: u64 = u64::MAX;
 /// Hard cap on fragments per instruction; bounds receiver memory.
 pub const MAX_FRAGMENTS: u64 = 8192;
 /// Hard cap on decompressed instruction size (zip-bomb guard).
@@ -49,7 +51,7 @@ impl Instruction {
         let mut w = Writer::with_capacity(self.diff.len() + 16);
         let mut compressed = None;
         if self.diff.len() >= COMPRESS_THRESHOLD {
-            let c = miniz_oxide::deflate::compress_to_vec(&self.diff, 3);
+            let c = miniz_oxide::deflate::compress_to_vec(&self.diff, 6);
             if c.len() < self.diff.len() {
                 compressed = Some(c);
             }
@@ -99,27 +101,33 @@ pub struct Fragment {
 }
 
 impl Fragment {
-    /// The fragment's data runs to the end of the packet.
+    /// The fragment's data runs to the end of the packet. A whole
+    /// instruction in one packet (keystrokes, echoes) carries no id: it
+    /// needs no reassembly.
     pub fn write(&self, w: &mut Writer) {
-        w.varint(self.id)
-            .varint((self.index << 1) | u64::from(self.last))
-            .raw(&self.data);
+        let single = self.index == 0 && self.last;
+        w.varint((self.index << 2) | (u64::from(self.last) << 1) | u64::from(single));
+        if !single {
+            w.varint(self.id);
+        }
+        w.raw(&self.data);
     }
 
     /// # Errors
     /// Fails on malformed input.
     pub fn read(r: &mut Reader<'_>) -> WireResult<Self> {
-        let id = r.varint()?;
-        let idx = r.varint()?;
-        let data = std::mem::replace(r, Reader::new(&[])).rest().to_vec();
-        let index = idx >> 1;
-        if index >= MAX_FRAGMENTS {
-            return Err(WireError::Invalid("too many fragments"));
+        let v = r.varint()?;
+        let single = v & 1 == 1;
+        let id = if single { SINGLE_ID } else { r.varint()? };
+        let index = v >> 2;
+        if index >= MAX_FRAGMENTS || (single && index != 0) {
+            return Err(WireError::Invalid("bad fragment header"));
         }
+        let data = std::mem::replace(r, Reader::new(&[])).rest().to_vec();
         Ok(Self {
             id,
             index,
-            last: idx & 1 == 1,
+            last: v & 2 == 2 || single,
             data,
         })
     }
@@ -197,6 +205,10 @@ impl Assembler {
     /// Returns an error if a completed instruction fails to decode.
     pub fn add(&mut self, frag: Fragment) -> WireResult<Option<Instruction>> {
         self.clock += 1;
+        if frag.id == SINGLE_ID {
+            // Complete in itself; duplicates are caught by the transport.
+            return Instruction::decode(&frag.data).map(Some);
+        }
         if self.completed.contains(&frag.id) {
             return Ok(None); // duplicate of something we already delivered
         }

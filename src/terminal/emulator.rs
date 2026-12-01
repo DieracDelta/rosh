@@ -10,6 +10,10 @@ use super::cell::{Color, Hyperlink, char_width};
 use super::framebuffer::{Charset, Framebuffer};
 use std::sync::Arc;
 
+/// Attributes that are visible even on a space.
+const BLANK_VISIBLE: u16 =
+    super::cell::attr::INVERSE | super::cell::attr::UNDERLINE | super::cell::attr::STRIKE;
+
 /// Largest OSC string accepted (OSC 52 clipboard payloads can be big).
 pub const OSC_MAX: usize = 1 << 16;
 const TITLE_MAX: usize = 1024;
@@ -339,6 +343,9 @@ impl vte::Perform for Performer<'_> {
         let Some(width) = char_width(c) else {
             return; // unprintable
         };
+        if width > 0 {
+            self.fb.ds.last_graphic = Some(c);
+        }
         let fb = &mut *self.fb;
         match width {
             0 => {
@@ -397,7 +404,13 @@ impl vte::Perform for Performer<'_> {
                     // its right half.
                     cells[col + 1].reset(bg);
                 }
-                cells[col] = super::cell::Cell::with_char(c, rend, width == 2);
+                // A plain space is stored as a blank cell, so runs of them
+                // (padding, cleared areas) can be sent as one erase.
+                cells[col] = if c == ' ' && link.is_none() && !rend.has(BLANK_VISIBLE) {
+                    super::cell::Cell::blank(rend.bg)
+                } else {
+                    super::cell::Cell::with_char(c, rend, width == 2)
+                };
                 if link.is_some() {
                     cells[col].set_hyperlink(link);
                 }
@@ -532,15 +545,11 @@ impl vte::Perform for Performer<'_> {
             ([], 'S') => fb.scroll(p.get(0, 1).min(fb.height() as i64)),
             ([], 'T') => fb.scroll(-p.get(0, 1).min(fb.height() as i64)),
             ([], 'b') => {
-                // REP: repeat the preceding graphic character.
-                let (row, col) = (fb.ds.cursor_row(), fb.ds.cursor_col());
-                if col > 0 {
-                    let prev = fb.cell(row, col - 1).clone();
-                    if let Some(c) = prev.single_char() {
-                        let n = (p.get(0, 1) as usize).min(fb.width() * fb.height());
-                        for _ in 0..n {
-                            vte::Perform::print(self, c);
-                        }
+                // REP: repeat the last graphic character printed.
+                if let Some(c) = fb.ds.last_graphic {
+                    let n = (p.get(0, 1) as usize).min(fb.width() * fb.height());
+                    for _ in 0..n {
+                        vte::Perform::print(self, c);
                     }
                 }
             }
