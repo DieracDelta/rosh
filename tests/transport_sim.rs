@@ -84,6 +84,8 @@ struct Sim {
     received_input: Vec<u8>,
     client_addr: SocketAddr,
     server_addr: SocketAddr,
+    up_count: usize,
+    down_count: usize,
 }
 
 impl Sim {
@@ -117,6 +119,8 @@ impl Sim {
             received_input: Vec::new(),
             client_addr,
             server_addr,
+            up_count: 0,
+            down_count: 0,
         }
     }
 
@@ -130,22 +134,29 @@ impl Sim {
                 .is_ok_and(|o| o.new_state)
             {
                 let diff = self.server.take_remote_diff();
+                let mut had_input = false;
                 for ev in UserStream::parse_diff(&diff).expect("parse") {
                     match ev {
                         UserEvent::Bytes(b) => {
+                            had_input = true;
                             self.received_input.extend_from_slice(&b);
                             // The "application" echoes input.
                             let echo = self.terminal.act_user(&b);
                             self.terminal.act_host(&echo);
                         }
                         UserEvent::Resize { width, height } => {
+                            had_input = true;
                             self.terminal.resize(width.into(), height.into());
                         }
+                        UserEvent::Keepalive(ms) => self.server.set_ack_interval(ms.into()),
                         UserEvent::Channel(_) => {}
                     }
                 }
-                let n = self.server.remote_state_num();
-                self.terminal.register_input_frame(n, now);
+                // Like the real server: only input frames get echo acks.
+                if had_input {
+                    let n = self.server.remote_state_num();
+                    self.terminal.register_input_frame(n, now);
+                }
                 self.server.set_current_state(self.terminal.clone());
             }
         }
@@ -158,9 +169,11 @@ impl Sim {
             self.server.set_current_state(self.terminal.clone());
         }
         for d in self.client.tick(now) {
+            self.up_count += 1;
             self.up.send(now, d, &mut self.rng);
         }
         for d in self.server.tick(now) {
+            self.down_count += 1;
             self.down.send(now, d, &mut self.rng);
         }
     }
@@ -355,4 +368,40 @@ fn channel_events_are_delivered_reliably() {
     }
     assert_eq!(got.len(), sent.len());
     assert!(got == sent);
+}
+
+#[test]
+fn idle_heartbeats_slow_down_and_recover() {
+    let mut sim = Sim::new(80, 24, 20, 0.0, 4);
+    sim.run_until_converged(5_000);
+    let count = |sim: &mut Sim, ms: u64| {
+        let (u, d) = (sim.up_count, sim.down_count);
+        for _ in 0..ms {
+            sim.step();
+        }
+        (sim.up_count - u, sim.down_count - d)
+    };
+    let (u, d) = count(&mut sim, 60_000);
+    assert!(
+        (15..=25).contains(&u) && (15..=25).contains(&d),
+        "normal: {u} up, {d} down"
+    );
+
+    // The client goes idle and asks for 15 s heartbeats.
+    sim.client.set_ack_interval(15_000);
+    sim.client.current_state_mut().push_keepalive(15_000);
+    count(&mut sim, 5_000);
+    let (u, d) = count(&mut sim, 60_000);
+    assert!(u <= 6 && d <= 6, "idle: {u} up, {d} down");
+
+    // Activity: back to normal, and keystrokes still flow at once.
+    sim.client.set_ack_interval(3_000);
+    sim.client.current_state_mut().push_keepalive(3_000);
+    sim.client.current_state_mut().push_bytes(b"z");
+    for _ in 0..500 {
+        sim.step();
+    }
+    assert!(sim.received_input.ends_with(b"z"));
+    let (u, d) = count(&mut sim, 60_000);
+    assert!(u >= 15 && d >= 15, "active again: {u} up, {d} down");
 }

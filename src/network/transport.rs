@@ -84,6 +84,8 @@ pub struct Sender<S: SyncState> {
     shutdown_start: u64,
     /// Last ack number we put on the wire.
     last_ack_sent: u64,
+    /// Heartbeat interval when there is nothing to send.
+    ack_interval: u64,
     /// Chaff only needs an unpredictable *length* (its bytes are encrypted),
     /// so a seeded xorshift avoids two getrandom calls per packet.
     chaff_rng: u64,
@@ -114,6 +116,7 @@ impl<S: SyncState> Sender<S> {
             shutdown_tries: 0,
             shutdown_start: 0,
             last_ack_sent: 0,
+            ack_interval: ACK_INTERVAL,
             chaff_rng: {
                 let mut seed = [0u8; 8];
                 random_bytes(&mut seed);
@@ -249,7 +252,7 @@ impl<S: SyncState> Sender<S> {
                     if let Some(last) = inf.fragments.last().cloned() {
                         self.emit(&[last], now, conn, out);
                     }
-                    self.next_ack_time = now + ACK_INTERVAL;
+                    self.next_ack_time = now + self.ack_interval;
                 }
                 return;
             }
@@ -260,7 +263,7 @@ impl<S: SyncState> Sender<S> {
                     f.sent_at = now;
                 }
                 self.emit(&frags, now, conn, out);
-                self.next_ack_time = now + ACK_INTERVAL;
+                self.next_ack_time = now + self.ack_interval;
                 self.next_send_time = None;
                 self.mindelay_clock = None;
                 return;
@@ -318,7 +321,7 @@ impl<S: SyncState> Sender<S> {
         let old_num = self.sent[self.assumed].num;
         self.add_sent_state(now, new_num);
         self.send_in_fragments(Vec::new(), old_num, new_num, now, conn, out);
-        self.next_ack_time = now + ACK_INTERVAL;
+        self.next_ack_time = now + self.ack_interval;
         self.next_send_time = None;
     }
 
@@ -347,7 +350,7 @@ impl<S: SyncState> Sender<S> {
         }
         self.send_in_fragments(diff, old_num, new_num, now, conn, out);
         self.assumed = self.sent.len() - 1;
-        self.next_ack_time = now + ACK_INTERVAL;
+        self.next_ack_time = now + self.ack_interval;
         self.next_send_time = None;
     }
 
@@ -464,6 +467,24 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
             receiver_quench_timer: 0,
             last_receiver_state: remote,
         }
+    }
+
+    /// Heartbeat interval when idle (ms), clamped to 1-60 s.
+    pub fn set_ack_interval(&mut self, ms: u64) {
+        let ms = ms.clamp(1000, 60_000);
+        if ms < self.sender.ack_interval {
+            // Speeding up: do not wait out the old, longer interval.
+            self.sender.next_ack_time = self
+                .sender
+                .next_ack_time
+                .min(self.sender.back().timestamp + ms);
+        }
+        self.sender.ack_interval = ms;
+    }
+
+    #[must_use]
+    pub const fn ack_interval(&self) -> u64 {
+        self.sender.ack_interval
     }
 
     /// Minimum delay between a local change and sending it (ms).

@@ -26,6 +26,9 @@ const PORT_HOP_INTERVAL: u64 = 10_000;
 const MAX_OLD_SOCKET_AGE: u64 = 60_000;
 const MAX_PORTS_OPEN: usize = 10;
 const CONNECT_TIMEOUT: u64 = 15_000;
+/// No keystrokes for this long (and no forwarded connections) counts as
+/// idle, and heartbeats slow down to `ClientOptions::idle_keepalive`.
+const IDLE_AFTER: u64 = 60_000;
 
 #[derive(Debug, Clone)]
 pub struct ClientOptions {
@@ -44,6 +47,9 @@ pub struct ClientOptions {
     pub remote_forwards: Vec<Forward>,
     /// `-A`: forward the ssh agent.
     pub agent: bool,
+    /// Heartbeat interval while idle, in ms (mosh #449: fewer wakeups on
+    /// battery). Equal to the normal 3 s interval to disable.
+    pub idle_keepalive: u64,
 }
 
 impl Default for ClientOptions {
@@ -57,6 +63,7 @@ impl Default for ClientOptions {
             local_forwards: Vec::new(),
             remote_forwards: Vec::new(),
             agent: false,
+            idle_keepalive: 10_000,
         }
     }
 }
@@ -145,9 +152,16 @@ impl Sockets {
     /// several) when nothing has round-tripped for a while: the NAT binding
     /// may have changed, or we moved to a network with only the other
     /// address family (mosh #855). Returns the new server address.
-    fn maintain(&mut self, now: u64, last_roundtrip_success: u64) -> Option<SocketAddr> {
-        if now.saturating_sub(self.last_port_choice) > PORT_HOP_INTERVAL
-            && now.saturating_sub(last_roundtrip_success) > PORT_HOP_INTERVAL
+    fn maintain(
+        &mut self,
+        now: u64,
+        last_roundtrip_success: u64,
+        keepalive: u64,
+    ) -> Option<SocketAddr> {
+        // With slow heartbeats a round trip naturally takes longer.
+        let hop_after = PORT_HOP_INTERVAL.max(2 * keepalive + 1000);
+        if now.saturating_sub(self.last_port_choice) > hop_after
+            && now.saturating_sub(last_roundtrip_success) > hop_after
         {
             let previous = self.current;
             self.current = (self.current + 1) % self.addrs.len();
@@ -252,6 +266,7 @@ struct Client {
     mux: Mux,
     /// Index of the next server channel event to handle.
     chan_consumed: u64,
+    last_input: u64,
 }
 
 /// Run an interactive session against `server`. Returns whether the
@@ -325,6 +340,7 @@ pub fn run(key: &Key, servers: Vec<SocketAddr>, opts: ClientOptions) -> Result<b
         start: now,
         mux,
         chan_consumed: 0,
+        last_input: now,
     };
     let init = c.display.new_frame(false, &c.local, &c.local);
     // In scrollback mode, first scroll what is on screen into the local
@@ -446,7 +462,12 @@ pub fn run(key: &Key, servers: Vec<SocketAddr>, opts: ClientOptions) -> Result<b
             c.connecting_shown = false;
         }
 
-        if let Some(addr) = c.sockets.maintain(now, c.net.sent_state_acked_timestamp()) {
+        c.adjust_keepalive(now);
+        let keepalive = c.net.ack_interval();
+        if let Some(addr) = c
+            .sockets
+            .maintain(now, c.net.sent_state_acked_timestamp(), keepalive)
+        {
             c.net.connection_mut().set_remote(addr);
         }
         c.send(now);
@@ -558,6 +579,25 @@ impl Client {
             self.mux.handle(ev);
         }
         self.net.rationalize_remote();
+    }
+
+    /// Slow heartbeats down while idle, and back up on activity; the server
+    /// is told to do the same.
+    fn adjust_keepalive(&mut self, now: u64) {
+        let normal = crate::network::transport::ACK_INTERVAL;
+        let idle = now.saturating_sub(self.last_input) > IDLE_AFTER && self.mux.is_idle();
+        let want = if idle {
+            self.opts.idle_keepalive.max(normal)
+        } else {
+            normal
+        };
+        if want != self.net.ack_interval() && !self.net.shutdown_in_progress() {
+            self.net.set_ack_interval(want);
+            self.net
+                .current_state_mut()
+                .push_keepalive(u32::try_from(want).unwrap_or(u32::MAX));
+            self.notifications.set_keepalive(want);
+        }
     }
 
     fn publish_channel_events(&mut self, now: u64) {

@@ -23,8 +23,13 @@ pub const MAX_DIMENSION: u16 = 4096;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserEvent {
     Bytes(Arc<[u8]>),
-    Resize { width: u16, height: u16 },
+    Resize {
+        width: u16,
+        height: u16,
+    },
     Channel(ChanEvent),
+    /// The client asks the server to send heartbeats this often (ms).
+    Keepalive(u32),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -37,6 +42,7 @@ pub struct UserStream {
 const TAG_BYTES: u8 = 0;
 const TAG_RESIZE: u8 = 1;
 const TAG_CHANNEL: u8 = 2;
+const TAG_KEEPALIVE: u8 = 3;
 
 impl UserStream {
     #[must_use]
@@ -65,6 +71,10 @@ impl UserStream {
         self.events.push_back(UserEvent::Resize { width, height });
     }
 
+    pub fn push_keepalive(&mut self, ms: u32) {
+        self.events.push_back(UserEvent::Keepalive(ms));
+    }
+
     pub fn push_channel(&mut self, ev: ChanEvent) {
         self.events.push_back(UserEvent::Channel(ev));
     }
@@ -89,6 +99,9 @@ impl UserStream {
                     out.push(UserEvent::Resize { width, height });
                 }
                 TAG_CHANNEL => out.push(UserEvent::Channel(ChanEvent::read(&mut r)?)),
+                TAG_KEEPALIVE => out.push(UserEvent::Keepalive(
+                    u32::try_from(r.varint()?).map_err(|_| WireError::Invalid("keepalive"))?,
+                )),
                 _ => return Err(WireError::Invalid("unknown user event")),
             }
         }
@@ -113,6 +126,9 @@ impl SyncState for UserStream {
                 UserEvent::Channel(ev) => {
                     w.u8(TAG_CHANNEL);
                     ev.write(&mut w);
+                }
+                UserEvent::Keepalive(ms) => {
+                    w.u8(TAG_KEEPALIVE).varint(u64::from(*ms));
                 }
             }
         }

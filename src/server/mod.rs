@@ -382,6 +382,7 @@ impl Server<'_> {
                     }
                 }
                 UserEvent::Channel(ev) => self.mux.handle(ev.clone()),
+                UserEvent::Keepalive(ms) => self.net.set_ack_interval(u64::from(*ms)),
             }
         }
         if let Some((w, h)) = resized {

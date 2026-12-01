@@ -76,6 +76,15 @@ struct Cli {
     /// (`rosh-server list` on the host shows them).
     #[arg(long, value_name = "PID")]
     attach_pid: Option<u32>,
+    /// Heartbeat interval in seconds after a minute without typing (saves
+    /// battery and radio wakeups; 3 disables the back-off).
+    #[arg(
+        long,
+        value_name = "SECS",
+        default_value_t = 10,
+        env = "ROSH_IDLE_KEEPALIVE"
+    )]
+    idle_keepalive: u64,
     /// Ignore ForwardAgent/LocalForward/RemoteForward in ~/.ssh/config.
     #[arg(long)]
     no_ssh_config_forwards: bool,
@@ -103,6 +112,7 @@ fn main() -> ExitCode {
         local_forwards: cli.local_forward,
         remote_forwards: cli.remote_forward,
         agent: cli.agent,
+        idle_keepalive: cli.idle_keepalive.saturating_mul(1000),
     };
 
     let (key, addrs) = if let Some(addr) = cli.connect {

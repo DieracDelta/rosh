@@ -742,6 +742,8 @@ pub struct NotificationEngine {
     message_is_network_error: bool,
     message_expiration: u64,
     show_quit_keystroke: bool,
+    /// Current heartbeat interval; "late" thresholds scale with it.
+    keepalive: u64,
 }
 
 impl NotificationEngine {
@@ -755,17 +757,22 @@ impl NotificationEngine {
             message_is_network_error: false,
             message_expiration: u64::MAX,
             show_quit_keystroke: true,
+            keepalive: crate::network::transport::ACK_INTERVAL,
         }
     }
 
-    const fn server_late(&self, now: u64) -> bool {
-        now.saturating_sub(self.last_word_from_server) > 6500
+    fn server_late(&self, now: u64) -> bool {
+        now.saturating_sub(self.last_word_from_server) > 6500.max(2 * self.keepalive + 500)
     }
-    const fn reply_late(&self, now: u64) -> bool {
-        now.saturating_sub(self.last_acked_state) > 10_000
+    fn reply_late(&self, now: u64) -> bool {
+        now.saturating_sub(self.last_acked_state) > 10_000.max(3 * self.keepalive + 1000)
     }
-    const fn need_countup(&self, now: u64) -> bool {
+    fn need_countup(&self, now: u64) -> bool {
         self.server_late(now) || self.reply_late(now)
+    }
+
+    pub const fn set_keepalive(&mut self, ms: u64) {
+        self.keepalive = ms;
     }
 
     pub const fn server_heard(&mut self, t: u64) {

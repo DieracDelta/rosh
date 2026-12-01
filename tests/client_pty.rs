@@ -533,7 +533,10 @@ fn ssh_bootstrap_config_forwards_and_attach() {
     // A new session; LocalForward from the ssh config is applied.
     // A marker so that we attach to this session and not another test's.
     let mark = format!("ROSH_TEST_MARK={}", std::process::id());
-    let mut a = spawn_in_pty(&args(&["somehost", "--", "env", &mark, "/bin/sh", "-i"]), &[]);
+    let mut a = spawn_in_pty(
+        &args(&["somehost", "--", "env", &mark, "/bin/sh", "-i"]),
+        &[],
+    );
     a.wait_screen("$", 15);
     a.send("echo first-$((5*5))\r");
     a.wait_screen("first-25", 10);
