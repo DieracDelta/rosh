@@ -138,6 +138,7 @@ pub fn bind_udp(ip: Option<std::net::IpAddr>, low: u16, high: u16) -> io::Result
                 Ok(()) => {
                     let sock = UdpSocket::from(fd);
                     sock.set_nonblocking(true)?;
+                    enable_ecn(&sock);
                     return Ok(sock);
                 }
                 Err(e) => last_err = e.into(),
@@ -153,14 +154,89 @@ pub fn is_msgsize(e: &io::Error) -> bool {
     e.raw_os_error() == Some(rustix::io::Errno::MSGSIZE.raw_os_error())
 }
 
+/// ECN codepoints (the low two bits of the TOS / traffic class byte).
+const ECN_ECT0: i32 = 0b10;
+const ECN_CE: u8 = 0b11;
+
+/// Mark our datagrams ECN-capable (ECT(0)) and ask for each received
+/// datagram's ECN bits, so routers with active queue management can tell
+/// us about congestion before they drop (see [`Datagram::ce`]). Best
+/// effort: a socket that refuses still works without ECN.
+pub fn enable_ecn(sock: &UdpSocket) {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sys::socket::{setsockopt, sockopt as nso};
+        // A dual-stack IPv6 socket carries IPv4 too: set both families.
+        let _ = setsockopt(sock, nso::Ipv4Tos, &ECN_ECT0);
+        let _ = setsockopt(sock, nso::IpRecvTos, &true);
+        let _ = setsockopt(sock, nso::Ipv6TClass, &ECN_ECT0);
+        let _ = setsockopt(sock, nso::Ipv6RecvTClass, &true);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (sock, ECN_ECT0);
+}
+
+/// One received datagram.
+pub struct Datagram {
+    pub data: Vec<u8>,
+    pub from: SocketAddr,
+    /// A router on the way marked it Congestion Experienced.
+    pub ce: bool,
+}
+
+/// Receive one datagram, with its ECN bits where the OS reports them.
+#[cfg(target_os = "linux")]
+fn recv_one(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr, bool)> {
+    use nix::sys::socket::{ControlMessageOwned, MsgFlags, SockaddrStorage, recvmsg};
+    use std::os::fd::AsRawFd;
+    let mut iov = [io::IoSliceMut::new(buf)];
+    // Room for one IP_TOS (a byte) or IPV6_TCLASS (an int) message.
+    let mut cmsg = nix::cmsg_space!(i32);
+    let msg = recvmsg::<SockaddrStorage>(
+        sock.as_raw_fd(),
+        &mut iov,
+        Some(&mut cmsg),
+        MsgFlags::empty(),
+    )?;
+    let mut ecn = 0u8;
+    if let Ok(cmsgs) = msg.cmsgs() {
+        for c in cmsgs {
+            match c {
+                ControlMessageOwned::Ipv4Tos(tos) => ecn = tos & 0b11,
+                ControlMessageOwned::Ipv6TClass(tc) => ecn = (tc & 0b11) as u8,
+                _ => {}
+            }
+        }
+    }
+    let from = msg
+        .address
+        .as_ref()
+        .and_then(|a| {
+            a.as_sockaddr_in()
+                .map(|v4| SocketAddr::V4((*v4).into()))
+                .or_else(|| a.as_sockaddr_in6().map(|v6| SocketAddr::V6((*v6).into())))
+        })
+        .ok_or_else(|| io::Error::other("datagram without a source address"))?;
+    Ok((msg.bytes, from, ecn == ECN_CE))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn recv_one(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr, bool)> {
+    sock.recv_from(buf).map(|(n, from)| (n, from, false))
+}
+
 /// Receive all pending datagrams from a non-blocking socket.
-pub fn recv_all(sock: &UdpSocket, limit: usize) -> Vec<(Vec<u8>, SocketAddr)> {
+pub fn recv_all(sock: &UdpSocket, limit: usize) -> Vec<Datagram> {
     let mut out = Vec::new();
     let mut buf = vec![0u8; crate::network::connection::RECEIVE_MTU + 1];
     while out.len() < limit {
-        match sock.recv_from(&mut buf) {
-            Ok((n, from)) if n <= crate::network::connection::RECEIVE_MTU => {
-                out.push((buf[..n].to_vec(), from))
+        match recv_one(sock, &mut buf) {
+            Ok((n, from, ce)) if n <= crate::network::connection::RECEIVE_MTU => {
+                out.push(Datagram {
+                    data: buf[..n].to_vec(),
+                    from,
+                    ce,
+                });
             }
             Ok(_) => {} // oversize: not ours
             Err(_) => break,

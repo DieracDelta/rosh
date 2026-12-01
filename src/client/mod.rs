@@ -160,6 +160,7 @@ impl Sockets {
         };
         let s = UdpSocket::bind(bind)?;
         s.set_nonblocking(true)?;
+        crate::sys::enable_ecn(&s);
         self.socks.push_back(s);
         while self.socks.len() > MAX_PORTS_OPEN {
             self.socks.pop_front();
@@ -692,8 +693,8 @@ impl Client {
 
     fn network_input(&mut self, now: u64) {
         for sock in &self.sockets.socks {
-            for (d, from) in sys::recv_all(sock, 1024) {
-                let _ = self.net.recv(&d, from, now);
+            for d in sys::recv_all(sock, 1024) {
+                let _ = self.net.recv_ecn(&d.data, d.from, now, d.ce);
             }
         }
         self.notifications

@@ -47,12 +47,17 @@ class Proxy:
     def __init__(self, server_port, delay=0.0, loss=0.0, rate=0, queue=64, seed=1):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", 0))
+        # See each datagram's ECN bits; mark forwarded ones CE on demand.
+        self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_RECVTOS, 1)
+        self.ce_down = False
+        self.tos = 0
         self.port = self.sock.getsockname()[1]
         self.server = ("127.0.0.1", server_port)
         self.client = None
         self.delay, self.loss, self.rate, self.queue_max = delay, loss, rate, queue
         self.rng = random.Random(seed)
-        self.stats = {"up_bytes": 0, "up_pkts": 0, "down_bytes": 0, "down_pkts": 0}
+        self.stats = {"up_bytes": 0, "up_pkts": 0, "down_bytes": 0, "down_pkts": 0,
+                      "up_ect": 0, "down_ect": 0}
         self.busy_until = {"up": 0.0, "down": 0.0}
         self.inflight = {"up": 0, "down": 0}
         self.heap = []
@@ -64,9 +69,13 @@ class Proxy:
     def _recv(self):
         while not self.stop:
             try:
-                data, addr = self.sock.recvfrom(65536)
+                data, anc, _, addr = self.sock.recvmsg(65536, 64)
             except OSError:
                 return
+            ecn = 0
+            for level, kind, val in anc:
+                if level == socket.IPPROTO_IP and kind == socket.IP_TOS and val:
+                    ecn = val[0] & 3
             if addr == self.server:
                 if self.client is None:
                     continue
@@ -77,6 +86,7 @@ class Proxy:
             with self.lock:
                 self.stats[d + "_bytes"] += len(data) + 28  # + IPv4/UDP headers
                 self.stats[d + "_pkts"] += 1
+                self.stats[d + "_ect"] += ecn in (1, 2)
                 if self.rng.random() < self.loss:
                     continue
                 now = time.monotonic()
@@ -105,7 +115,11 @@ class Proxy:
                     continue
                 heapq.heappop(self.heap)
                 self.inflight[d] -= 1
+            tos = 3 if (d == "down" and self.ce_down) else 0
             try:
+                if tos != self.tos:
+                    self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, tos)
+                    self.tos = tos
                 self.sock.sendto(data, to)
             except OSError:
                 pass
@@ -432,6 +446,35 @@ def w_lossy(tool, bins, tmp):
     return {"frame_s": times, "down_kbytes": round(st["down_bytes"] / 1000, 1)}
 
 
+def w_ecn(tool, bins, tmp):
+    """A screen updating 200 times a second, 20 ms round trip: frames sent
+    per second as is, then with every server-to-client datagram marked
+    Congestion Experienced (a router asking the sender to slow down)."""
+    s = Session(tool, bins, ["sh", "-c", "while :; do date +%s.%N; sleep 0.005; done"],
+                {"delay": 0.01})
+    s.wait_for(b"\x1b", 10)
+    time.sleep(1.0)
+
+    def window(seconds):
+        s.proxy.reset()
+        time.sleep(seconds)
+        return traffic(s)
+
+    clean = window(4.0)
+    s.proxy.ce_down = True
+    time.sleep(3.0)  # let the congestion signal take effect
+    marked = window(4.0)
+    s.close()
+    return {
+        "ect_up": round(clean["up_ect"] / max(1, clean["up_pkts"]), 2),
+        "ect_down": round(clean["down_ect"] / max(1, clean["down_pkts"]), 2),
+        "down_pkts_per_s": round(clean["down_pkts"] / 4.0, 1),
+        "down_pkts_per_s_ce": round(marked["down_pkts"] / 4.0, 1),
+        "down_kbytes_per_s": round(clean["down_bytes"] / 4000.0, 1),
+        "down_kbytes_per_s_ce": round(marked["down_bytes"] / 4000.0, 1),
+    }
+
+
 def w_typing_wan(tool, bins, tmp):
     """60 ms round trip, local echo on (adaptive, both tools' default):
     what the user sees."""
@@ -447,6 +490,7 @@ WORKLOADS = {
     "idle": w_idle,
     "startup": w_startup,
     "lossy": w_lossy,
+    "ecn": w_ecn,
 }
 
 

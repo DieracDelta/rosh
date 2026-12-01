@@ -26,7 +26,10 @@ const TIMESTAMP_BYTES: usize = 4;
 
 pub const MIN_RTO: u64 = 50;
 pub const MAX_RTO: u64 = 1000;
-/// Penalty applied to echoed timestamps when ECN reports congestion.
+/// Penalty (ms) applied to echoed timestamps when ECN reports congestion
+/// (as mosh's `CONGESTION_TIMESTAMP_PENALTY`).
+pub const CONGESTION_PENALTY: u16 = 500;
+/// Timestamp field value meaning "none".
 const NO_TIMESTAMP: u16 = u16::MAX;
 
 #[must_use]
@@ -194,6 +197,24 @@ impl Connection {
         from: SocketAddr,
         now: u64,
     ) -> Result<Received, RecvError> {
+        self.open_ecn(datagram, from, now, false)
+    }
+
+    /// [`Connection::open`] for a datagram that a router may have marked
+    /// Congestion Experienced (`ce`). Like mosh, we then echo its timestamp
+    /// [`CONGESTION_PENALTY`] ms early: the peer sees a longer round trip,
+    /// so it sends frames less often and retransmits later, easing off
+    /// until the marks stop.
+    ///
+    /// # Errors
+    /// As [`Connection::open`].
+    pub fn open_ecn(
+        &mut self,
+        datagram: &[u8],
+        from: SocketAddr,
+        now: u64,
+        ce: bool,
+    ) -> Result<Received, RecvError> {
         let Opened {
             direction,
             seq,
@@ -219,6 +240,11 @@ impl Connection {
         self.expected_receiver_seq = seq + 1;
 
         if ts != NO_TIMESTAMP {
+            let ts = if ce {
+                ts.wrapping_sub(CONGESTION_PENALTY)
+            } else {
+                ts
+            };
             self.saved_timestamp = Some((ts, now));
         }
         if ts_reply != NO_TIMESTAMP {
@@ -257,6 +283,28 @@ mod tests {
 
     fn addr(p: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], p))
+    }
+
+    #[test]
+    fn congestion_marks_inflate_the_peers_rtt() {
+        let key = Key::generate().expect("rng");
+        let mut server = Connection::new_server(&key);
+        let mut client = Connection::new_client(&key, addr(1));
+        // Client -> server marked CE; the server's echo makes the client's
+        // RTT sample the real 20 ms plus the penalty.
+        let d = client.seal(b"", 1000);
+        server.open_ecn(&d, addr(5000), 1010, true).expect("open");
+        let d = server.seal(b"", 1010);
+        client.open(&d, addr(1), 1020).expect("open");
+        assert!((client.srtt() - 520.0).abs() < 1.0, "{}", client.srtt());
+        // Unmarked: the true 20 ms.
+        let mut server = Connection::new_server(&key);
+        let mut fresh = Connection::new_client(&key, addr(1));
+        let d = fresh.seal(b"", 1000);
+        server.open(&d, addr(5000), 1010).expect("open");
+        let d = server.seal(b"", 1010);
+        fresh.open(&d, addr(1), 1020).expect("open");
+        assert!((fresh.srtt() - 20.0).abs() < 1.0, "{}", fresh.srtt());
     }
 
     #[test]

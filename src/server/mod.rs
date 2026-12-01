@@ -366,8 +366,8 @@ fn serve(opts: &ServerOptions, socket: &UdpSocket, key: &Key) -> Result<()> {
 
 impl Server<'_> {
     fn receive(&mut self, now: u64) {
-        for (d, from) in sys::recv_all(self.socket, 1024) {
-            match self.net.recv(&d, from, now) {
+        for sys::Datagram { data: d, from, ce } in sys::recv_all(self.socket, 1024) {
+            match self.net.recv_ecn(&d, from, now, ce) {
                 Ok(o) => {
                     if o.roamed {
                         eprintln!("rosh-server: client at {from}");

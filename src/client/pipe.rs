@@ -91,8 +91,8 @@ pub fn run(
 
         if ready[..nsock].iter().any(|r| r.0) {
             for sock in &sockets.socks {
-                for (d, from) in sys::recv_all(sock, 1024) {
-                    let _ = net.recv(&d, from, now);
+                for d in sys::recv_all(sock, 1024) {
+                    let _ = net.recv_ecn(&d.data, d.from, now, d.ce);
                 }
             }
             let state = &net.latest_remote().state;

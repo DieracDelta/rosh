@@ -648,7 +648,22 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
         from: SocketAddr,
         now: u64,
     ) -> Result<RecvOutcome, TransportError> {
-        let rx = self.conn.open(datagram, from, now)?;
+        self.recv_ecn(datagram, from, now, false)
+    }
+
+    /// [`Transport::recv`] for a datagram that may have been marked
+    /// Congestion Experienced on the way (`ce`).
+    ///
+    /// # Errors
+    /// As [`Transport::recv`].
+    pub fn recv_ecn(
+        &mut self,
+        datagram: &[u8],
+        from: SocketAddr,
+        now: u64,
+        ce: bool,
+    ) -> Result<RecvOutcome, TransportError> {
+        let rx = self.conn.open_ecn(datagram, from, now, ce)?;
         let mut outcome = RecvOutcome {
             new_state: false,
             roamed: rx.roamed,
