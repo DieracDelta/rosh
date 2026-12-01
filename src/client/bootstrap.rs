@@ -49,6 +49,9 @@ pub struct BootstrapOptions {
     /// Take over a running session instead of starting one
     /// (`Some(None)`: let the server pick).
     pub attach: Option<Option<u32>>,
+    /// Start a session without a terminal (`rosh --pipe`); `command` is
+    /// then run through a channel rather than by the server.
+    pub no_pty: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -152,11 +155,13 @@ fn remote_command(o: &BootstrapOptions) -> String {
         words.push("-p".into());
         words.push(p.clone());
     }
-    if !o.scrollback {
+    if !o.scrollback || o.no_pty {
         words.push("--scrollback".into());
         words.push("0".into());
     }
-    if !o.command.is_empty() {
+    if o.no_pty {
+        words.push("--no-pty".into());
+    } else if !o.command.is_empty() {
         words.push("--".into());
         words.extend(o.command.iter().cloned());
     }
@@ -357,6 +362,7 @@ mod tests {
             family: None,
             scrollback: true,
             attach: Some(Some(42)),
+            no_pty: false,
         };
         assert_eq!(remote_command(&o), "rosh-server attach --pid 42");
     }

@@ -2,6 +2,7 @@
 
 pub mod bootstrap;
 pub mod overlay;
+pub mod pipe;
 
 use std::collections::VecDeque;
 use std::io::{self, Write};

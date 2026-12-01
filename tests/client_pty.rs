@@ -68,6 +68,7 @@ fn start_client_via(
     env: &[(&str, &str)],
 ) -> Term {
     let out = Command::new(env!("CARGO_BIN_EXE_rosh-server"))
+        .env("ROSH_SERVER_NETWORK_TMOUT", "60")
         .args(["new", "--"])
         .args(cmd)
         .output()
@@ -120,6 +121,7 @@ fn spawn_in_pty(args: &[String], env: &[(String, String)]) -> Term {
     let child = Command::new(env!("CARGO_BIN_EXE_rosh"))
         .args(args)
         .env("TERM", "xterm-256color")
+        .env("ROSH_SERVER_NETWORK_TMOUT", "60")
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdin(Stdio::from(slave.try_clone().expect("dup")))
         .stdout(Stdio::from(slave.try_clone().expect("dup")))
@@ -566,4 +568,47 @@ fn ssh_bootstrap_config_forwards_and_attach() {
     // The displaced client is locked out; get rid of it.
     let _ = a.child.kill();
     let _ = a.child.wait();
+}
+
+#[test]
+fn pipe_mode_runs_a_command_without_a_terminal() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("rosh-pipe-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let ssh = fake_ssh(&dir, "");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rosh"))
+        .args([
+            "--ssh",
+            &ssh,
+            "--server",
+            env!("CARGO_BIN_EXE_rosh-server"),
+            "--pipe",
+            "somehost",
+            "--",
+        ])
+        .args(["sh", "-c", "wc -c; echo on-stderr >&2; exit 7"])
+        .env("ROSH_SERVER_NETWORK_TMOUT", "60")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("rosh --pipe");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let writer = std::thread::spawn(move || {
+        stdin.write_all(&test_payload(3 << 20)).expect("write");
+    });
+    let out = child.wait_with_output().expect("wait");
+    writer.join().expect("writer");
+    assert_eq!(
+        out.status.code(),
+        Some(7),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        (3 << 20).to_string()
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("on-stderr"));
+    let _ = std::fs::remove_dir_all(&dir);
 }

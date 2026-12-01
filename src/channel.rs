@@ -38,6 +38,11 @@ pub enum Target {
     Remote(u64),
     /// The client's ssh agent.
     Agent,
+    /// Run a command on the server with stdin/stdout as the stream
+    /// (`rosh --pipe`).
+    Exec(Vec<String>),
+    /// The stderr of the exec channel `parent` (server to client).
+    Stderr(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +75,11 @@ pub enum ChanEvent {
     },
     /// Client asks the server to provide an ssh-agent socket.
     Agent,
+    /// The command of exec channel `id` exited (128 + n for signal n).
+    Exit {
+        id: u64,
+        code: u32,
+    },
 }
 
 impl ChanEvent {
@@ -81,6 +91,14 @@ impl ChanEvent {
                     Target::Tcp(t) => w.u8(0).bytes(t.as_bytes()),
                     Target::Remote(l) => w.u8(1).varint(*l),
                     Target::Agent => w.u8(2),
+                    Target::Exec(argv) => {
+                        w.u8(3).varint(argv.len() as u64);
+                        for a in argv {
+                            w.bytes(a.as_bytes());
+                        }
+                        w
+                    }
+                    Target::Stderr(p) => w.u8(4).varint(*p),
                 };
             }
             Self::Data { id, data } => {
@@ -101,6 +119,9 @@ impl ChanEvent {
             Self::Agent => {
                 w.u8(6);
             }
+            Self::Exit { id, code } => {
+                w.u8(7).varint(*id).varint(u64::from(*code));
+            }
         }
     }
 
@@ -116,6 +137,18 @@ impl ChanEvent {
                     0 => Target::Tcp(text(r.bytes()?)?),
                     1 => Target::Remote(r.varint()?),
                     2 => Target::Agent,
+                    3 => {
+                        let n = r.varint()?;
+                        if n > 4096 {
+                            return Err(WireError::Invalid("argv too long"));
+                        }
+                        let mut argv = Vec::new();
+                        for _ in 0..n {
+                            argv.push(text(r.bytes()?)?);
+                        }
+                        Target::Exec(argv)
+                    }
+                    4 => Target::Stderr(r.varint()?),
                     _ => return Err(WireError::Invalid("channel target")),
                 };
                 Self::Open { id, target }
@@ -135,6 +168,10 @@ impl ChanEvent {
                 bind: text(r.bytes()?)?,
             },
             6 => Self::Agent,
+            7 => Self::Exit {
+                id: r.varint()?,
+                code: u32::try_from(r.varint()?).unwrap_or(255),
+            },
             _ => return Err(WireError::Invalid("channel event")),
         })
     }
@@ -269,6 +306,14 @@ struct Chan {
     local_eof: bool,
     peer_eof: bool,
     shut_wr: bool,
+    /// Server exec channel whose command has exited.
+    exited: bool,
+}
+
+/// Results from helper threads.
+enum Done {
+    Connected(u64, io::Result<Stream>),
+    Exited(u64, u32),
 }
 
 enum ListenSock {
@@ -306,8 +351,14 @@ pub struct Mux {
     out: Vec<ChanEvent>,
     wake_rx: UnixStream,
     wake_tx: UnixStream,
-    done_tx: mpsc::Sender<(u64, io::Result<Stream>)>,
-    done_rx: mpsc::Receiver<(u64, io::Result<Stream>)>,
+    done_tx: mpsc::Sender<Done>,
+    done_rx: mpsc::Receiver<Done>,
+    /// Server: number of exec channels started.
+    pub execs_started: usize,
+    /// Client: exit codes of exec channels.
+    exit_codes: HashMap<u64, u32>,
+    /// Client: thread copying exec output to stdout.
+    stdout_thread: Option<std::thread::JoinHandle<()>>,
     /// Client: listen id -> local target for `-R`.
     remote_targets: HashMap<u64, String>,
     /// Client: our ssh agent socket.
@@ -335,6 +386,9 @@ impl Mux {
             wake_tx,
             done_tx,
             done_rx,
+            execs_started: 0,
+            exit_codes: HashMap::new(),
+            stdout_thread: None,
             remote_targets: HashMap::new(),
             agent_path: None,
             agent_socket: None,
@@ -402,6 +456,149 @@ impl Mux {
     pub fn enable_agent(&mut self, path: PathBuf) {
         self.agent_path = Some(path);
         self.out.push(ChanEvent::Agent);
+    }
+
+    /// Client: run `argv` on the server, with this process's stdin and
+    /// stdout as its stdin and stdout. Returns the channel id.
+    ///
+    /// # Errors
+    /// Fails if the local socket pair cannot be created.
+    pub fn open_exec(&mut self, argv: Vec<String>) -> io::Result<u64> {
+        let (ours, theirs) = UnixStream::pair()?;
+        let to_stdout = theirs.try_clone()?;
+        std::thread::spawn(move || {
+            let mut w = theirs;
+            let _ = io::copy(&mut io::stdin(), &mut w);
+            let _ = w.shutdown(Shutdown::Write);
+        });
+        self.stdout_thread = Some(std::thread::spawn(move || {
+            let mut r = to_stdout;
+            let mut out = io::stdout();
+            let mut buf = [0u8; 32 * 1024];
+            while let Ok(n) = r.read(&mut buf) {
+                if n == 0 || out.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+                let _ = out.flush();
+            }
+        }));
+        let stream = Stream::Unix(ours);
+        stream.set_nonblocking()?;
+        let id = self.new_id();
+        self.chans.insert(
+            id,
+            Chan {
+                stream: Some(stream),
+                ..Chan::default()
+            },
+        );
+        self.out.push(ChanEvent::Open {
+            id,
+            target: Target::Exec(argv),
+        });
+        Ok(id)
+    }
+
+    /// Client: exec channel `id` is over: the command exited and all of its
+    /// output has been written to stdout. Returns the exit code.
+    pub fn exec_finished(&mut self, id: u64) -> Option<u32> {
+        let code = self.exit_code(id)?;
+        let drained = self.chans.get(&id).is_none_or(|c| c.shut_wr);
+        if !drained {
+            return None;
+        }
+        if let Some(t) = self.stdout_thread.take() {
+            let _ = t.join();
+        }
+        Some(code)
+    }
+
+    /// Client: the exit code of exec channel `id`, once known.
+    #[must_use]
+    pub fn exit_code(&self, id: u64) -> Option<u32> {
+        self.exit_codes.get(&id).copied()
+    }
+
+    #[must_use]
+    pub fn has_channel(&self, id: u64) -> bool {
+        self.chans.contains_key(&id)
+    }
+
+    #[must_use]
+    pub fn channel_count(&self) -> usize {
+        self.chans.len()
+    }
+
+    /// Server: start `argv` for exec channel `id` (stdin/stdout on a socket
+    /// pair, stderr on its own channel).
+    fn spawn_exec(&mut self, id: u64, argv: &[String]) -> io::Result<()> {
+        use std::process::{Command, Stdio};
+        let (prog, args) = argv
+            .split_first()
+            .ok_or_else(|| io::Error::other("empty command"))?;
+        let (ours, theirs) = UnixStream::pair()?;
+        let (err_ours, err_theirs) = UnixStream::pair()?;
+        let mut cmd = Command::new(prog);
+        cmd.args(args)
+            .stdin(Stdio::from(std::os::fd::OwnedFd::from(theirs.try_clone()?)))
+            .stdout(Stdio::from(std::os::fd::OwnedFd::from(theirs)))
+            .stderr(Stdio::from(std::os::fd::OwnedFd::from(err_theirs)))
+            .env_remove("ROSH_KEY");
+        if let Some(sock) = self.agent_socket() {
+            cmd.env("SSH_AUTH_SOCK", sock);
+        } else {
+            cmd.env_remove("SSH_AUTH_SOCK");
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|h| std::path::Path::new(h).is_dir()) {
+            cmd.current_dir(home);
+        }
+        let mut child = cmd.spawn()?;
+        drop(cmd); // closes our copies of the child's ends
+        self.execs_started += 1;
+        let stream = Stream::Unix(ours);
+        stream.set_nonblocking()?;
+        self.chans.insert(
+            id,
+            Chan {
+                stream: Some(stream),
+                ..Chan::default()
+            },
+        );
+        let err = Stream::Unix(err_ours);
+        err.set_nonblocking()?;
+        err.shutdown_write();
+        let err_id = self.new_id();
+        self.chans.insert(
+            err_id,
+            Chan {
+                stream: Some(err),
+                // Nothing flows to a command's stderr.
+                peer_eof: true,
+                shut_wr: true,
+                ..Chan::default()
+            },
+        );
+        self.out.push(ChanEvent::Open {
+            id: err_id,
+            target: Target::Stderr(id),
+        });
+        let tx = self.done_tx.clone();
+        let wake = self.wake_tx.try_clone();
+        std::thread::spawn(move || {
+            use std::os::unix::process::ExitStatusExt;
+            let code = match child.wait() {
+                Ok(st) => st.code().map_or_else(
+                    || 128 + st.signal().unwrap_or(0).unsigned_abs(),
+                    i32::unsigned_abs,
+                ),
+                Err(_) => 255,
+            };
+            let _ = tx.send(Done::Exited(id, code));
+            if let Ok(mut w) = wake {
+                let _ = w.write(&[1]);
+            }
+        });
+        Ok(())
     }
 
     /// Server: path of the agent socket for `SSH_AUTH_SOCK`, if requested.
@@ -576,7 +773,7 @@ impl Mux {
     fn maybe_finish(&mut self, id: u64) {
         if let Some(c) = self.chans.get(&id)
             && c.local_eof
-            && c.shut_wr
+            && (c.shut_wr || c.exited)
         {
             self.chans.remove(&id);
         }
@@ -594,7 +791,7 @@ impl Mux {
         let wake = self.wake_tx.try_clone();
         std::thread::spawn(move || {
             let r = f();
-            let _ = tx.send((id, r));
+            let _ = tx.send(Done::Connected(id, r));
             if let Ok(mut w) = wake {
                 let _ = w.write(&[1]);
             }
@@ -602,7 +799,18 @@ impl Mux {
     }
 
     fn finish_connects(&mut self) {
-        while let Ok((id, r)) = self.done_rx.try_recv() {
+        while let Ok(done) = self.done_rx.try_recv() {
+            let (id, r) = match done {
+                Done::Connected(id, r) => (id, r),
+                Done::Exited(id, code) => {
+                    self.out.push(ChanEvent::Exit { id, code });
+                    if let Some(c) = self.chans.get_mut(&id) {
+                        c.exited = true;
+                    }
+                    self.maybe_finish(id);
+                    continue;
+                }
+            };
             match r {
                 Ok(s) if s.set_nonblocking().is_ok() => {
                     if let Some(c) = self.chans.get_mut(&id) {
@@ -646,8 +854,38 @@ impl Mux {
                         }
                         None => self.out.push(ChanEvent::Close { id }),
                     },
+                    (Side::Server, Target::Exec(argv)) => {
+                        if let Err(e) = self.spawn_exec(id, &argv) {
+                            self.warnings.push(format!("cannot run {argv:?}: {e}"));
+                            self.out.push(ChanEvent::Exit { id, code: 127 });
+                            self.out.push(ChanEvent::Close { id });
+                        }
+                    }
+                    (Side::Client, Target::Stderr(_)) => match UnixStream::pair() {
+                        Ok((ours, theirs)) => {
+                            std::thread::spawn(move || {
+                                let mut r = theirs;
+                                let _ = io::copy(&mut r, &mut io::stderr());
+                            });
+                            let stream = Stream::Unix(ours);
+                            if stream.set_nonblocking().is_ok() {
+                                self.chans.insert(
+                                    id,
+                                    Chan {
+                                        stream: Some(stream),
+                                        local_eof: true,
+                                        ..Chan::default()
+                                    },
+                                );
+                            }
+                        }
+                        Err(_) => self.out.push(ChanEvent::Close { id }),
+                    },
                     _ => self.out.push(ChanEvent::Close { id }),
                 }
+            }
+            ChanEvent::Exit { id, code } => {
+                self.exit_codes.insert(id, code);
             }
             ChanEvent::Data { id, data } => {
                 if let Some(c) = self.chans.get_mut(&id) {

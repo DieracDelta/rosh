@@ -21,6 +21,7 @@ struct Session {
 impl Session {
     fn start(cmd: &[&str], w: u16, h: u16) -> Self {
         let out = Command::new(env!("CARGO_BIN_EXE_rosh-server"))
+            .env("ROSH_SERVER_NETWORK_TMOUT", "60")
             .arg("new")
             .arg("--")
             .args(cmd)

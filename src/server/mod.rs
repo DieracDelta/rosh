@@ -42,6 +42,8 @@ pub struct ServerOptions {
     pub signal_timeout: Option<u64>,
     /// Scrollback lines kept for the client (0 disables).
     pub scrollback: usize,
+    /// No terminal: the session only carries channels (`rosh --pipe`).
+    pub no_pty: bool,
 }
 
 fn is_utf8_locale_value(v: &str) -> bool {
@@ -398,7 +400,7 @@ impl Server<'_> {
             self.terminal
                 .register_input_frame(self.last_remote_num, now);
         }
-        if self.pty.is_none() && !self.net.shutdown_in_progress() {
+        if self.pty.is_none() && !self.opts.no_pty && !self.net.shutdown_in_progress() {
             let (w, h) = self.size.unwrap_or((80, 24));
             let mut env = session_env(self.opts);
             if let Some(sock) = self.mux.agent_socket() {

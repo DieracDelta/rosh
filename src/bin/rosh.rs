@@ -88,6 +88,10 @@ struct Cli {
     /// Ignore ForwardAgent/LocalForward/RemoteForward in ~/.ssh/config.
     #[arg(long)]
     no_ssh_config_forwards: bool,
+    /// Run COMMAND with no terminal, its stdin/stdout connected to ours
+    /// (like `ssh host -- command`), surviving sleep and roaming.
+    #[arg(long, requires = "command")]
+    pipe: bool,
     /// Connect directly to a running server (key in $ROSH_KEY).
     #[arg(long, value_name = "IP:PORT", conflicts_with = "host")]
     connect: Option<SocketAddr>,
@@ -134,12 +138,13 @@ fn main() -> ExitCode {
             server: cli.server,
             host,
             port: cli.port,
-            command: cli.command,
+            command: cli.command.clone(),
             remote_ip: cli.remote_ip,
             addr: cli.addr,
             family: cli.family,
             scrollback: !cli.no_scrollback,
             attach: (cli.attach || cli.attach_pid.is_some()).then_some(cli.attach_pid),
+            no_pty: cli.pipe,
         };
         match bootstrap::start(&b) {
             Ok(c) => {
@@ -161,6 +166,15 @@ fn main() -> ExitCode {
         }
     };
 
+    if cli.pipe {
+        return match rosh::client::pipe::run(&key, addrs, cli.command, &opts) {
+            Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(255)),
+            Err(e) => {
+                eprintln!("rosh: {e:#}");
+                ExitCode::from(255)
+            }
+        };
+    }
     match run(&key, addrs, opts) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,

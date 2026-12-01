@@ -54,6 +54,10 @@ struct NewArgs {
     /// Scrollback lines to keep for the client (0 disables).
     #[arg(long, default_value_t = 500)]
     scrollback: usize,
+    /// No terminal: the session only runs commands the client asks for
+    /// (`rosh --pipe`).
+    #[arg(long)]
+    no_pty: bool,
     /// Do not detach (debugging): stay in the foreground, log to stderr.
     #[arg(long)]
     foreground: bool,
@@ -124,6 +128,7 @@ fn main() -> ExitCode {
         network_timeout: env_secs("ROSH_SERVER_NETWORK_TMOUT"),
         signal_timeout: env_secs("ROSH_SERVER_SIGNAL_TMOUT"),
         scrollback: args.scrollback,
+        no_pty: args.no_pty,
     };
     if args.foreground || args.daemon_child {
         return match run_daemon(&opts, args.daemon_child) {
