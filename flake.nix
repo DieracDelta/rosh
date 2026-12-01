@@ -20,6 +20,13 @@
         "x86_64-linux"
       ];
 
+      flake = {
+        nixosModules.default = import ./nixos-module.nix inputs.self;
+        overlays.default = final: _prev: {
+          rosh = inputs.self.packages.${final.stdenv.hostPlatform.system}.default;
+        };
+      };
+
       perSystem =
         { system, ... }:
         let
@@ -49,7 +56,39 @@
             RUST_SRC_PATH = "${rust}/lib/rustlib/src/rust/library";
           };
 
-          formatter = pkgs.nixfmt-rfc-style;
+          formatter = pkgs.nixfmt;
+
+          checks = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            # The module evaluates and installs both programs.
+            nixos-module =
+              let
+                machine = inputs.nixpkgs.lib.nixosSystem {
+                  inherit system;
+                  modules = [
+                    inputs.self.nixosModules.default
+                    {
+                      programs.rosh.enable = true;
+                      boot.loader.grub.enable = false;
+                      fileSystems."/" = {
+                        device = "/dev/null";
+                        fsType = "ext4";
+                      };
+                      system.stateVersion = "25.05";
+                    }
+                  ];
+                };
+                cfg = machine.config;
+              in
+              assert builtins.elem inputs.self.packages.${system}.default cfg.environment.systemPackages;
+              assert
+                cfg.networking.firewall.allowedUDPPortRanges == [
+                  {
+                    from = 60001;
+                    to = 60999;
+                  }
+                ];
+              pkgs.runCommand "rosh-nixos-module-check" { } "touch $out";
+          };
         };
     };
 }

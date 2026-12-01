@@ -94,6 +94,20 @@ ROSH CONNECT 60001 ab3...Kq
 client$ ROSH_KEY=ab3...Kq rosh --connect 203.0.113.5:60001
 ```
 
+## NixOS
+
+```nix
+{
+  inputs.rosh.url = "git+https://forgejo.desktop.restivo.me/jrestivo/rosh.git";
+  # in a nixosSystem's modules:
+  #   rosh.nixosModules.default
+  #   { programs.rosh.enable = true; }   # installs rosh + rosh-server, opens UDP 60001-60999
+}
+```
+
+`programs.rosh.openFirewall` (default true) and `programs.rosh.portRange`
+control the firewall; `overlays.default` adds `pkgs.rosh`.
+
 ## Building
 
 ```sh
