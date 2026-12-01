@@ -29,13 +29,19 @@ impl Session {
         let line = stdout
             .lines()
             .find(|l| l.starts_with("ROSH CONNECT"))
-            .unwrap_or_else(|| panic!("no connect line: {stdout} {}", String::from_utf8_lossy(&out.stderr)));
+            .unwrap_or_else(|| {
+                panic!(
+                    "no connect line: {stdout} {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            });
         let mut it = line.split_whitespace().skip(2);
         let port: u16 = it.next().and_then(|p| p.parse().ok()).expect("port");
         let key = Key::from_base64(it.next().expect("key")).expect("key");
         let server: SocketAddr = ([127, 0, 0, 1], port).into();
         let sock = UdpSocket::bind("127.0.0.1:0").expect("bind");
-        sock.set_read_timeout(Some(Duration::from_millis(5))).expect("timeout");
+        sock.set_read_timeout(Some(Duration::from_millis(5)))
+            .expect("timeout");
         let mut net = Transport::new(
             Connection::new_client(&key, server),
             UserStream::new(),
@@ -118,7 +124,9 @@ fn large_paste_does_not_deadlock() {
     s.pump();
     let mut paste = String::new();
     for i in 0..4000 {
-        paste.push_str(&format!("line {i:05} the quick brown fox jumps over the lazy dog\r\n"));
+        paste.push_str(&format!(
+            "line {i:05} the quick brown fox jumps over the lazy dog\r\n"
+        ));
     }
     paste.push_str("THE-END-MARKER");
     s.type_str(&paste);
@@ -144,5 +152,8 @@ fn session_exit_shuts_down() {
     while Instant::now() < deadline && !s.net.counterparty_shutdown_ack_sent() {
         s.pump();
     }
-    assert!(s.net.counterparty_shutdown_ack_sent(), "server did not announce shutdown");
+    assert!(
+        s.net.counterparty_shutdown_ack_sent(),
+        "server did not announce shutdown"
+    );
 }

@@ -286,7 +286,9 @@ impl SyncState for Complete {
 
     fn same_as(&self, other: &Self) -> bool {
         self.generation == other.generation
-            || (self.echo_ack == other.echo_ack && self.history_end == other.history_end && self.fb == other.fb)
+            || (self.echo_ack == other.echo_ack
+                && self.history_end == other.history_end
+                && self.fb == other.fb)
     }
 }
 

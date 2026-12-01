@@ -216,7 +216,10 @@ impl Performer<'_> {
                 let (color, consumed) = if sub.len() > 1 {
                     (parse_ext_color(&sub[1..], true), 1)
                 } else {
-                    let rest: Vec<u16> = params.v[i + 1..].iter().map(|s| s.first().copied().unwrap_or(0)).collect();
+                    let rest: Vec<u16> = params.v[i + 1..]
+                        .iter()
+                        .map(|s| s.first().copied().unwrap_or(0))
+                        .collect();
                     let n = match rest.first() {
                         Some(5) => 2,
                         Some(2) => 4,
@@ -278,19 +281,17 @@ impl Performer<'_> {
                     }
                 }
             }
-            b"8" => {
-                if params.len() >= 3 {
-                    let url = join_from(2);
-                    let printable = |s: &str| s.bytes().all(|b| (32..=126).contains(&b));
-                    let link_params = String::from_utf8_lossy(params[1]).into_owned();
-                    if url.is_empty() {
-                        self.fb.ds.hyperlink = None;
-                    } else if printable(&url) && printable(&link_params) {
-                        self.fb.ds.hyperlink = Some(Arc::new(Hyperlink {
-                            params: link_params,
-                            url,
-                        }));
-                    }
+            b"8" if params.len() >= 3 => {
+                let url = join_from(2);
+                let printable = |s: &str| s.bytes().all(|b| (32..=126).contains(&b));
+                let link_params = String::from_utf8_lossy(params[1]).into_owned();
+                if url.is_empty() {
+                    self.fb.ds.hyperlink = None;
+                } else if printable(&url) && printable(&link_params) {
+                    self.fb.ds.hyperlink = Some(Arc::new(Hyperlink {
+                        params: link_params,
+                        url,
+                    }));
                 }
             }
             _ => {}
@@ -300,10 +301,16 @@ impl Performer<'_> {
 
 fn parse_ext_color(v: &[u16], colon: bool) -> Option<Color> {
     match v.first()? {
-        5 => v.get(1).map(|&n| Color::Indexed(u8::try_from(n).unwrap_or(255))),
+        5 => v
+            .get(1)
+            .map(|&n| Color::Indexed(u8::try_from(n).unwrap_or(255))),
         2 => {
             // Colon form may include a color-space id: 38:2:<cs>:r:g:b.
-            let rgb = if colon && v.len() >= 5 { &v[2..5] } else { v.get(1..4)? };
+            let rgb = if colon && v.len() >= 5 {
+                &v[2..5]
+            } else {
+                v.get(1..4)?
+            };
             let c = |x: u16| u8::try_from(x).unwrap_or(255);
             Some(Color::Rgb(c(rgb[0]), c(rgb[1]), c(rgb[2])))
         }
@@ -409,7 +416,13 @@ impl vte::Perform for Performer<'_> {
         }
     }
 
-    fn csi_dispatch(&mut self, params: &vte::Params, intermediates: &[u8], ignore: bool, action: char) {
+    fn csi_dispatch(
+        &mut self,
+        params: &vte::Params,
+        intermediates: &[u8],
+        ignore: bool,
+        action: char,
+    ) {
         if ignore {
             return;
         }
@@ -549,7 +562,8 @@ impl vte::Perform for Performer<'_> {
                 if bottom <= top || top > h {
                     return; // invalid; xterm ignores
                 }
-                fb.ds.set_scrolling_region((top - 1) as usize, (bottom - 1) as usize);
+                fb.ds
+                    .set_scrolling_region((top - 1) as usize, (bottom - 1) as usize);
                 fb.ds.move_row(0, false);
                 fb.ds.move_col(0, false, false);
             }
@@ -560,7 +574,8 @@ impl vte::Perform for Performer<'_> {
                 6 => {
                     let row = fb.ds.cursor_row() - fb.ds.limit_top() + 1;
                     let col = fb.ds.cursor_col() + 1;
-                    self.to_host.extend_from_slice(format!("\x1b[{row};{col}R").as_bytes());
+                    self.to_host
+                        .extend_from_slice(format!("\x1b[{row};{col}R").as_bytes());
                 }
                 _ => {}
             },
@@ -652,7 +667,11 @@ impl UserInput {
                     if b == b'O' {
                         self.state = InputState::Ss3;
                     } else {
-                        self.state = if b == 0x1b { InputState::Esc } else { InputState::Ground };
+                        self.state = if b == 0x1b {
+                            InputState::Esc
+                        } else {
+                            InputState::Ground
+                        };
                         out.push(b);
                     }
                 }
@@ -762,9 +781,24 @@ mod tests {
         let mut p = Parser::default();
         let mut out = Vec::new();
         let nasty = [
-            "\x1b[99999;99999H", "\x1b[0;0r", "\x1b[5;2r", "\x1b[99999@", "\x1b[99999P", "\x1b[99999L",
-            "\x1b[99999M", "\x1b[99999S", "\x1b[99999T", "\x1b[99999X", "\x1b[99999b", "\x1b[99999Z",
-            "\x1b[99999I", "\x1b[?6h\x1b[9;9H", "中中中中", "\x1b[3 q", "\u{301}\u{301}", "\x1b#8",
+            "\x1b[99999;99999H",
+            "\x1b[0;0r",
+            "\x1b[5;2r",
+            "\x1b[99999@",
+            "\x1b[99999P",
+            "\x1b[99999L",
+            "\x1b[99999M",
+            "\x1b[99999S",
+            "\x1b[99999T",
+            "\x1b[99999X",
+            "\x1b[99999b",
+            "\x1b[99999Z",
+            "\x1b[99999I",
+            "\x1b[?6h\x1b[9;9H",
+            "中中中中",
+            "\x1b[3 q",
+            "\u{301}\u{301}",
+            "\x1b#8",
         ];
         for s in nasty {
             p.feed(&mut fb, &mut out, s.as_bytes());

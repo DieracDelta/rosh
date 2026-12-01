@@ -98,7 +98,9 @@ impl SyncState for UserStream {
                     w.u8(TAG_BYTES).bytes(b);
                 }
                 UserEvent::Resize { width, height } => {
-                    w.u8(TAG_RESIZE).varint(u64::from(*width)).varint(u64::from(*height));
+                    w.u8(TAG_RESIZE)
+                        .varint(u64::from(*width))
+                        .varint(u64::from(*height));
                 }
             }
         }
@@ -139,7 +141,10 @@ mod tests {
         assert_eq!(
             UserStream::parse_diff(&d).expect("parse"),
             vec![
-                UserEvent::Resize { width: 80, height: 24 },
+                UserEvent::Resize {
+                    width: 80,
+                    height: 24
+                },
                 UserEvent::Bytes(Arc::from(&b"\r"[..]))
             ]
         );

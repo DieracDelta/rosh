@@ -70,8 +70,9 @@ impl Instruction {
         let raw: &[u8] = match method {
             0 => body,
             1 => {
-                owned = miniz_oxide::inflate::decompress_to_vec_with_limit(body, MAX_INSTRUCTION_BYTES)
-                    .map_err(|_| WireError::Invalid("bad compressed instruction"))?;
+                owned =
+                    miniz_oxide::inflate::decompress_to_vec_with_limit(body, MAX_INSTRUCTION_BYTES)
+                        .map_err(|_| WireError::Invalid("bad compressed instruction"))?;
                 &owned
             }
             _ => return Err(WireError::Invalid("unknown compression")),
@@ -142,7 +143,12 @@ impl Fragmenter {
         // The id identifies "this diff from old_num to new_num". The diff
         // content is a pure function of the two states, so keying on the
         // numbers (plus length as a cheap sanity check) is enough.
-        let key = (inst.old_num, inst.new_num, inst.diff.len(), inst.throwaway_num);
+        let key = (
+            inst.old_num,
+            inst.new_num,
+            inst.diff.len(),
+            inst.throwaway_num,
+        );
         if self.last_key != Some(key) {
             self.next_id += 1;
             self.last_key = Some(key);
@@ -200,7 +206,12 @@ impl Assembler {
         } else {
             if self.partial.len() >= MAX_PARTIAL {
                 // Evict the least recently touched partial instruction.
-                if let Some((oldest, _)) = self.partial.iter().enumerate().min_by_key(|(_, p)| p.touched) {
+                if let Some((oldest, _)) = self
+                    .partial
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, p)| p.touched)
+                {
                     self.partial.swap_remove(oldest);
                 }
             }
@@ -217,7 +228,9 @@ impl Assembler {
         p.touched = self.clock;
         if frag.last {
             match p.total {
-                Some(t) if t != idx + 1 => return Err(WireError::Invalid("inconsistent fragment count")),
+                Some(t) if t != idx + 1 => {
+                    return Err(WireError::Invalid("inconsistent fragment count"));
+                }
                 _ => {}
             }
             if p.parts.len() > idx + 1 {
@@ -321,7 +334,11 @@ mod tests {
             diff: vec![b'a'; 10_000],
         };
         let frags = f.fragment(&i, 1000);
-        assert_eq!(frags.len(), 1, "highly compressible diff fits in one fragment");
+        assert_eq!(
+            frags.len(),
+            1,
+            "highly compressible diff fits in one fragment"
+        );
         let mut asm = Assembler::default();
         assert_eq!(asm.add(frags[0].clone()), Ok(Some(i)));
     }

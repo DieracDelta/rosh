@@ -130,7 +130,9 @@ impl Sockets {
             if self.open().is_ok() {
                 self.last_port_choice = now;
             }
-        } else if self.socks.len() > 1 && now.saturating_sub(self.last_port_choice) > MAX_OLD_SOCKET_AGE {
+        } else if self.socks.len() > 1
+            && now.saturating_sub(self.last_port_choice) > MAX_OLD_SOCKET_AGE
+        {
             while self.socks.len() > 1 {
                 self.socks.pop_front();
             }
@@ -192,7 +194,11 @@ fn write_out(s: &str) -> io::Result<()> {
 /// Terminal setup. The client keeps the local terminal in application
 /// cursor-key mode; the server translates for the application.
 fn enter_seq(scrollback: bool) -> &'static str {
-    if scrollback { "\x1b[?1h" } else { "\x1b[?1049h\x1b[?1h" }
+    if scrollback {
+        "\x1b[?1h"
+    } else {
+        "\x1b[?1049h\x1b[?1h"
+    }
 }
 
 fn leave_seq(scrollback: bool) -> &'static str {
@@ -235,7 +241,12 @@ pub fn run(key: &Key, server: SocketAddr, opts: ClientOptions) -> Result<bool> {
     if let Some(sz) = opts.datagram_size {
         conn.set_datagram_size(sz);
     }
-    let mut net = Transport::new(conn, UserStream::new(), Complete::new(w.into(), h.into()), now);
+    let mut net = Transport::new(
+        conn,
+        UserStream::new(),
+        Complete::new(w.into(), h.into()),
+        now,
+    );
     net.set_send_delay(1);
     net.current_state_mut().push_resize(w, h);
 
@@ -306,7 +317,8 @@ pub fn run(key: &Key, server: SocketAddr, opts: ClientOptions) -> Result<bool> {
                 break;
             }
             if !c.net.shutdown_in_progress() {
-                c.notifications.set_notification("Exiting...", true, true, now);
+                c.notifications
+                    .set_notification("Exiting...", true, true, now);
                 c.net.start_shutdown(now);
             }
         }
@@ -326,8 +338,12 @@ pub fn run(key: &Key, server: SocketAddr, opts: ClientOptions) -> Result<bool> {
                 break;
             }
             if !c.net.shutdown_in_progress() {
-                c.notifications
-                    .set_notification("Signal received, shutting down...", true, true, now);
+                c.notifications.set_notification(
+                    "Signal received, shutting down...",
+                    true,
+                    true,
+                    now,
+                );
                 c.net.start_shutdown(now);
             }
         }
@@ -349,7 +365,8 @@ pub fn run(key: &Key, server: SocketAddr, opts: ClientOptions) -> Result<bool> {
             if waited > CONNECT_TIMEOUT {
                 break;
             } else if waited > 250 && !c.connecting_shown {
-                c.notifications.set_notification("Connecting...", true, true, now);
+                c.notifications
+                    .set_notification("Connecting...", true, true, now);
                 c.connecting_shown = true;
             }
         } else if c.connecting_shown && c.net.remote_state_num() != 0 {
@@ -362,12 +379,17 @@ pub fn run(key: &Key, server: SocketAddr, opts: ClientOptions) -> Result<bool> {
     }
 
     // Restore the terminal.
-    c.notifications.set_notification("", false, true, sys::now_ms());
+    c.notifications
+        .set_notification("", false, true, sys::now_ms());
     let now = sys::now_ms();
     c.notifications.server_heard(now);
     c.notifications.server_acked(now);
     let _ = c.output_frame(now);
-    let _ = write_out(&format!("{}{}", Display::close(), leave_seq(c.opts.scrollback)));
+    let _ = write_out(&format!(
+        "{}{}",
+        Display::close(),
+        leave_seq(c.opts.scrollback)
+    ));
     raw.restore();
     if c.still_connecting() {
         eprintln!(
@@ -378,7 +400,9 @@ pub fn run(key: &Key, server: SocketAddr, opts: ClientOptions) -> Result<bool> {
             server.port()
         );
     } else if !clean {
-        eprintln!("\nrosh did not shut down cleanly. The rosh-server process may still be running on the server.");
+        eprintln!(
+            "\nrosh did not shut down cleanly. The rosh-server process may still be running on the server."
+        );
     }
     Ok(clean)
 }
@@ -408,7 +432,10 @@ impl Client {
             out.push_str(";1H\n");
         };
         if first > self.injected_end {
-            push(&format!("\x1b[7m[rosh: {} lines not shown]", first - self.injected_end));
+            push(&format!(
+                "\x1b[7m[rosh: {} lines not shown]",
+                first - self.injected_end
+            ));
         }
         for l in &lines {
             push(l);
@@ -438,9 +465,12 @@ impl Client {
                 let _ = self.net.recv(&d, from, now);
             }
         }
-        self.notifications.server_heard(self.net.latest_remote().timestamp);
-        self.notifications.server_acked(self.net.sent_state_acked_timestamp());
-        self.predictions.set_local_frame_acked(self.net.sent_state_acked());
+        self.notifications
+            .server_heard(self.net.latest_remote().timestamp);
+        self.notifications
+            .server_acked(self.net.sent_state_acked_timestamp());
+        self.predictions
+            .set_local_frame_acked(self.net.sent_state_acked());
         self.predictions.set_send_interval(self.net.send_interval());
         self.predictions
             .set_local_frame_late_acked(self.net.latest_remote().state.echo_ack());
@@ -458,7 +488,8 @@ impl Client {
         if self.net.shutdown_in_progress() {
             return Ok(true);
         }
-        self.predictions.set_local_frame_sent(self.net.sent_state_last());
+        self.predictions
+            .set_local_frame_sent(self.net.sent_state_last());
         // Don't predict bulk input (pastes).
         let paste = n > 100;
         if paste {
@@ -478,8 +509,12 @@ impl Client {
                     match b {
                         b'.' => {
                             if self.net.connection().remote_addr().is_some() {
-                                self.notifications
-                                    .set_notification("Exiting on user request...", true, true, now);
+                                self.notifications.set_notification(
+                                    "Exiting on user request...",
+                                    true,
+                                    true,
+                                    now,
+                                );
                                 self.net.current_state_mut().push_bytes(&out);
                                 self.net.start_shutdown(now);
                                 return Ok(true);
@@ -504,7 +539,9 @@ impl Client {
                     self.quit_sequence_started = true;
                     let name = key_name(esc);
                     self.notifications.set_notification(
-                        &format!("Commands: Ctrl-Z suspends, \".\" quits, \"^\" or {name} sends {name}"),
+                        &format!(
+                            "Commands: Ctrl-Z suspends, \".\" quits, \"^\" or {name} sends {name}"
+                        ),
                         true,
                         false,
                         now,
@@ -522,7 +559,11 @@ impl Client {
     }
 
     fn suspend(&mut self, raw: &RawMode) -> io::Result<()> {
-        write_out(&format!("{}{}", Display::close(), leave_seq(self.opts.scrollback)))?;
+        write_out(&format!(
+            "{}{}",
+            Display::close(),
+            leave_seq(self.opts.scrollback)
+        ))?;
         raw.restore();
         write_out("\n\x1b[37;44m[rosh is suspended.]\x1b[m\n")?;
         let _ = rustix::process::kill_current_process_group(rustix::process::Signal::STOP);
@@ -557,7 +598,9 @@ impl Client {
             }
         }
         match error {
-            Some(e) => self.notifications.set_network_error(&format!("sendto: {e}"), now),
+            Some(e) => self
+                .notifications
+                .set_network_error(&format!("sendto: {e}"), now),
             None => self.notifications.clear_network_error(now),
         }
     }

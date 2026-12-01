@@ -8,7 +8,11 @@ use clap::{Parser, Subcommand};
 use rosh::server::{DEFAULT_PORT_HIGH, DEFAULT_PORT_LOW, ServerOptions, run_daemon, run_new};
 
 #[derive(Parser)]
-#[command(name = "rosh-server", version, about = "rosh server (normally started by `rosh` over ssh)")]
+#[command(
+    name = "rosh-server",
+    version,
+    about = "rosh server (normally started by `rosh` over ssh)"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -92,7 +96,10 @@ fn main() -> ExitCode {
         env: args
             .env
             .iter()
-            .filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+            .filter_map(|kv| {
+                kv.split_once('=')
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+            })
             .collect(),
         command: (!args.command.is_empty()).then(|| args.command.clone()),
         network_timeout: env_secs("ROSH_SERVER_NETWORK_TMOUT"),
@@ -109,6 +116,9 @@ fn main() -> ExitCode {
         };
     }
     // Re-run ourselves detached with the same arguments (after "new").
-    let pos = raw.iter().position(|a| a == "new").map_or(raw.len(), |p| p + 1);
+    let pos = raw
+        .iter()
+        .position(|a| a == "new")
+        .map_or(raw.len(), |p| p + 1);
     run_new(&raw[pos..])
 }

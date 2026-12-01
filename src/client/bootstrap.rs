@@ -63,8 +63,7 @@ pub struct Connect {
 #[must_use]
 pub fn shell_quote(s: &str) -> String {
     if !s.is_empty()
-        && s
-            .bytes()
+        && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_./=:,+@%".contains(&b))
     {
         return s.to_string();
@@ -113,7 +112,10 @@ fn remote_command(o: &BootstrapOptions) -> String {
 }
 
 fn parse_connect(line: &str) -> Option<(u16, Key, Option<IpAddr>)> {
-    let mut it = line.trim().strip_prefix("ROSH CONNECT ")?.split_whitespace();
+    let mut it = line
+        .trim()
+        .strip_prefix("ROSH CONNECT ")?
+        .split_whitespace();
     let port = it.next()?.parse().ok()?;
     let key = Key::from_base64(it.next()?).ok()?;
     let ip = it.next().and_then(|s| s.parse().ok());
@@ -156,7 +158,10 @@ fn resolve(host: &str, port: u16, family: Option<Family>) -> Option<SocketAddr> 
 /// Fails if ssh fails, the server does not start, or the address cannot be
 /// determined.
 pub fn start(o: &BootstrapOptions) -> Result<Connect> {
-    let (prog, args) = o.ssh.split_first().ok_or_else(|| anyhow!("empty ssh command"))?;
+    let (prog, args) = o
+        .ssh
+        .split_first()
+        .ok_or_else(|| anyhow!("empty ssh command"))?;
     let mut child = Command::new(prog)
         .args(args)
         .arg("-T")
@@ -168,7 +173,10 @@ pub fn start(o: &BootstrapOptions) -> Result<Connect> {
         .stderr(Stdio::inherit())
         .spawn()
         .with_context(|| format!("cannot run {prog}"))?;
-    let stdout = child.stdout.take().ok_or_else(|| anyhow!("no ssh stdout"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("no ssh stdout"))?;
     let mut found = None;
     for line in BufReader::new(stdout).lines() {
         let Ok(line) = line else { break };
@@ -183,7 +191,9 @@ pub fn start(o: &BootstrapOptions) -> Result<Connect> {
         let _ = child.wait();
     });
     let Some((port, key, hint)) = found else {
-        bail!("did not find rosh-server startup message (is rosh-server installed on the remote host?)");
+        bail!(
+            "did not find rosh-server startup message (is rosh-server installed on the remote host?)"
+        );
     };
 
     let addr = if let Some(ip) = o.addr {

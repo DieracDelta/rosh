@@ -27,7 +27,10 @@ fn start_client(extra: &[&str], cmd: &[&str]) -> Term {
         .output()
         .expect("server");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let line = stdout.lines().find(|l| l.starts_with("ROSH CONNECT")).expect("connect line");
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with("ROSH CONNECT"))
+        .expect("connect line");
     let mut it = line.split_whitespace().skip(2);
     let port = it.next().expect("port").to_string();
     let key = it.next().expect("key").to_string();
@@ -36,7 +39,12 @@ fn start_client(extra: &[&str], cmd: &[&str]) -> Term {
     grantpt(&master).expect("grantpt");
     unlockpt(&master).expect("unlockpt");
     let name = ptsname(&master, Vec::new()).expect("ptsname");
-    let slave = rustix::fs::open(name.as_c_str(), OFlags::RDWR | OFlags::NOCTTY, Mode::empty()).expect("slave");
+    let slave = rustix::fs::open(
+        name.as_c_str(),
+        OFlags::RDWR | OFlags::NOCTTY,
+        Mode::empty(),
+    )
+    .expect("slave");
     tcsetwinsize(
         &slave,
         Winsize {
@@ -73,7 +81,11 @@ fn start_client(extra: &[&str], cmd: &[&str]) -> Term {
             }
         }
     });
-    Term { master, output, child }
+    Term {
+        master,
+        output,
+        child,
+    }
 }
 
 impl Term {
@@ -99,7 +111,11 @@ impl Term {
             if fb.text().contains(what) {
                 return (fb, h);
             }
-            assert!(Instant::now() < deadline, "timeout waiting for {what:?}:\n{}", fb.text());
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting for {what:?}:\n{}",
+                fb.text()
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -129,7 +145,12 @@ fn output_lands_in_local_scrollback_in_order() {
     let mut all: Vec<String> = history.clone();
     all.extend(fb.text().lines().map(str::to_string));
     let numbers: Vec<u32> = all.iter().filter_map(|l| l.trim().parse().ok()).collect();
-    assert_eq!(numbers, (1..=100).collect::<Vec<_>>(), "scrollback:\n{}", all.join("\n"));
+    assert_eq!(
+        numbers,
+        (1..=100).collect::<Vec<_>>(),
+        "scrollback:\n{}",
+        all.join("\n")
+    );
     t.quit();
 }
 

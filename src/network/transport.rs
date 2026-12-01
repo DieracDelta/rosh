@@ -157,7 +157,8 @@ impl<S: SyncState> Sender<S> {
         let interval = Self::send_interval(conn);
         if !self.current.same_as(&self.back().state) {
             let clock = *self.mindelay_clock.get_or_insert(now);
-            self.next_send_time = Some((clock + self.send_mindelay).max(self.back().timestamp + interval));
+            self.next_send_time =
+                Some((clock + self.send_mindelay).max(self.back().timestamp + interval));
         } else if !self.current.same_as(&self.sent[self.assumed].state) && heard_recently {
             let mut t = self.back().timestamp + interval;
             if let Some(clock) = self.mindelay_clock {
@@ -213,7 +214,8 @@ impl<S: SyncState> Sender<S> {
         // multi-fragment state has not been acknowledged and has timed out,
         // resend it verbatim so the receiver can combine fragments.
         if let Some(inf) = &self.in_flight {
-            let still_unacked = self.sent[0].num < inf.new_num && self.sent.iter().any(|s| s.num == inf.new_num);
+            let still_unacked =
+                self.sent[0].num < inf.new_num && self.sent.iter().any(|s| s.num == inf.new_num);
             let timed_out = self.sent[self.assumed].num < inf.new_num;
             if still_unacked && timed_out && !self.shutdown_in_progress {
                 let frags = inf.fragments.clone();
@@ -262,7 +264,9 @@ impl<S: SyncState> Sender<S> {
         let resend = self.current.diff_from(&self.sent[0].state);
         // Resend from the known state if that is no bigger, or bigger by at
         // most 100 bytes while still under 1000 bytes.
-        if resend.len() <= proposed.len() || (resend.len() < 1000 && resend.len() - proposed.len() < 100) {
+        if resend.len() <= proposed.len()
+            || (resend.len() < 1000 && resend.len() - proposed.len() < 100)
+        {
             self.assumed = 0;
             *proposed = resend;
         }
@@ -281,7 +285,13 @@ impl<S: SyncState> Sender<S> {
         self.next_send_time = None;
     }
 
-    fn send_to_receiver(&mut self, diff: Vec<u8>, now: u64, conn: &mut Connection, out: &mut Vec<Vec<u8>>) {
+    fn send_to_receiver(
+        &mut self,
+        diff: Vec<u8>,
+        now: u64,
+        conn: &mut Connection,
+        out: &mut Vec<Vec<u8>>,
+    ) {
         let mut new_num = if self.current.same_as(&self.back().state) {
             self.back().num
         } else {
@@ -322,7 +332,9 @@ impl<S: SyncState> Sender<S> {
         if new_num == SHUTDOWN_NUM {
             self.shutdown_tries += 1;
         }
-        let max_data = conn.payload_budget().saturating_sub(Fragment::MAX_HEADER + 10 + 1 + CHAFF_MAX);
+        let max_data = conn
+            .payload_budget()
+            .saturating_sub(Fragment::MAX_HEADER + 10 + 1 + CHAFF_MAX);
         let frags = self.fragmenter.fragment(&inst, max_data);
         if frags.len() > 1 && new_num != SHUTDOWN_NUM {
             self.in_flight = Some(InFlight {
@@ -334,7 +346,13 @@ impl<S: SyncState> Sender<S> {
         self.pending_data_ack = false;
     }
 
-    fn emit(&mut self, frags: &[Fragment], now: u64, conn: &mut Connection, out: &mut Vec<Vec<u8>>) {
+    fn emit(
+        &mut self,
+        frags: &[Fragment],
+        now: u64,
+        conn: &mut Connection,
+        out: &mut Vec<Vec<u8>>,
+    ) {
         for f in frags {
             let mut w = Writer::with_capacity(f.data.len() + 32);
             w.varint(self.ack_num);
@@ -473,7 +491,12 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
     /// # Errors
     /// Returns an error for forged or malformed datagrams; callers should
     /// log and otherwise ignore these.
-    pub fn recv(&mut self, datagram: &[u8], from: SocketAddr, now: u64) -> Result<RecvOutcome, TransportError> {
+    pub fn recv(
+        &mut self,
+        datagram: &[u8],
+        from: SocketAddr,
+        now: u64,
+    ) -> Result<RecvOutcome, TransportError> {
         let rx = self.conn.open(datagram, from, now)?;
         let mut outcome = RecvOutcome {
             new_state: false,

@@ -219,7 +219,11 @@ impl DrawState {
         if implicit {
             self.new_grapheme();
         }
-        let col = if relative { self.cursor_col as i64 + n } else { n };
+        let col = if relative {
+            self.cursor_col as i64 + n
+        } else {
+            n
+        };
         if implicit {
             self.next_print_will_wrap = col >= self.width as i64;
         }
@@ -371,7 +375,11 @@ impl PartialEq for Framebuffer {
             && self.icon_name == x.icon_name
             && self.clipboard == x.clipboard
             && self.rows.len() == x.rows.len()
-            && self.rows.iter().zip(&x.rows).all(|(a, b)| Arc::ptr_eq(a, b) || a == b)
+            && self
+                .rows
+                .iter()
+                .zip(&x.rows)
+                .all(|(a, b)| Arc::ptr_eq(a, b) || a == b)
     }
 }
 
@@ -615,14 +623,26 @@ impl Framebuffer {
                 }
             }
         }
-        Self::resize_rows(&mut self.rows, width, height, old_width, self.ds.background());
+        Self::resize_rows(
+            &mut self.rows,
+            width,
+            height,
+            old_width,
+            self.ds.background(),
+        );
         if let Some(alt) = &mut self.alt {
             Self::resize_rows(&mut alt.rows, width, height, old_width, Color::Default);
         }
         self.ds.resize(width, height);
     }
 
-    fn resize_rows(rows: &mut Vec<Arc<Row>>, width: usize, height: usize, old_width: usize, bg: Color) {
+    fn resize_rows(
+        rows: &mut Vec<Arc<Row>>,
+        width: usize,
+        height: usize,
+        old_width: usize,
+        bg: Color,
+    ) {
         let kept = rows.len().min(height);
         rows.truncate(height);
         rows.extend(blank_rows(width, height - kept, bg));

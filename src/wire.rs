@@ -178,7 +178,16 @@ mod tests {
 
     #[test]
     fn varint_roundtrip() {
-        for v in [0, 1, 127, 128, 300, u64::from(u32::MAX), u64::MAX - 1, u64::MAX] {
+        for v in [
+            0,
+            1,
+            127,
+            128,
+            300,
+            u64::from(u32::MAX),
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
             let mut w = Writer::new();
             w.varint(v);
             let buf = w.finish();

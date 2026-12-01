@@ -51,12 +51,12 @@ impl Link {
             return;
         }
         let mut at = now + self.delay;
-        if self.rate > 0 {
+        if let Some(ms) = d.len().checked_div(self.rate) {
             if self.queue.len() >= self.queue_limit {
                 return; // tail drop
             }
             let start = self.busy_until.max(now);
-            self.busy_until = start + (d.len() / self.rate) as u64 + 1;
+            self.busy_until = start + ms as u64 + 1;
             at = self.busy_until + self.delay;
         }
         self.queue.push_back((at, d));
@@ -100,7 +100,12 @@ impl Sim {
         );
         client.set_send_delay(1);
         client.current_state_mut().push_resize(w as u16, h as u16);
-        let server = Transport::new(Connection::new_server(&key), terminal.clone(), UserStream::new(), 0);
+        let server = Transport::new(
+            Connection::new_server(&key),
+            terminal.clone(),
+            UserStream::new(),
+            0,
+        );
         Self {
             client,
             server,
@@ -119,7 +124,11 @@ impl Sim {
         self.now += 1;
         let now = self.now;
         for d in self.up.due(now) {
-            if self.server.recv(&d, self.client_addr, now).is_ok_and(|o| o.new_state) {
+            if self
+                .server
+                .recv(&d, self.client_addr, now)
+                .is_ok_and(|o| o.new_state)
+            {
                 let diff = self.server.take_remote_diff();
                 for ev in UserStream::parse_diff(&diff).expect("parse") {
                     match ev {
@@ -208,7 +217,10 @@ fn typing_is_reliable_and_ordered_under_loss() {
             break;
         }
     }
-    assert_eq!(sim.received_input, typed, "every keystroke arrives exactly once, in order");
+    assert_eq!(
+        sim.received_input, typed,
+        "every keystroke arrives exactly once, in order"
+    );
     sim.run_until_converged(20_000);
     let text = sim.client.latest_remote().state.fb().text();
     assert!(text.starts_with("abcdefghij"), "{text}");
@@ -254,7 +266,10 @@ fn large_redraw_over_slow_link_with_changing_screen() {
             break;
         }
     }
-    assert!(seen_full, "big redraw never completed while the screen kept changing");
+    assert!(
+        seen_full,
+        "big redraw never completed while the screen kept changing"
+    );
 }
 
 #[test]

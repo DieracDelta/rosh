@@ -351,7 +351,9 @@ impl Row {
 
     #[must_use]
     pub fn is_blank(&self) -> bool {
-        self.cells.iter().all(|c| c.is_empty() && c.renditions == Renditions::default())
+        self.cells
+            .iter()
+            .all(|c| c.is_empty() && c.renditions == Renditions::default())
     }
 }
 

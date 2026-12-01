@@ -124,8 +124,12 @@ pub fn run_daemon(opts: &ServerOptions, detach: bool) -> Result<()> {
         // New session: no controlling terminal, immune to ssh's SIGHUP.
         let _ = rustix::process::setsid();
     }
-    let socket = sys::bind_udp(opts.bind_ip, opts.port_low, opts.port_high)
-        .with_context(|| format!("cannot bind UDP port in {}:{}", opts.port_low, opts.port_high))?;
+    let socket = sys::bind_udp(opts.bind_ip, opts.port_low, opts.port_high).with_context(|| {
+        format!(
+            "cannot bind UDP port in {}:{}",
+            opts.port_low, opts.port_high
+        )
+    })?;
     let port = socket.local_addr()?.port();
     let key = Key::generate()?;
 
@@ -144,7 +148,10 @@ pub fn run_daemon(opts: &ServerOptions, detach: bool) -> Result<()> {
         rustix::stdio::dup2_stdout(&null)?;
         match std::env::var_os("ROSH_SERVER_LOG") {
             Some(path) => {
-                let log = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+                let log = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)?;
                 rustix::stdio::dup2_stderr(&log)?;
             }
             None => rustix::stdio::dup2_stderr(&null)?,
@@ -174,7 +181,12 @@ fn serve(opts: &ServerOptions, socket: &UdpSocket, key: &Key) -> Result<()> {
     let mut s = Server {
         opts,
         socket,
-        net: Transport::new(Connection::new_server(key), terminal.clone(), UserStream::new(), start),
+        net: Transport::new(
+            Connection::new_server(key),
+            terminal.clone(),
+            UserStream::new(),
+            start,
+        ),
         terminal,
         pty: None,
         to_pty: VecDeque::new(),
@@ -244,14 +256,19 @@ fn serve(opts: &ServerOptions, socket: &UdpSocket, key: &Key) -> Result<()> {
                 break;
             }
         }
-        if s.net.shutdown_in_progress() && (s.net.shutdown_acknowledged() || s.net.shutdown_ack_timed_out(now)) {
+        if s.net.shutdown_in_progress()
+            && (s.net.shutdown_acknowledged() || s.net.shutdown_ack_timed_out(now))
+        {
             break;
         }
         if s.net.counterparty_shutdown_ack_sent() {
             break;
         }
         if s.net.remote_state_num() == 0 && now - start >= TIMEOUT_IF_NO_CLIENT {
-            eprintln!("rosh-server: no connection within {}s", TIMEOUT_IF_NO_CLIENT / 1000);
+            eprintln!(
+                "rosh-server: no connection within {}s",
+                TIMEOUT_IF_NO_CLIENT / 1000
+            );
             break;
         }
 
@@ -316,7 +333,8 @@ impl Server<'_> {
             }
         }
         if had_input || resized.is_some() {
-            self.terminal.register_input_frame(self.last_remote_num, now);
+            self.terminal
+                .register_input_frame(self.last_remote_num, now);
         }
         if self.pty.is_none() && !self.net.shutdown_in_progress() {
             let (w, h) = self.size.unwrap_or((80, 24));
@@ -397,10 +415,10 @@ impl Server<'_> {
             return;
         };
         for d in datagrams {
-            if let Err(e) = self.socket.send_to(&d, addr) {
-                if sys::is_msgsize(&e) {
-                    self.net.connection_mut().shrink_datagram_size();
-                }
+            if let Err(e) = self.socket.send_to(&d, addr)
+                && sys::is_msgsize(&e)
+            {
+                self.net.connection_mut().shrink_datagram_size();
             }
         }
     }

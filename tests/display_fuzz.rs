@@ -24,16 +24,67 @@ impl Rng {
 
 fn random_chunk(rng: &mut Rng, w: usize, h: usize) -> String {
     let words = [
-        "hello", "x", "  ", "中文", "e\u{301}", "\u{301}", "😀", "abc def", "\t", "\r\n", "\n", "\r", "\x08",
-        "─│┌", "\u{a0}", "ﾊﾟ",
+        "hello",
+        "x",
+        "  ",
+        "中文",
+        "e\u{301}",
+        "\u{301}",
+        "😀",
+        "abc def",
+        "\t",
+        "\r\n",
+        "\n",
+        "\r",
+        "\x08",
+        "─│┌",
+        "\u{a0}",
+        "ﾊﾟ",
     ];
     let seqs = [
-        "\x1b[K", "\x1b[1K", "\x1b[2K", "\x1b[J", "\x1b[1J", "\x1b[2J", "\x1b[L", "\x1b[2M", "\x1b[3@", "\x1b[2P",
-        "\x1b[4X", "\x1b[S", "\x1b[2T", "\x1b[0m", "\x1b[1;31m", "\x1b[44m", "\x1b[7m", "\x1b[38;5;123m",
-        "\x1b[48;2;1;2;3m", "\x1b[4m", "\x1b[?25l", "\x1b[?25h", "\x1b[?7l", "\x1b[?7h", "\x1b[4h", "\x1b[4l",
-        "\x1bM", "\x1bD", "\x1bE", "\x1b7", "\x1b8", "\x1b[?1049h", "\x1b[?1049l", "\x1b[?2004h",
-        "\x1b[?1000h", "\x1b[?1006h", "\x1b[3 q", "\x1b]0;title\x07", "\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\",
-        "\x1b(0lqk\x1b(B", "\x1b[r", "\x07", "\x1b[5b",
+        "\x1b[K",
+        "\x1b[1K",
+        "\x1b[2K",
+        "\x1b[J",
+        "\x1b[1J",
+        "\x1b[2J",
+        "\x1b[L",
+        "\x1b[2M",
+        "\x1b[3@",
+        "\x1b[2P",
+        "\x1b[4X",
+        "\x1b[S",
+        "\x1b[2T",
+        "\x1b[0m",
+        "\x1b[1;31m",
+        "\x1b[44m",
+        "\x1b[7m",
+        "\x1b[38;5;123m",
+        "\x1b[48;2;1;2;3m",
+        "\x1b[4m",
+        "\x1b[?25l",
+        "\x1b[?25h",
+        "\x1b[?7l",
+        "\x1b[?7h",
+        "\x1b[4h",
+        "\x1b[4l",
+        "\x1bM",
+        "\x1bD",
+        "\x1bE",
+        "\x1b7",
+        "\x1b8",
+        "\x1b[?1049h",
+        "\x1b[?1049l",
+        "\x1b[?2004h",
+        "\x1b[?1000h",
+        "\x1b[?1006h",
+        "\x1b[3 q",
+        "\x1b]0;title\x07",
+        "\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\",
+        "\x1b(0lqk\x1b(B",
+        "\x1b[r",
+        "\x07",
+        "\x1b[5b",
     ];
     let mut s = String::new();
     for _ in 0..rng.below(12) + 1 {
@@ -68,18 +119,24 @@ fn assert_same(got: &Framebuffer, want: &Framebuffer, ctx: &str) {
     assert_eq!(got.height(), want.height(), "{ctx}");
     for y in 0..want.height() {
         let wcells = &want.row(y).cells;
-        let same = got.row(y).cells.iter().zip(wcells).enumerate().all(|(i, (a, b))| {
-            if i > 0 && wcells[i - 1].wide {
-                return true; // placeholder behind a wide character
-            }
-            // An empty cell and a space look the same; a repaint may turn
-            // one into the other.
-            let spaceish = |c: &rosh::terminal::cell::Cell| c.is_empty() || c.text() == " ";
-            a.renditions == b.renditions
-                && a.hyperlink == b.hyperlink
-                && a.wide == b.wide
-                && (a.contents == b.contents || (spaceish(a) && spaceish(b)))
-        });
+        let same = got
+            .row(y)
+            .cells
+            .iter()
+            .zip(wcells)
+            .enumerate()
+            .all(|(i, (a, b))| {
+                if i > 0 && wcells[i - 1].wide {
+                    return true; // placeholder behind a wide character
+                }
+                // An empty cell and a space look the same; a repaint may turn
+                // one into the other.
+                let spaceish = |c: &rosh::terminal::cell::Cell| c.is_empty() || c.text() == " ";
+                a.renditions == b.renditions
+                    && a.hyperlink == b.hyperlink
+                    && a.wide == b.wide
+                    && (a.contents == b.contents || (spaceish(a) && spaceish(b)))
+            });
         if !same {
             let bad: Vec<_> = got
                 .row(y)
@@ -90,11 +147,23 @@ fn assert_same(got: &Framebuffer, want: &Framebuffer, ctx: &str) {
                 .filter(|(_, (a, b))| a != b)
                 .map(|(i, (a, b))| format!("col {i}: got {a:?} want {b:?}"))
                 .collect();
-            panic!("row {y}: got {:?} want {:?}: {bad:#?} {ctx}", got.row(y).text(), want.row(y).text());
+            panic!(
+                "row {y}: got {:?} want {:?}: {bad:#?} {ctx}",
+                got.row(y).text(),
+                want.row(y).text()
+            );
         }
     }
-    assert_eq!(got.ds.cursor_row(), want.ds.cursor_row(), "cursor row: {ctx}");
-    assert_eq!(got.ds.cursor_col(), want.ds.cursor_col(), "cursor col: {ctx}");
+    assert_eq!(
+        got.ds.cursor_row(),
+        want.ds.cursor_row(),
+        "cursor row: {ctx}"
+    );
+    assert_eq!(
+        got.ds.cursor_col(),
+        want.ds.cursor_col(),
+        "cursor col: {ctx}"
+    );
     assert_eq!(got.ds, want.ds, "draw state: {ctx}");
 }
 
@@ -122,7 +191,15 @@ fn display_diff_roundtrip_fuzz() {
                 let diff = d.new_frame(true, &last_sent, &server);
                 let mut replay = client.clone();
                 feed(&mut replay, diff.as_bytes());
-                assert_same(&replay, &server, &format!("seed {seed} step {step} {w}x{h} chunk {chunk:?} diff {diff:?} server {:?} client {:?}", server.text(), client.text()));
+                assert_same(
+                    &replay,
+                    &server,
+                    &format!(
+                        "seed {seed} step {step} {w}x{h} chunk {chunk:?} diff {diff:?} server {:?} client {:?}",
+                        server.text(),
+                        client.text()
+                    ),
+                );
             }
             let diff = display.new_frame(true, &last_sent, &server);
             feed(&mut client, diff.as_bytes());
@@ -132,7 +209,14 @@ fn display_diff_roundtrip_fuzz() {
             let full = display.new_frame(false, &server, &server);
             let mut fresh = Framebuffer::new(w, h);
             feed(&mut fresh, full.as_bytes());
-            assert_same(&fresh, &server, &format!("full seed {seed} step {step} {w}x{h} full {full:?} wraps {:?}", (0..h).map(|y| server.row(y).wrap).collect::<Vec<_>>()));
+            assert_same(
+                &fresh,
+                &server,
+                &format!(
+                    "full seed {seed} step {step} {w}x{h} full {full:?} wraps {:?}",
+                    (0..h).map(|y| server.row(y).wrap).collect::<Vec<_>>()
+                ),
+            );
         }
     }
 }

@@ -80,7 +80,10 @@ fn main() -> ExitCode {
     };
 
     let (key, addr) = if let Some(addr) = cli.connect {
-        let Some(key) = std::env::var("ROSH_KEY").ok().and_then(|k| Key::from_base64(&k).ok()) else {
+        let Some(key) = std::env::var("ROSH_KEY")
+            .ok()
+            .and_then(|k| Key::from_base64(&k).ok())
+        else {
             eprintln!("rosh: --connect needs the session key in $ROSH_KEY");
             return ExitCode::FAILURE;
         };

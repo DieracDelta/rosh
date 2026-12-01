@@ -157,7 +157,11 @@ impl OverlayCell {
         }
         let current = fb.cell(row, self.c.col);
         if current.contents_match(&self.replacement) {
-            if self.original_contents.iter().any(|o| o.contents_match(&self.replacement)) {
+            if self
+                .original_contents
+                .iter()
+                .any(|o| o.contents_match(&self.replacement))
+            {
                 return Validity::CorrectNoCredit;
             }
             return Validity::Correct;
@@ -166,7 +170,11 @@ impl OverlayCell {
     }
 
     fn apply(&self, fb: &mut Framebuffer, confirmed_epoch: u64, row: usize, flag: bool) {
-        if !self.c.active || row >= fb.height() || self.c.col >= fb.width() || self.c.tentative(confirmed_epoch) {
+        if !self.c.active
+            || row >= fb.height()
+            || self.c.col >= fb.width()
+            || self.c.tentative(confirmed_epoch)
+        {
             return;
         }
         let col = self.c.col;
@@ -292,7 +300,11 @@ impl PredictionEngine {
     }
 
     fn active(&self) -> bool {
-        !self.cursors.is_empty() || self.overlays.iter().any(|r| r.cells.iter().any(|c| c.c.active))
+        !self.cursors.is_empty()
+            || self
+                .overlays
+                .iter()
+                .any(|r| r.cells.iter().any(|c| c.c.active))
     }
 
     pub fn reset(&mut self) {
@@ -339,7 +351,11 @@ impl PredictionEngine {
     fn kill_epoch(&mut self, epoch: u64, fb: &Framebuffer) {
         self.cursors.retain(|c| !c.c.tentative(epoch - 1));
         let mut c = CursorMove {
-            c: Conditional::new(self.local_frame_sent + 1, fb.ds.cursor_col(), self.prediction_epoch),
+            c: Conditional::new(
+                self.local_frame_sent + 1,
+                fb.ds.cursor_col(),
+                self.prediction_epoch,
+            ),
             row: fb.ds.cursor_row(),
         };
         c.c.active = true;
@@ -361,7 +377,9 @@ impl PredictionEngine {
         let epoch = self.prediction_epoch;
         self.overlays.push(OverlayRow {
             row_num,
-            cells: (0..num_cols).map(|i| OverlayCell::new(0, i, epoch)).collect(),
+            cells: (0..num_cols)
+                .map(|i| OverlayCell::new(0, i, epoch))
+                .collect(),
         });
         self.overlays.len() - 1
     }
@@ -425,7 +443,8 @@ impl PredictionEngine {
                         }
                         if now.saturating_sub(cell.c.prediction_time) < GLITCH_THRESHOLD
                             && self.glitch_trigger > 0
-                            && now.saturating_sub(GLITCH_REPAIR_MININTERVAL) >= self.last_quick_confirmation
+                            && now.saturating_sub(GLITCH_REPAIR_MININTERVAL)
+                                >= self.last_quick_confirmation
                         {
                             self.glitch_trigger -= 1;
                             self.last_quick_confirmation = now;
@@ -442,7 +461,9 @@ impl PredictionEngine {
                         let age = now.saturating_sub(cell.c.prediction_time);
                         if age >= GLITCH_FLAG_THRESHOLD {
                             self.glitch_trigger = GLITCH_REPAIR_COUNT * 2;
-                        } else if age >= GLITCH_THRESHOLD && self.glitch_trigger < GLITCH_REPAIR_COUNT {
+                        } else if age >= GLITCH_THRESHOLD
+                            && self.glitch_trigger < GLITCH_REPAIR_COUNT
+                        {
                             self.glitch_trigger = GLITCH_REPAIR_COUNT;
                         }
                     }
@@ -463,7 +484,8 @@ impl PredictionEngine {
                 return;
             }
         }
-        self.cursors.retain(|c| c.validity(fb, late) == Validity::Pending);
+        self.cursors
+            .retain(|c| c.validity(fb, late) == Validity::Pending);
     }
 
     /// Draw predictions onto `fb`.
@@ -499,7 +521,11 @@ impl PredictionEngine {
 
         // The local terminal is in application cursor mode; treat
         // `ESC O x` like `ESC [ x`.
-        let byte = if self.last_byte == 0x1b && byte == b'O' { b'[' } else { byte };
+        let byte = if self.last_byte == 0x1b && byte == b'O' {
+            b'['
+        } else {
+            byte
+        };
         let after_escape = self.last_byte == 0x1b;
         self.last_byte = byte;
         if (byte == 0x7f || byte == 0x08) && !after_escape {
@@ -632,7 +658,11 @@ impl PredictionEngine {
             } else {
                 let p = &self.overlays[ri].cells[i - 1];
                 if p.c.active {
-                    if p.unknown { None } else { Some(p.replacement.clone()) }
+                    if p.unknown {
+                        None
+                    } else {
+                        Some(p.replacement.clone())
+                    }
                 } else {
                     Some(fb.cell(row, i - 1).clone())
                 }
@@ -754,7 +784,13 @@ impl NotificationEngine {
         self.escape_key_string = format!(" [To quit: {name} .]");
     }
 
-    pub fn set_notification(&mut self, msg: &str, permanent: bool, show_quit_keystroke: bool, now: u64) {
+    pub fn set_notification(
+        &mut self,
+        msg: &str,
+        permanent: bool,
+        show_quit_keystroke: bool,
+        now: u64,
+    ) {
         msg.clone_into(&mut self.message);
         self.message_expiration = if permanent { u64::MAX } else { now + 1000 };
         self.message_is_network_error = false;
@@ -781,7 +817,8 @@ impl NotificationEngine {
 
     #[must_use]
     pub fn wait_time(&self, now: u64) -> Option<u64> {
-        let mut next = (self.message_expiration != u64::MAX).then(|| self.message_expiration.saturating_sub(now));
+        let mut next = (self.message_expiration != u64::MAX)
+            .then(|| self.message_expiration.saturating_sub(now));
         if self.need_countup(now) {
             // After a minute disconnected, update less often to save power.
             let interval = if now.saturating_sub(self.last_word_from_server) > 60_000 {
@@ -821,7 +858,10 @@ impl NotificationEngine {
             ""
         };
         let text = if self.message.is_empty() {
-            format!("rosh: Last {explanation} {} ago.{keys}", human_duration(elapsed, "seconds"))
+            format!(
+                "rosh: Last {explanation} {} ago.{keys}",
+                human_duration(elapsed, "seconds")
+            )
         } else if !expired {
             format!("rosh: {}{keys}", self.message)
         } else {
@@ -939,6 +979,12 @@ mod tests {
         n.set_escape_key_string("Ctrl-^");
         let mut fb = Framebuffer::new(60, 3);
         n.apply(&mut fb, 7000);
-        assert!(fb.row(0).text().starts_with("rosh: Last contact 7 seconds ago."), "{}", fb.row(0).text());
+        assert!(
+            fb.row(0)
+                .text()
+                .starts_with("rosh: Last contact 7 seconds ago."),
+            "{}",
+            fb.row(0).text()
+        );
     }
 }

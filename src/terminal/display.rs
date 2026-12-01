@@ -44,9 +44,19 @@ impl Display {
     /// Settings for a real local terminal, guessed from `$TERM`.
     #[must_use]
     pub fn for_term(term: &str) -> Self {
-        let bce = ["xterm", "tmux", "kitty", "alacritty", "foot", "wezterm", "ghostty", "vte", "rxvt"]
-            .iter()
-            .any(|p| term.contains(p));
+        let bce = [
+            "xterm",
+            "tmux",
+            "kitty",
+            "alacritty",
+            "foot",
+            "wezterm",
+            "ghostty",
+            "vte",
+            "rxvt",
+        ]
+        .iter()
+        .any(|p| term.contains(p));
         Self {
             has_ech: true,
             has_bce: bce,
@@ -81,12 +91,19 @@ impl Display {
 
         if self.has_title
             && f.is_title_initialized()
-            && (!initialized || f.icon_name() != last.icon_name() || f.window_title() != last.window_title())
+            && (!initialized
+                || f.icon_name() != last.icon_name()
+                || f.window_title() != last.window_title())
         {
             if f.icon_name() == f.window_title() {
                 let _ = write!(frame.out, "\x1b]0;{}\x07", f.window_title());
             } else {
-                let _ = write!(frame.out, "\x1b]1;{}\x07\x1b]2;{}\x07", f.icon_name(), f.window_title());
+                let _ = write!(
+                    frame.out,
+                    "\x1b]1;{}\x07\x1b]2;{}\x07",
+                    f.icon_name(),
+                    f.window_title()
+                );
             }
         }
 
@@ -97,7 +114,11 @@ impl Display {
         }
 
         if !initialized || f.ds.reverse_video != last.ds.reverse_video {
-            frame.out.push_str(if f.ds.reverse_video { "\x1b[?5h" } else { "\x1b[?5l" });
+            frame.out.push_str(if f.ds.reverse_video {
+                "\x1b[?5h"
+            } else {
+                "\x1b[?5l"
+            });
         }
 
         if !initialized || f.width() != last.width() || f.height() != last.height() {
@@ -128,7 +149,9 @@ impl Display {
         if initialized {
             if last.width() < width {
                 for r in &mut rows {
-                    Arc::make_mut(r).cells.resize(width, Cell::blank(Color::Default));
+                    Arc::make_mut(r)
+                        .cells
+                        .resize(width, Cell::blank(Color::Default));
                 }
             }
             if rows.len() < height {
@@ -139,7 +162,7 @@ impl Display {
 
         let mut wrap = false;
         for y in 0..height {
-            let old = if initialized { Some(&rows[y]) } else { None };
+            let old = if initialized { rows.get(y) } else { None };
             wrap = self.put_row(&mut frame, f, y, old, wrap);
         }
 
@@ -151,19 +174,29 @@ impl Display {
         }
 
         if !initialized || f.ds.cursor_visible != frame.cursor_visible {
-            frame.out.push_str(if f.ds.cursor_visible { "\x1b[?25h" } else { "\x1b[?25l" });
+            frame.out.push_str(if f.ds.cursor_visible {
+                "\x1b[?25h"
+            } else {
+                "\x1b[?25l"
+            });
         }
 
         frame.update_rendition(f.ds.renditions, !initialized);
         frame.update_hyperlink(f.ds.hyperlink.as_ref(), !initialized);
 
         if !initialized || f.ds.bracketed_paste != last.ds.bracketed_paste {
-            frame.out.push_str(if f.ds.bracketed_paste { "\x1b[?2004h" } else { "\x1b[?2004l" });
+            frame.out.push_str(if f.ds.bracketed_paste {
+                "\x1b[?2004h"
+            } else {
+                "\x1b[?2004l"
+            });
         }
 
         if !initialized || f.ds.mouse_reporting_mode != last.ds.mouse_reporting_mode {
             if f.ds.mouse_reporting_mode == 0 {
-                frame.out.push_str("\x1b[?1003l\x1b[?1002l\x1b[?1001l\x1b[?1000l");
+                frame
+                    .out
+                    .push_str("\x1b[?1003l\x1b[?1002l\x1b[?1001l\x1b[?1000l");
             } else {
                 if last.ds.mouse_reporting_mode != 0 && initialized {
                     let _ = write!(frame.out, "\x1b[?{}l", last.ds.mouse_reporting_mode);
@@ -173,11 +206,19 @@ impl Display {
         }
 
         if !initialized || f.ds.mouse_focus_event != last.ds.mouse_focus_event {
-            frame.out.push_str(if f.ds.mouse_focus_event { "\x1b[?1004h" } else { "\x1b[?1004l" });
+            frame.out.push_str(if f.ds.mouse_focus_event {
+                "\x1b[?1004h"
+            } else {
+                "\x1b[?1004l"
+            });
         }
 
         if !initialized || f.ds.mouse_alternate_scroll != last.ds.mouse_alternate_scroll {
-            frame.out.push_str(if f.ds.mouse_alternate_scroll { "\x1b[?1007h" } else { "\x1b[?1007l" });
+            frame.out.push_str(if f.ds.mouse_alternate_scroll {
+                "\x1b[?1007h"
+            } else {
+                "\x1b[?1007l"
+            });
         }
 
         if !initialized || f.ds.mouse_encoding_mode != last.ds.mouse_encoding_mode {
@@ -209,7 +250,9 @@ impl Display {
         let Some(k) = (1..h).find(|&k| rows[k].id() == first_id) else {
             return;
         };
-        let matched = (0..h - k).take_while(|&i| f.rows()[i].id() == rows[i + k].id()).count();
+        let matched = (0..h - k)
+            .take_while(|&i| f.rows()[i].id() == rows[i + k].id())
+            .count();
         let bottom = k + matched - 1; // last row of the scrolled region
         // Not worth it if nothing that moved still has the same contents.
         let useful = (0..matched).any(|i| {
@@ -236,13 +279,24 @@ impl Display {
 
         let blank = Arc::new(Row::new(f.width(), Color::Default));
         for i in 0..=bottom {
-            rows[i] = if i + k <= bottom { rows[i + k].clone() } else { blank.clone() };
+            rows[i] = if i + k <= bottom {
+                rows[i + k].clone()
+            } else {
+                blank.clone()
+            };
         }
         let _ = self;
     }
 
     /// Draw one row. Returns whether the next row continues via a wrap.
-    fn put_row(&self, frame: &mut FrameState, f: &Framebuffer, y: usize, old: Option<&Arc<Row>>, wrap: bool) -> bool {
+    fn put_row(
+        &self,
+        frame: &mut FrameState,
+        f: &Framebuffer,
+        y: usize,
+        old: Option<&Arc<Row>>,
+        wrap: bool,
+    ) -> bool {
         let row_arc = &f.rows()[y];
         let row: &Row = row_arc;
         let width = f.width();
@@ -376,7 +430,9 @@ impl Display {
     }
 
     fn can_use_erase(&self, frame: &FrameState) -> bool {
-        self.has_bce || (frame.current_rendition == Renditions::default() && frame.current_hyperlink.is_none())
+        self.has_bce
+            || (frame.current_rendition == Renditions::default()
+                && frame.current_hyperlink.is_none())
     }
 }
 
@@ -444,12 +500,14 @@ impl FrameState {
                 if last_x != 0 {
                     self.out.push('\r');
                 }
-                self.out.extend(std::iter::repeat_n('\n', (y - last_y) as usize));
+                self.out
+                    .extend(std::iter::repeat_n('\n', (y - last_y) as usize));
                 return;
             }
             // So are backspaces.
             if y == last_y && (-4..0).contains(&(x - last_x)) {
-                self.out.extend(std::iter::repeat_n('\x08', (last_x - x) as usize));
+                self.out
+                    .extend(std::iter::repeat_n('\x08', (last_x - x) as usize));
                 return;
             }
         }
@@ -495,7 +553,11 @@ mod tests {
         feed(&mut replay, diff.as_bytes());
         assert_eq!(replay.text(), new.text(), "diff {diff:?}");
         for y in 0..new.height() {
-            assert_eq!(replay.row(y).cells, new.row(y).cells, "row {y} diff {diff:?}");
+            assert_eq!(
+                replay.row(y).cells,
+                new.row(y).cells,
+                "row {y} diff {diff:?}"
+            );
         }
         assert_eq!(replay.ds, new.ds, "diff {diff:?}");
 
@@ -540,10 +602,16 @@ mod tests {
         let mut a = Framebuffer::new(8, 4);
         feed(&mut a, b"hello");
         let mut b = a.clone();
-        feed(&mut b, "\x1b[1;31mred\x1b[44m   \x1b[0m中文 wraps here and more".as_bytes());
+        feed(
+            &mut b,
+            "\x1b[1;31mred\x1b[44m   \x1b[0m中文 wraps here and more".as_bytes(),
+        );
         check_roundtrip(&a, &b);
         let mut c = b.clone();
-        feed(&mut c, b"\x1b[2J\x1b[H\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[5 q");
+        feed(
+            &mut c,
+            b"\x1b[2J\x1b[H\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[5 q",
+        );
         check_roundtrip(&b, &c);
     }
 

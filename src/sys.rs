@@ -63,7 +63,10 @@ impl Signals {
 ///
 /// # Errors
 /// Propagates unexpected `poll` failures.
-pub fn wait(fds: &[(std::os::fd::BorrowedFd<'_>, bool)], timeout_ms: Option<u64>) -> io::Result<Vec<(bool, bool)>> {
+pub fn wait(
+    fds: &[(std::os::fd::BorrowedFd<'_>, bool)],
+    timeout_ms: Option<u64>,
+) -> io::Result<Vec<(bool, bool)>> {
     let mut pfds: Vec<PollFd<'_>> = fds
         .iter()
         .map(|(fd, w)| {
@@ -151,7 +154,9 @@ pub fn recv_all(sock: &UdpSocket, limit: usize) -> Vec<(Vec<u8>, SocketAddr)> {
     let mut buf = vec![0u8; crate::network::connection::RECEIVE_MTU + 1];
     while out.len() < limit {
         match sock.recv_from(&mut buf) {
-            Ok((n, from)) if n <= crate::network::connection::RECEIVE_MTU => out.push((buf[..n].to_vec(), from)),
+            Ok((n, from)) if n <= crate::network::connection::RECEIVE_MTU => {
+                out.push((buf[..n].to_vec(), from))
+            }
             Ok(_) => {} // oversize: not ours
             Err(_) => break,
         }

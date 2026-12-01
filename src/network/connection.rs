@@ -177,7 +177,12 @@ impl Connection {
     /// # Errors
     /// Fails for forged, reflected, or malformed datagrams. Such errors
     /// should be ignored by the caller: they are noise, not fatal.
-    pub fn open(&mut self, datagram: &[u8], from: SocketAddr, now: u64) -> Result<Received, RecvError> {
+    pub fn open(
+        &mut self,
+        datagram: &[u8],
+        from: SocketAddr,
+        now: u64,
+    ) -> Result<Received, RecvError> {
         let Opened {
             direction,
             seq,
@@ -279,6 +284,9 @@ mod tests {
         let key = Key::generate().expect("rng");
         let mut client = Connection::new_client(&key, addr(1));
         let d = client.seal(b"hi", 0);
-        assert!(matches!(client.open(&d, addr(1), 0), Err(RecvError::WrongDirection)));
+        assert!(matches!(
+            client.open(&d, addr(1), 0),
+            Err(RecvError::WrongDirection)
+        ));
     }
 }
