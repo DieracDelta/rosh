@@ -182,6 +182,87 @@ impl Sockets {
     }
 }
 
+/// Picks the local terminal's answers to our OSC 10/11/12 color queries
+/// out of the keyboard input (they arrive on stdin), so they can be passed
+/// to the server instead of being typed into the session.
+#[derive(Default)]
+struct ColorReplies {
+    pending: Vec<u8>,
+    /// Replies are only expected shortly after asking.
+    until: u64,
+}
+
+impl ColorReplies {
+    const QUERY: &'static str = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b]12;?\x1b\\";
+    const WINDOW_MS: u64 = 2000;
+
+    /// Split `input` into keyboard bytes and complete replies.
+    fn filter(&mut self, input: &[u8], now: u64) -> (Vec<u8>, Vec<(u8, String)>) {
+        let mut keys = Vec::with_capacity(input.len());
+        let mut replies = Vec::new();
+        for &b in input {
+            if self.pending.is_empty() {
+                if b == 0x1b && now <= self.until {
+                    self.pending.push(b);
+                } else {
+                    keys.push(b);
+                }
+                continue;
+            }
+            self.pending.push(b);
+            match Self::classify(&self.pending) {
+                Some(true) => {
+                    if let Some(r) = Self::parse(&self.pending) {
+                        replies.push(r);
+                    }
+                    self.pending.clear();
+                }
+                Some(false) => {}
+                None => keys.append(&mut self.pending),
+            }
+        }
+        if !self.pending.is_empty() && now > self.until {
+            keys.append(&mut self.pending);
+        }
+        (keys, replies)
+    }
+
+    /// `Some(true)`: a complete reply; `Some(false)`: could still become
+    /// one; `None`: not a reply.
+    fn classify(buf: &[u8]) -> Option<bool> {
+        const PREFIX: &[u8] = b"\x1b]1";
+        if buf.len() > 64 {
+            return None;
+        }
+        for (i, &b) in buf.iter().enumerate() {
+            let ok = match i {
+                0..=2 => b == PREFIX[i],
+                3 => (b'0'..=b'2').contains(&b),
+                4 => b == b';',
+                _ => {
+                    if b == 0x07 || (b == b'\\' && buf[i - 1] == 0x1b) {
+                        return (i == buf.len() - 1).then_some(true);
+                    }
+                    b.is_ascii_alphanumeric() || b == b':' || b == b'/' || b == b'#' || b == 0x1b
+                }
+            };
+            if !ok {
+                return None;
+            }
+        }
+        Some(false)
+    }
+
+    fn parse(buf: &[u8]) -> Option<(u8, String)> {
+        let idx = buf[3] - b'0';
+        let body = &buf[5..];
+        let body = body
+            .strip_suffix(b"\x07")
+            .or_else(|| body.strip_suffix(b"\x1b\\"))?;
+        Some((idx, String::from_utf8(body.to_vec()).ok()?))
+    }
+}
+
 /// Restores the terminal on drop.
 struct RawMode {
     saved: Termios,
@@ -268,6 +349,7 @@ struct Client {
     /// Index of the next server channel event to handle.
     chan_consumed: u64,
     last_input: u64,
+    colors: ColorReplies,
 }
 
 /// Run an interactive session against `server`. Returns whether the
@@ -342,6 +424,10 @@ pub fn run(key: &Key, servers: Vec<SocketAddr>, opts: ClientOptions) -> Result<b
         mux,
         chan_consumed: 0,
         last_input: now,
+        colors: ColorReplies {
+            pending: Vec::new(),
+            until: now + ColorReplies::WINDOW_MS,
+        },
     };
     let init = c.display.new_frame(false, &c.local, &c.local);
     // In scrollback mode, first scroll what is on screen into the local
@@ -351,7 +437,11 @@ pub fn run(key: &Key, servers: Vec<SocketAddr>, opts: ClientOptions) -> Result<b
     } else {
         String::new()
     };
-    write_out(&format!("{}{keep}{init}", enter_seq(c.opts.scrollback)))?;
+    write_out(&format!(
+        "{}{keep}{init}{}",
+        enter_seq(c.opts.scrollback),
+        ColorReplies::QUERY
+    ))?;
 
     let mut clean = false;
     let stdin = io::stdin();
@@ -747,6 +837,27 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn color_replies_are_filtered_from_keys() {
+        let mut f = ColorReplies {
+            pending: Vec::new(),
+            until: 1000,
+        };
+        let (keys, r) = f.filter(b"ab\x1b]11;rgb:0000/0000/0000\x1b\\c\x1b]10;rgb:ff", 10);
+        assert_eq!(keys, b"abc");
+        assert_eq!(r, vec![(1, "rgb:0000/0000/0000".to_string())]);
+        let (keys, r) = f.filter(b"ff/ffff/ffff\x07\x1b[A", 20);
+        assert_eq!(keys, b"\x1b[A");
+        assert_eq!(r, vec![(0, "rgb:ffff/ffff/ffff".to_string())]);
+        // Alt-] typed by the user is passed through.
+        let (keys, _) = f.filter(b"\x1b]x", 30);
+        assert_eq!(keys, b"\x1b]x");
+        // After the window, nothing is filtered.
+        let (keys, r) = f.filter(b"\x1b]11;rgb:1/2/3\x07", 5000);
+        assert!(r.is_empty());
+        assert_eq!(keys, b"\x1b]11;rgb:1/2/3\x07");
+    }
 
     #[test]
     fn escape_keys() {

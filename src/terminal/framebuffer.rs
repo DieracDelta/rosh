@@ -366,6 +366,9 @@ pub struct Framebuffer {
     /// Record rows that scroll off the top of the primary screen.
     record_scrollback: bool,
     scrolled_off: Vec<Rc<Row>>,
+    /// Colors (OSC 10, 11, 12) reported by the client's terminal, used to
+    /// answer applications' color queries. Not part of the displayed state.
+    reported_colors: Option<Rc<[Option<String>; 3]>>,
 }
 
 impl PartialEq for Framebuffer {
@@ -411,7 +414,23 @@ impl Framebuffer {
             alt: None,
             record_scrollback: false,
             scrolled_off: Vec::new(),
+            reported_colors: None,
         }
+    }
+
+    /// Color `idx` (0 = foreground, 1 = background, 2 = cursor) as the
+    /// client's terminal reported it, e.g. `rgb:ffff/ffff/ffff`.
+    #[must_use]
+    pub fn reported_color(&self, idx: usize) -> Option<&str> {
+        self.reported_colors.as_ref()?.get(idx)?.as_deref()
+    }
+
+    pub fn set_reported_color(&mut self, idx: usize, value: String) {
+        let mut colors = self.reported_colors.as_deref().cloned().unwrap_or_default();
+        if let Some(c) = colors.get_mut(idx) {
+            *c = Some(value);
+        }
+        self.reported_colors = Some(Rc::new(colors));
     }
 
     pub const fn set_record_scrollback(&mut self, on: bool) {

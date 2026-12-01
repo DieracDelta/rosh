@@ -385,6 +385,13 @@ impl Server<'_> {
                 }
                 UserEvent::Channel(ev) => self.mux.handle(ev.clone()),
                 UserEvent::Keepalive(ms) => self.net.set_ack_interval(u64::from(*ms)),
+                UserEvent::Color { idx, value } => {
+                    if value.len() < 64 {
+                        self.terminal
+                            .fb_mut()
+                            .set_reported_color(usize::from(*idx), value.clone());
+                    }
+                }
             }
         }
         if let Some((w, h)) = resized {

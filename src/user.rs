@@ -30,6 +30,8 @@ pub enum UserEvent {
     Channel(ChanEvent),
     /// The client asks the server to send heartbeats this often (ms).
     Keepalive(u32),
+    /// The client's terminal reported color `idx` (0 fg, 1 bg, 2 cursor).
+    Color { idx: u8, value: String },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -43,6 +45,7 @@ const TAG_BYTES: u8 = 0;
 const TAG_RESIZE: u8 = 1;
 const TAG_CHANNEL: u8 = 2;
 const TAG_KEEPALIVE: u8 = 3;
+const TAG_COLOR: u8 = 4;
 
 impl UserStream {
     #[must_use]
@@ -69,6 +72,10 @@ impl UserStream {
 
     pub fn push_resize(&mut self, width: u16, height: u16) {
         self.events.push_back(UserEvent::Resize { width, height });
+    }
+
+    pub fn push_color(&mut self, idx: u8, value: String) {
+        self.events.push_back(UserEvent::Color { idx, value });
     }
 
     pub fn push_keepalive(&mut self, ms: u32) {
@@ -99,6 +106,12 @@ impl UserStream {
                     out.push(UserEvent::Resize { width, height });
                 }
                 TAG_CHANNEL => out.push(UserEvent::Channel(ChanEvent::read(&mut r)?)),
+                TAG_COLOR => {
+                    let idx = r.u8()?;
+                    let value = String::from_utf8(r.bytes()?.to_vec())
+                        .map_err(|_| WireError::Invalid("color"))?;
+                    out.push(UserEvent::Color { idx, value });
+                }
                 TAG_KEEPALIVE => out.push(UserEvent::Keepalive(
                     u32::try_from(r.varint()?).map_err(|_| WireError::Invalid("keepalive"))?,
                 )),
@@ -129,6 +142,9 @@ impl SyncState for UserStream {
                 }
                 UserEvent::Keepalive(ms) => {
                     w.u8(TAG_KEEPALIVE).varint(u64::from(*ms));
+                }
+                UserEvent::Color { idx, value } => {
+                    w.u8(TAG_COLOR).u8(*idx).bytes(value.as_bytes());
                 }
             }
         }

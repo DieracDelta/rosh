@@ -242,7 +242,7 @@ impl Performer<'_> {
         }
     }
 
-    fn osc(&mut self, params: &[&[u8]]) {
+    fn osc(&mut self, params: &[&[u8]], bell_terminated: bool) {
         let Some(cmd) = params.first() else { return };
         let join_from = |n: usize| -> String {
             let parts: Vec<String> = params
@@ -279,6 +279,17 @@ impl Performer<'_> {
                     if data.len() < OSC_MAX - 16 {
                         self.fb.set_clipboard(&data);
                     }
+                }
+            }
+            // Foreground/background/cursor color queries (mosh #1145),
+            // answered with the colors the client's terminal reported.
+            b"10" | b"11" | b"12" if params.get(1) == Some(&&b"?"[..]) => {
+                let idx = usize::from(cmd[1] - b'0');
+                if let Some(color) = self.fb.reported_color(idx) {
+                    let end = if bell_terminated { "\x07" } else { "\x1b\\" };
+                    let cmd = String::from_utf8_lossy(cmd);
+                    self.to_host
+                        .extend_from_slice(format!("\x1b]{cmd};{color}{end}").as_bytes());
                 }
             }
             b"8" if params.len() >= 3 => {
@@ -629,8 +640,8 @@ impl vte::Perform for Performer<'_> {
         }
     }
 
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-        self.osc(params);
+    fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
+        self.osc(params, bell_terminated);
     }
 }
 
@@ -756,6 +767,18 @@ mod tests {
         let mut out = Vec::new();
         p.feed(&mut fb, &mut out, b"\x1b[3;4H\x1b[6n\x1b[c");
         assert_eq!(out, b"\x1b[3;4R\x1b[?62c");
+    }
+
+    #[test]
+    fn color_queries() {
+        let mut fb = Framebuffer::new(10, 2);
+        let mut p = Parser::default();
+        let mut out = Vec::new();
+        p.feed(&mut fb, &mut out, b"\x1b]11;?\x07");
+        assert!(out.is_empty(), "unknown colors are not answered");
+        fb.set_reported_color(1, "rgb:1e1e/1e1e/2e2e".into());
+        p.feed(&mut fb, &mut out, b"\x1b]11;?\x07\x1b]10;?\x1b\\");
+        assert_eq!(out, b"\x1b]11;rgb:1e1e/1e1e/2e2e\x07");
     }
 
     #[test]

@@ -149,7 +149,7 @@ impl Sim {
                             self.terminal.resize(width.into(), height.into());
                         }
                         UserEvent::Keepalive(ms) => self.server.set_ack_interval(ms.into()),
-                        UserEvent::Channel(_) => {}
+                        UserEvent::Channel(_) | UserEvent::Color { .. } => {}
                     }
                 }
                 // Like the real server: only input frames get echo acks.

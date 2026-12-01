@@ -612,3 +612,22 @@ fn pipe_mode_runs_a_command_without_a_terminal() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("on-stderr"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn color_queries_answered_with_local_terminal_colors() {
+    // The remote program asks for the background color (OSC 11) and shows
+    // the answer; the "local terminal" (this test) answered rosh's own
+    // query at startup.
+    let t = start_client(
+        &[],
+        &[
+            "/bin/sh",
+            "-c",
+            "sleep 1; stty -echo -icanon; printf '\\033]11;?\\033\\\\'; head -c 25 | tr '\\033\\\\' 'EB'; echo; sleep 30",
+        ],
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    t.send("\x1b]11;rgb:1111/2222/3333\x1b\\");
+    t.wait_screen("E]11;rgb:1111/2222/3333EB", 10);
+    t.quit();
+}
