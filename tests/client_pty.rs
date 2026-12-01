@@ -311,14 +311,20 @@ fn unreachable_server_times_out() {
         .stderr(Stdio::from(slave))
         .spawn()
         .expect("client");
+    // Drain the pty so macOS's 1 KB output buffer does not block the client.
+    let mut reader = std::fs::File::from(master);
+    let drain = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while matches!(reader.read(&mut buf), Ok(n) if n > 0) {}
+    });
     let status = child.wait().expect("wait");
     let took = start.elapsed();
+    let _ = drain.join();
     assert!(!status.success());
     assert!(
         took >= Duration::from_secs(14) && took < Duration::from_secs(25),
         "took {took:?}"
     );
-    drop(master);
 }
 
 #[test]
