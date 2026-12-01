@@ -87,6 +87,33 @@
                     to = 60999;
                   }
                 ];
+              let
+                vpnOnly =
+                  (inputs.nixpkgs.lib.nixosSystem {
+                    inherit system;
+                    modules = [
+                      inputs.self.nixosModules.default
+                      {
+                        programs.rosh.enable = true;
+                        programs.rosh.firewallInterfaces = [ "tailscale0" ];
+                        boot.loader.grub.enable = false;
+                        fileSystems."/" = {
+                          device = "/dev/null";
+                          fsType = "ext4";
+                        };
+                        system.stateVersion = "25.05";
+                      }
+                    ];
+                  }).config.networking.firewall;
+              in
+              assert vpnOnly.allowedUDPPortRanges == [ ];
+              assert
+                vpnOnly.interfaces.tailscale0.allowedUDPPortRanges == [
+                  {
+                    from = 60001;
+                    to = 60999;
+                  }
+                ];
               pkgs.runCommand "rosh-nixos-module-check" { } "touch $out";
           };
         };

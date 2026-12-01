@@ -27,6 +27,16 @@ in
       description = "Open the UDP ports rosh-server picks from (`portRange`).";
     };
 
+    firewallInterfaces = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "tailscale0" ];
+      description = ''
+        Open the ports only on these interfaces (for example a VPN). Empty:
+        on all interfaces.
+      '';
+    };
+
     portRange = lib.mkOption {
       type = lib.types.submodule {
         options = {
@@ -50,6 +60,15 @@ in
 
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ cfg.package ];
-    networking.firewall.allowedUDPPortRanges = lib.mkIf cfg.openFirewall [ cfg.portRange ];
+    networking.firewall = lib.mkIf cfg.openFirewall (
+      if cfg.firewallInterfaces == [ ] then
+        { allowedUDPPortRanges = [ cfg.portRange ]; }
+      else
+        {
+          interfaces = lib.genAttrs cfg.firewallInterfaces (_: {
+            allowedUDPPortRanges = [ cfg.portRange ];
+          });
+        }
+    );
   };
 }

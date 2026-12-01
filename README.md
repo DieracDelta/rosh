@@ -105,8 +105,9 @@ client$ ROSH_KEY=ab3...Kq rosh --connect 203.0.113.5:60001
 }
 ```
 
-`programs.rosh.openFirewall` (default true) and `programs.rosh.portRange`
-control the firewall; `overlays.default` adds `pkgs.rosh`.
+`programs.rosh.openFirewall` (default true), `programs.rosh.firewallInterfaces`
+(e.g. `[ "tailscale0" ]`; empty means all interfaces) and
+`programs.rosh.portRange` control the firewall; `overlays.default` adds `pkgs.rosh`.
 
 ## Building
 
