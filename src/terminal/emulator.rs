@@ -375,24 +375,25 @@ impl vte::Perform for Performer<'_> {
                 let rend = fb.ds.renditions;
                 let link = fb.ds.hyperlink.clone();
                 let bg = fb.ds.background();
-                fb.row_mut(row).clear_wide_overlap(col, bg);
-                if width == 1 && fb.cell(row, col).wide && col + 1 < w {
+                // Hot path: one copy-on-write check per character.
+                let cells = &mut fb.row_mut(row).cells;
+                if col > 0 && cells[col - 1].wide {
+                    // Writing over the right half of a wide character.
+                    cells[col - 1].reset(bg);
+                }
+                if width == 1 && cells[col].wide && col + 1 < w {
                     // Overwriting the left half of a wide character erases
                     // its right half.
-                    fb.reset_cell(row, col + 1);
+                    cells[col + 1].reset(bg);
                 }
-                {
-                    let cell = fb.cell_mut(row, col);
-                    cell.reset(bg);
-                    cell.set_char(c);
-                    cell.wide = width == 2;
-                    cell.renditions = rend;
-                    cell.hyperlink = link;
+                cells[col] = super::cell::Cell::with_char(c, rend, width == 2);
+                if link.is_some() {
+                    cells[col].set_hyperlink(link);
                 }
                 if width == 2 && col + 1 < w {
                     // The right half of a wide character is a canonical
                     // blank placeholder; it is never drawn.
-                    *fb.cell_mut(row, col + 1) = super::cell::Cell::default();
+                    cells[col + 1] = super::cell::Cell::default();
                 }
                 fb.ds.move_col(width as i64, true, true);
             }
@@ -524,7 +525,7 @@ impl vte::Perform for Performer<'_> {
                 let (row, col) = (fb.ds.cursor_row(), fb.ds.cursor_col());
                 if col > 0 {
                     let prev = fb.cell(row, col - 1).clone();
-                    if let super::cell::Contents::Char(c) = prev.contents {
+                    if let Some(c) = prev.single_char() {
                         let n = (p.get(0, 1) as usize).min(fb.width() * fb.height());
                         for _ in 0..n {
                             vte::Perform::print(self, c);

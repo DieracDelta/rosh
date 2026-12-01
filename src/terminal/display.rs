@@ -15,6 +15,7 @@
 //! model.
 
 use std::fmt::Write as _;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use super::cell::{Cell, Color, Hyperlink, Renditions, Row};
@@ -145,17 +146,17 @@ impl Display {
 
         let height = f.height();
         let width = f.width();
-        let mut rows: Vec<Arc<Row>> = last.rows().to_vec();
+        let mut rows: Vec<Rc<Row>> = last.rows().to_vec();
         if initialized {
             if last.width() < width {
                 for r in &mut rows {
-                    Arc::make_mut(r)
+                    Rc::make_mut(r)
                         .cells
                         .resize(width, Cell::blank(Color::Default));
                 }
             }
             if rows.len() < height {
-                rows.resize(height, Arc::new(Row::new(width, Color::Default)));
+                rows.resize(height, Rc::new(Row::new(width, Color::Default)));
             }
             self.scroll_optimization(&mut frame, f, &mut rows);
         }
@@ -241,7 +242,7 @@ impl Display {
 
     /// Detect that the top of the screen moved up by `k` rows, emit DL/IL
     /// to do the same on the terminal, and apply it to the model `rows`.
-    fn scroll_optimization(&self, frame: &mut FrameState, f: &Framebuffer, rows: &mut [Arc<Row>]) {
+    fn scroll_optimization(&self, frame: &mut FrameState, f: &Framebuffer, rows: &mut [Rc<Row>]) {
         let h = f.height();
         let first_id = f.rows()[0].id();
         if rows[0].id() == first_id {
@@ -257,7 +258,7 @@ impl Display {
         // Not worth it if nothing that moved still has the same contents.
         let useful = (0..matched).any(|i| {
             let (a, b) = (&f.rows()[i], &rows[i + k]);
-            (Arc::ptr_eq(a, b) || a == b) && !a.is_blank()
+            (Rc::ptr_eq(a, b) || a == b) && !a.is_blank()
         });
         if !useful {
             return;
@@ -277,7 +278,7 @@ impl Display {
         frame.cursor_x = -1;
         frame.cursor_y = -1;
 
-        let blank = Arc::new(Row::new(f.width(), Color::Default));
+        let blank = Rc::new(Row::new(f.width(), Color::Default));
         for i in 0..=bottom {
             rows[i] = if i + k <= bottom {
                 rows[i + k].clone()
@@ -294,7 +295,7 @@ impl Display {
         frame: &mut FrameState,
         f: &Framebuffer,
         y: usize,
-        old: Option<&Arc<Row>>,
+        old: Option<&Rc<Row>>,
         wrap: bool,
     ) -> bool {
         let row_arc = &f.rows()[y];
@@ -310,7 +311,7 @@ impl Display {
         if wrap {
             let cell = &row.cells[0];
             frame.update_rendition(cell.renditions, false);
-            frame.update_hyperlink(cell.hyperlink.as_ref(), false);
+            frame.update_hyperlink(cell.hyperlink(), false);
             frame.append_cell(cell);
             force = !cell.wide && old.is_some_and(|o| o.cells.first().is_some_and(|c| c.wide));
             x += cell.width();
@@ -318,7 +319,7 @@ impl Display {
         }
 
         if let Some(old) = old
-            && Arc::ptr_eq(old, row_arc)
+            && Rc::ptr_eq(old, row_arc)
         {
             return false;
         }
@@ -344,9 +345,9 @@ impl Display {
             if cell.is_empty() {
                 if clear_count == 0 {
                     blank_rend = cell.renditions;
-                    blank_link.clone_from(&cell.hyperlink);
+                    blank_link = cell.hyperlink().cloned();
                 }
-                if cell.renditions == blank_rend && cell.hyperlink == blank_link {
+                if cell.renditions == blank_rend && cell.hyperlink() == blank_link.as_ref() {
                     clear_count += 1;
                     x += 1;
                     continue;
@@ -366,7 +367,7 @@ impl Display {
                 clear_count = 0;
                 if cell.is_empty() {
                     blank_rend = cell.renditions;
-                    blank_link.clone_from(&cell.hyperlink);
+                    blank_link = cell.hyperlink().cloned();
                     clear_count = 1;
                     x += 1;
                     continue;
@@ -383,7 +384,7 @@ impl Display {
             }
             frame.append_silent_move(y as i64, x as i64);
             frame.update_rendition(cell.renditions, false);
-            frame.update_hyperlink(cell.hyperlink.as_ref(), false);
+            frame.update_hyperlink(cell.hyperlink(), false);
             frame.append_cell(cell);
             if cw == 1 && old.is_some_and(|o| o.cells.get(x).is_some_and(|c| c.wide)) {
                 force = true;

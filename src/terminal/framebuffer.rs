@@ -4,6 +4,7 @@
 //! for every state the transport keeps) costs one pointer copy per row, and
 //! unchanged rows compare by pointer.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use super::cell::{Cell, Color, Hyperlink, Renditions, Row};
@@ -348,13 +349,13 @@ impl DrawState {
 /// Primary-screen contents saved while the alternate screen is active.
 #[derive(Debug, Clone)]
 struct SavedScreen {
-    rows: Vec<Arc<Row>>,
+    rows: Vec<Rc<Row>>,
     cursor: SavedCursor,
 }
 
 #[derive(Debug, Clone)]
 pub struct Framebuffer {
-    rows: Vec<Arc<Row>>,
+    rows: Vec<Rc<Row>>,
     pub ds: DrawState,
     icon_name: String,
     window_title: String,
@@ -364,7 +365,7 @@ pub struct Framebuffer {
     alt: Option<Box<SavedScreen>>,
     /// Record rows that scroll off the top of the primary screen.
     record_scrollback: bool,
-    scrolled_off: Vec<Arc<Row>>,
+    scrolled_off: Vec<Rc<Row>>,
 }
 
 impl PartialEq for Framebuffer {
@@ -379,13 +380,13 @@ impl PartialEq for Framebuffer {
                 .rows
                 .iter()
                 .zip(&x.rows)
-                .all(|(a, b)| Arc::ptr_eq(a, b) || a == b)
+                .all(|(a, b)| Rc::ptr_eq(a, b) || a == b)
     }
 }
 
 /// Distinct blank rows (each with its own lineage id).
-fn blank_rows(width: usize, n: usize, bg: Color) -> Vec<Arc<Row>> {
-    (0..n).map(|_| Arc::new(Row::new(width, bg))).collect()
+fn blank_rows(width: usize, n: usize, bg: Color) -> Vec<Rc<Row>> {
+    (0..n).map(|_| Rc::new(Row::new(width, bg))).collect()
 }
 
 /// Clamp terminal dimensions to something sane; never zero (mosh #1386).
@@ -419,7 +420,7 @@ impl Framebuffer {
 
     /// Rows that scrolled off the top of the primary screen since the last
     /// call.
-    pub fn take_scrolled_off(&mut self) -> Vec<Arc<Row>> {
+    pub fn take_scrolled_off(&mut self) -> Vec<Rc<Row>> {
         std::mem::take(&mut self.scrolled_off)
     }
 
@@ -434,7 +435,7 @@ impl Framebuffer {
     }
 
     #[must_use]
-    pub fn rows(&self) -> &[Arc<Row>] {
+    pub fn rows(&self) -> &[Rc<Row>] {
         &self.rows
     }
 
@@ -451,7 +452,7 @@ impl Framebuffer {
 
     pub fn row_mut(&mut self, row: usize) -> &mut Row {
         let n = self.rows.len() - 1;
-        Arc::make_mut(&mut self.rows[row.min(n)])
+        Rc::make_mut(&mut self.rows[row.min(n)])
     }
 
     pub fn cell_mut(&mut self, row: usize, col: usize) -> &mut Cell {
@@ -474,7 +475,7 @@ impl Framebuffer {
         Some(self.cell_mut(r, c))
     }
 
-    fn new_rows(&self, n: usize) -> impl Iterator<Item = Arc<Row>> + use<> {
+    fn new_rows(&self, n: usize) -> impl Iterator<Item = Rc<Row>> + use<> {
         blank_rows(self.width(), n, self.ds.background()).into_iter()
     }
 
@@ -539,13 +540,26 @@ impl Framebuffer {
         if n == 0 {
             return;
         }
-        let blank = self.new_rows(n);
-        let removed = self.rows.drain(row..row + n);
-        if self.record_scrollback && row == 0 && self.alt.is_none() {
-            self.scrolled_off.extend(removed);
-        } else {
-            drop(removed);
+        let bg = self.ds.background();
+        let width = self.width();
+        let removed: Vec<Rc<Row>> = self.rows.drain(row..row + n).collect();
+        let mut blank = Vec::with_capacity(n);
+        let record = self.record_scrollback && row == 0 && self.alt.is_none();
+        for mut r in removed {
+            if record {
+                // Scrollback keeps only the used part of the line.
+                self.scrolled_off.push(Rc::new(r.trimmed()));
+            }
+            // Recycle rows nobody else holds: avoids an allocation and a
+            // free per scrolled line.
+            if let Some(row) = Rc::get_mut(&mut r)
+                && row.cells.len() == width
+            {
+                row.recycle(bg);
+                blank.push(r);
+            }
         }
+        blank.extend(blank_rows(width, n - blank.len(), bg));
         let at = bottom + 1 - n;
         self.rows.splice(at..at, blank);
     }
@@ -615,7 +629,8 @@ impl Framebuffer {
             if excess > 0 {
                 let removed: Vec<_> = self.rows.drain(..excess).collect();
                 if self.record_scrollback {
-                    self.scrolled_off.extend(removed);
+                    self.scrolled_off
+                        .extend(removed.iter().map(|r| Rc::new(r.trimmed())));
                 }
                 self.ds.cursor_row -= excess;
                 if let Some((r, c)) = self.ds.combining {
@@ -637,7 +652,7 @@ impl Framebuffer {
     }
 
     fn resize_rows(
-        rows: &mut Vec<Arc<Row>>,
+        rows: &mut Vec<Rc<Row>>,
         width: usize,
         height: usize,
         old_width: usize,
@@ -648,7 +663,7 @@ impl Framebuffer {
         rows.extend(blank_rows(width, height - kept, bg));
         if old_width != width {
             for r in rows.iter_mut().take(kept) {
-                let row = Arc::make_mut(r);
+                let row = Rc::make_mut(r);
                 row.wrap = false;
                 row.cells.resize(width, Cell::blank(bg));
                 // A wide character cut in half at the new right edge.

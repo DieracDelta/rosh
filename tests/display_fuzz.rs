@@ -133,9 +133,9 @@ fn assert_same(got: &Framebuffer, want: &Framebuffer, ctx: &str) {
                 // one into the other.
                 let spaceish = |c: &rosh::terminal::cell::Cell| c.is_empty() || c.text() == " ";
                 a.renditions == b.renditions
-                    && a.hyperlink == b.hyperlink
+                    && a.hyperlink() == b.hyperlink()
                     && a.wide == b.wide
-                    && (a.contents == b.contents || (spaceish(a) && spaceish(b)))
+                    && (a.text() == b.text() || (spaceish(a) && spaceish(b)))
             });
         if !same {
             let bad: Vec<_> = got

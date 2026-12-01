@@ -131,36 +131,38 @@ pub struct Hyperlink {
     pub url: String,
 }
 
-/// What is drawn in a cell: nothing, one scalar value, or a grapheme
-/// cluster (base plus combining characters).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Hash)]
-pub enum Contents {
-    #[default]
-    Empty,
-    Char(char),
-    Cluster(Box<str>),
+/// Rarely used cell data, boxed so that ordinary cells stay small.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+struct Extra {
+    /// Full grapheme cluster (base plus combining characters), if any.
+    cluster: Option<Box<str>>,
+    hyperlink: Option<Arc<Hyperlink>>,
 }
 
-/// Maximum bytes of combining characters kept per cell.
+/// Maximum bytes of a grapheme cluster kept per cell.
 const MAX_CLUSTER_BYTES: usize = 32;
 
+/// One character cell: 24 bytes (mosh's is about three times that, with a
+/// `std::string` and a `shared_ptr` in every cell). Rows of cells are
+/// copied whenever a shared row is written, so size matters.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Hash)]
 pub struct Cell {
-    pub contents: Contents,
+    /// Base character; `'\0'` means empty.
+    ch: char,
     pub renditions: Renditions,
-    pub hyperlink: Option<Arc<Hyperlink>>,
-    /// Occupies two columns (the next cell is a dummy).
+    /// Occupies two columns (the next cell is a placeholder).
     pub wide: bool,
+    extra: Option<Box<Extra>>,
 }
 
 impl Cell {
     #[must_use]
     pub const fn blank(bg: Color) -> Self {
         Self {
-            contents: Contents::Empty,
+            ch: '\0',
             renditions: Renditions::with_bg(bg),
-            hyperlink: None,
             wide: false,
+            extra: None,
         }
     }
 
@@ -168,9 +170,30 @@ impl Cell {
         *self = Self::blank(bg);
     }
 
+    /// A cell holding one character.
+    #[must_use]
+    pub const fn with_char(c: char, renditions: Renditions, wide: bool) -> Self {
+        Self {
+            ch: c,
+            renditions,
+            wide,
+            extra: None,
+        }
+    }
+
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        matches!(self.contents, Contents::Empty)
+        self.ch == '\0'
+    }
+
+    fn cluster(&self) -> Option<&str> {
+        self.extra.as_ref().and_then(|e| e.cluster.as_deref())
+    }
+
+    /// The single character in this cell, if it holds exactly one.
+    #[must_use]
+    pub fn single_char(&self) -> Option<char> {
+        (!self.is_empty() && self.cluster().is_none()).then_some(self.ch)
     }
 
     /// Empty, space or no-break space. (A cell that starts with a
@@ -179,16 +202,13 @@ impl Cell {
     /// made the two ends' representations differ.)
     #[must_use]
     pub fn is_blank(&self) -> bool {
-        match &self.contents {
-            Contents::Empty => true,
-            Contents::Char(c) => *c == ' ' || *c == '\u{a0}',
-            Contents::Cluster(_) => false,
-        }
+        self.is_empty() || (self.cluster().is_none() && (self.ch == ' ' || self.ch == '\u{a0}'))
     }
 
     #[must_use]
     pub fn contents_match(&self, other: &Self) -> bool {
-        (self.is_blank() && other.is_blank()) || self.contents == other.contents
+        (self.is_blank() && other.is_blank())
+            || (self.ch == other.ch && self.cluster() == other.cluster())
     }
 
     #[must_use]
@@ -196,49 +216,73 @@ impl Cell {
         if self.wide { 2 } else { 1 }
     }
 
+    #[must_use]
+    pub fn hyperlink(&self) -> Option<&Arc<Hyperlink>> {
+        self.extra.as_ref().and_then(|e| e.hyperlink.as_ref())
+    }
+
+    pub fn set_hyperlink(&mut self, link: Option<Arc<Hyperlink>>) {
+        match (&mut self.extra, link) {
+            (None, None) => {}
+            (Some(e), link) => {
+                e.hyperlink = link;
+                if e.cluster.is_none() && e.hyperlink.is_none() {
+                    self.extra = None;
+                }
+            }
+            (None, link) => {
+                self.extra = Some(Box::new(Extra {
+                    cluster: None,
+                    hyperlink: link,
+                }));
+            }
+        }
+    }
+
     pub fn set_char(&mut self, c: char) {
-        self.contents = Contents::Char(c);
+        self.ch = c;
+        if let Some(e) = &mut self.extra {
+            e.cluster = None;
+            if e.hyperlink.is_none() {
+                self.extra = None;
+            }
+        }
     }
 
     /// Append a (combining) character.
     pub fn append(&mut self, c: char) {
-        self.contents = match std::mem::take(&mut self.contents) {
-            Contents::Empty => Contents::Char(c),
-            Contents::Char(b) => {
-                let mut s = String::with_capacity(8);
-                s.push(b);
-                s.push(c);
-                Contents::Cluster(s.into_boxed_str())
-            }
-            Contents::Cluster(s) => {
-                if s.len() + c.len_utf8() > MAX_CLUSTER_BYTES {
-                    Contents::Cluster(s)
-                } else {
-                    let mut s = String::from(s);
-                    s.push(c);
-                    Contents::Cluster(s.into_boxed_str())
-                }
-            }
+        if self.is_empty() {
+            self.set_char(c);
+            return;
+        }
+        let mut s = match self.cluster() {
+            Some(s) => String::from(s),
+            None => String::from(self.ch),
         };
+        if s.len() + c.len_utf8() > MAX_CLUSTER_BYTES {
+            return;
+        }
+        s.push(c);
+        self.extra.get_or_insert_with(Box::default).cluster = Some(s.into_boxed_str());
     }
 
     /// Write the cell's grapheme (a space if empty).
     pub fn write_grapheme(&self, out: &mut String) {
-        match &self.contents {
-            Contents::Empty => out.push(' '),
-            Contents::Char(c) => out.push(*c),
-            Contents::Cluster(s) => out.push_str(s),
+        match self.cluster() {
+            _ if self.is_empty() => out.push(' '),
+            Some(s) => out.push_str(s),
+            None => out.push(self.ch),
         }
     }
 
     /// Text content for tests and debugging.
     #[must_use]
     pub fn text(&self) -> String {
-        match &self.contents {
-            Contents::Empty => String::new(),
-            Contents::Char(c) => c.to_string(),
-            Contents::Cluster(s) => s.to_string(),
+        if self.is_empty() {
+            return String::new();
         }
+        self.cluster()
+            .map_or_else(|| self.ch.to_string(), str::to_string)
     }
 }
 
@@ -295,10 +339,29 @@ impl Row {
     }
 
     pub fn reset(&mut self, bg: Color) {
-        for c in &mut self.cells {
-            c.reset(bg);
-        }
+        self.cells.fill(Cell::blank(bg));
         self.wrap = false;
+    }
+
+    /// Reset and give the row a new identity (it is a new line now).
+    pub fn recycle(&mut self, bg: Color) {
+        self.reset(bg);
+        self.id = NEXT_ROW_ID.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Copy of the row without trailing blank cells.
+    #[must_use]
+    pub fn trimmed(&self) -> Self {
+        let end = self
+            .cells
+            .iter()
+            .rposition(|c| !c.is_blank() || c.renditions.bg != Color::Default)
+            .map_or(0, |i| i + 1);
+        Self {
+            cells: self.cells[..end].to_vec(),
+            wrap: self.wrap,
+            id: self.id,
+        }
     }
 
     pub fn insert_cell(&mut self, col: usize, bg: Color) {

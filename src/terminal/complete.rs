@@ -14,6 +14,23 @@ use crate::wire::{Reader, WireError, Writer};
 /// How long after input arrives before we vouch that its echo is visible.
 pub const ECHO_TIMEOUT: u64 = 50;
 
+/// A scrollback line: kept as the row itself on the server (rendered only
+/// if it is actually sent) and as text on the client.
+#[derive(Debug, Clone)]
+enum HistoryLine {
+    Row(std::rc::Rc<super::cell::Row>),
+    Text(Arc<str>),
+}
+
+impl HistoryLine {
+    fn text(&self) -> Arc<str> {
+        match self {
+            Self::Row(r) => render_line(r).into(),
+            Self::Text(t) => t.clone(),
+        }
+    }
+}
+
 const TAG_BYTES: u8 = 0;
 const TAG_RESIZE: u8 = 1;
 const TAG_ECHO_ACK: u8 = 2;
@@ -34,9 +51,9 @@ pub struct Complete {
     parser: Option<Parser>,
     user_input: UserInput,
     input_history: VecDeque<(u64, u64)>,
-    /// Lines that scrolled off the top of the primary screen, rendered,
-    /// with `history_end` the absolute index one past the newest.
-    history: VecDeque<Arc<str>>,
+    /// Lines that scrolled off the top of the primary screen, with
+    /// `history_end` the absolute index one past the newest.
+    history: VecDeque<HistoryLine>,
     history_end: u64,
     history_cap: usize,
 }
@@ -92,7 +109,14 @@ impl Complete {
         let start = self.history_end - self.history.len() as u64;
         let first = from.max(start);
         let skip = usize::try_from(first - start).unwrap_or(usize::MAX);
-        (first, self.history.iter().skip(skip).cloned().collect())
+        (
+            first,
+            self.history
+                .iter()
+                .skip(skip)
+                .map(HistoryLine::text)
+                .collect(),
+        )
     }
 
     fn collect_scrollback(&mut self) {
@@ -101,9 +125,7 @@ impl Complete {
             return;
         }
         self.history_end += rows.len() as u64;
-        for r in rows {
-            self.history.push_back(render_line(&r).into());
-        }
+        self.history.extend(rows.into_iter().map(HistoryLine::Row));
         self.trim_history();
     }
 
@@ -121,15 +143,16 @@ impl Complete {
             return;
         }
         let skip = usize::try_from(self.history_end - start).unwrap_or(usize::MAX);
-        self.history.extend(lines.into_iter().skip(skip));
+        self.history
+            .extend(lines.into_iter().skip(skip).map(HistoryLine::Text));
         self.history_end = new_end;
         self.trim_history();
     }
 
     fn trim_history(&mut self) {
         let cap = self.history_cap.max(1);
-        while self.history.len() > cap {
-            self.history.pop_front();
+        if self.history.len() > cap {
+            self.history.drain(..self.history.len() - cap);
         }
     }
 
