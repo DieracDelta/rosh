@@ -18,6 +18,8 @@ rosh is not wire-compatible with mosh: both ends must be rosh.
 * Large redraws keep making progress on slow, lossy links (fragments from
   retransmissions are combined).
 * About half the server CPU of mosh 1.4 for a large output flood.
+* Port forwarding (`-L`, `-R`) and ssh-agent forwarding (`-A`) that survive
+  roaming and sleep like the terminal does.
 * Alternate screen support (the shell's screen comes back after `vim`),
   DECSCUSR cursor shapes, DEC line drawing, OSC 52 up to 64 KB.
 * One self-contained binary per side. No Perl, protobuf, OpenSSL or locale
@@ -31,6 +33,7 @@ rosh user@host                         # login shell
 rosh host -- tmux new -A -s main       # run a command
 rosh --ssh 'ssh -p 2222 -J bastion' host
 rosh --predict always host             # always show local echo
+rosh -A -L 8080:localhost:80 -R 9000:localhost:9000 host   # agent + port forwarding
 ```
 
 `rosh-server` must be on the remote `PATH` (or pass `--server /path/to/rosh-server`).
@@ -55,6 +58,9 @@ While connected, `Ctrl-^ .` quits, `Ctrl-^ Ctrl-Z` suspends, and
 | `--remote-ip ssh\|remote` | | find the server address via `ssh -G` (default) or from the server's `SSH_CONNECTION` |
 | `--addr IP` | | connect to this address instead |
 | `--family inet\|inet6` | | address family when resolving |
+| `-L [bind:]port:host:hostport` | | listen locally; connections go to host:hostport from the server |
+| `-R [bind:]port:host:hostport` | | listen on the server; connections go to host:hostport from here |
+| `-A` | | forward the ssh agent (`$SSH_AUTH_SOCK`) to the session |
 | `--connect IP:PORT` | `ROSH_KEY` | attach to an already started server (key from the environment) |
 
 ### Server options (`rosh-server new`)
@@ -97,6 +103,7 @@ Plain `cargo build --release` works too (Rust 2024 edition, no C dependencies).
 | `src/network/` | sans-IO datagram layer (`connection`), fragments, SSP (`transport`) |
 | `src/user.rs` | client→server state: the input stream |
 | `src/terminal/` | cells, framebuffer, emulator (on `vte`), display diff, `Complete` (server→client state) |
+| `src/channel.rs` | forwarding: channel events, credit windows, socket multiplexer |
 | `src/client/` | client loop, prediction and status overlays, ssh bootstrap |
 | `src/server/` | server loop, pty |
 | `tests/` | display fuzzing, network simulation, real-binary end-to-end tests |

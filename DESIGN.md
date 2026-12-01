@@ -127,6 +127,37 @@ Where the time went in mosh and what rosh does instead:
 * The server starts the shell only once the first client packet arrives, at
   the client's window size.
 
+## Forwarding over SSP (`-L`, `-R`, `-A`)
+
+Port and agent forwarding need reliable byte streams. Rather than adding a
+second transport (QUIC, TCP), rosh carries them in SSP itself: both
+synchronized objects already contain an append-only, acknowledged, ordered
+log (the client's input stream; a channel log in the server's `Complete`).
+Channel events (`Open`, `Data`, `Eof`, `Close`, `Window`, `Listen`,
+`Agent`) are appended to those logs, so they inherit encryption, ordering,
+retransmission, roaming and sleep tolerance. Acknowledged events are
+trimmed from both the sender's states and the live object.
+
+Flow control is a per-channel credit window (1 MiB): a side reads from its
+local socket only while fewer than that many bytes are unconsumed by the
+peer's socket (`Window` events report bytes written). Memory is bounded on
+both ends and backpressure is end to end. Half-close is propagated
+(`Eof` → `shutdown(SHUT_WR)`).
+
+Large diffs (more than one fragment) are never "assumed delivered": no new
+diff is built on top of one until it is acknowledged; it is resent verbatim
+after a timeout while its base is acknowledged, and otherwise recomputed
+from the acknowledged state. Without this, a lost fragment of a big state
+followed by small diffs based on it formed a chain the receiver could never
+apply.
+
+Measured through `-L` to a TCP echo server, 16 MB each way at once: about
+39 MB/s on loopback and 3.5 MB/s with 50 ms RTT
+(`tests/client_pty.rs: forwarding_throughput`). This is adequate for
+agents, web UIs, databases and modest file copies; it is not a bulk
+transfer protocol (no congestion control; a timed-out window is resent
+whole).
+
 ## Wire protocol (version 1)
 
 Datagram:
@@ -148,12 +179,13 @@ Reassembled instruction: `u8 compression (0 = none, 1 = raw DEFLATE)` then
 `u8 version, varint old_num, varint new_num, varint throwaway_num, diff`.
 State number `u64::MAX` is the shutdown request.
 
-Client → server diff: a sequence of `0, bytes keystrokes` and
-`1, varint width, varint height` events.
+Client → server diff: a sequence of `0, bytes keystrokes`,
+`1, varint width, varint height` and `2, channel event` entries.
 
 Server → client diff: `2, varint echo_ack`, `3, varint first, varint n,
-n × bytes line` (scrollback lines with SGR attributes), `1, varint width,
-varint height`, `0, bytes escape-sequences`.
+n × bytes line` (scrollback lines with SGR attributes), `4, varint first,
+varint n, n × channel event`, `1, varint width, varint height`,
+`0, bytes escape-sequences`.
 
 Startup: `rosh-server new` prints `ROSH CONNECT <port> <base64 key> [ip]`
 on stdout and detaches (new session, stdio closed).
@@ -188,10 +220,8 @@ pty, measuring time until `END-MARK` is drawn and the server's CPU time from
 
 ## Not done yet
 
-* **Reliable side channels.** Port forwarding (#337), agent forwarding
-  (#120), X11 (#41), file transfer: these need reliable streams next to
-  SSP. A QUIC transport (datagrams for SSP, streams for these) is the
-  natural route; the transport boundary is sans-IO to keep that possible.
+* **X11 forwarding** (#41) and file transfer on top of the channel
+  mechanism (port #337 and agent #120 forwarding are done).
 * **Session reattach** from a new client (#394, #12) and many sessions on
   one UDP port (#295).
 * **Congestion control and pacing.** Like mosh, rosh adapts the frame rate
