@@ -96,7 +96,7 @@ Where the time went in mosh and what rosh does instead:
 
 | mosh | rosh |
 |---|---|
-| **Fragments restart on every retransmission.** The instruction id changes whenever any instruction field changes (`transportfragment.cc:162`), and the instruction contains random chaff (`transportsender-impl.h:316`) and the current ack number. So every retransmission has a new id, the receiver throws away the fragments it already has, and a large frame on a lossy or slow link must arrive in one lossless burst. This is one cause of multi-second or indefinite redraw stalls (#832). The assembler also tracks a single id and resets when another arrives. | Acks and chaff travel in each packet header, not in the fragmented instruction, so a retransmitted diff keeps its id and fragments from different transmissions combine. The assembler keeps several partial instructions. A multi-fragment diff that times out is resent verbatim rather than replaced by a new diff to an even newer state, so a large redraw always makes progress even while the screen keeps changing. The simulator tests a 200x60 redraw under 15% loss and a 160x50 redraw over a 50 kB/s link with a 20-packet queue while a clock updates every second. |
+| **Fragments restart on every retransmission.** The instruction id changes whenever any instruction field changes (`transportfragment.cc:162`), and the instruction contains random chaff (`transportsender-impl.h:316`) and the current ack number. So every retransmission has a new id, the receiver throws away the fragments it already has, and a large frame on a lossy or slow link must arrive in one lossless burst. This is one cause of multi-second or indefinite redraw stalls (#832). The assembler also tracks a single id and resets when another arrives. | Acks travel in each packet header, not in the fragmented instruction (and there is no chaff), so a retransmitted diff keeps its id and fragments from different transmissions combine. The receiver reports which fragments it holds and only the missing ones are resent. The assembler keeps several partial instructions. A multi-fragment diff that times out is resent verbatim rather than replaced by a new diff to an even newer state, so a large redraw always makes progress even while the screen keeps changing. The simulator tests a 200x60 redraw under 15% loss and a 160x50 redraw over a 50 kB/s link with a 20-packet queue while a clock updates every second. |
 | **Protobuf** for three tiny messages: a large C++ dependency with ABI breakage (#1278, #1306) and packaging pain (#1006). | LEB128 varints and length-prefixed bytes (`wire.rs`, ~150 lines), bounds-checked. |
 | **Hand-written AES-OCB** (`ocb_internal.cc`, 1459 lines, with SIMD paths that break on some platforms, #1321) or whichever OpenSSL/Nettle/Apple backend is present. 128-bit key. | ChaCha20-Poly1305 from RustCrypto: constant-time on every CPU, audited, pure Rust. 256-bit key. The nonce is the 64-bit direction+sequence header, so reflected packets cannot authenticate. |
 | **Key passed in the environment** (`MOSH_KEY`, `mosh-client.cc:167`), visible via `/proc` or old-style `ps` (#156). | The client is one binary that runs ssh itself; the key never leaves the process. A separate `--connect` mode reads `$ROSH_KEY` for manual use. |
@@ -158,25 +158,47 @@ agents, web UIs, databases and modest file copies; it is not a bulk
 transfer protocol (no congestion control; a timed-out window is resent
 whole).
 
-## Wire protocol (version 1)
+## Wire protocol (version 2)
 
 Datagram:
 
 ```
-u64 header (big endian): bit 63 = direction (1 = to client), bits 0-62 = sequence number
-ChaCha20-Poly1305(key, nonce = 0x00000000 || header) over:
+u32 header (big endian): bit 31 = direction (1 = to client),
+                         bits 0-30 = low 31 bits of the sequence number
+ChaCha20-Poly1305(key, nonce = 0x00000000 || u64 (direction << 63 | seq)) over:
     u16 timestamp       (ms, mod 65536; 0xffff = none)
     u16 timestamp_reply (peer's timestamp + hold time; 0xffff = none)
-    varint ack_num      (newest remote state received)
-    varint instruction_id
-    varint (fragment_index << 1 | last)
-    bytes  fragment     (varint length + data)
-    chaff               (0-16 random bytes, ignored)
+    varint (ack << 1 | has_report)
+                        ack: newest remote state received, + 1 (0 = shutdown)
+    [report]            if has_report: varint instruction_id, varint n,
+                        ceil(n/8) bytes bitmap of the fragments held
+    varint (index << 2 | last << 1 | single)
+    [varint instruction_id]   absent when single (a one-fragment instruction)
+    fragment data       (to the end of the datagram)
 16-byte tag
 ```
 
-Reassembled instruction: `u8 compression (0 = none, 1 = raw DEFLATE)` then
-`u8 version, varint old_num, varint new_num, varint throwaway_num, diff`.
+The receiver reconstructs the full sequence number from the 31 low bits
+nearest the one it expects (as QUIC does); a wrong guess changes the nonce
+and fails authentication, so it cannot be exploited. 24 bytes of fixed
+overhead per datagram (mosh: 8-byte header, 16-byte tag, 4 bytes of
+timestamps, protobuf framing and 0-16 bytes of chaff; rosh dropped the
+chaff, whose padding hides little at terminal packet sizes).
+
+Datagrams are sent ECN-capable (ECT(0)). A Congestion Experienced mark
+makes the receiver echo that datagram's timestamp 500 ms early, so the
+sender sees a longer round trip and slows its frame rate (as mosh does).
+
+Large instructions are sent as several fragments. The receiver reports
+which fragments of an incomplete instruction it holds (the `report`
+above, once the last fragment has arrived); the sender resends only the
+missing ones. If nothing is heard back, a timeout first resends just the
+last fragment as a probe, then everything.
+
+Reassembled instruction: `u8 (version << 4 | compression)` (compression
+0 = none, 1 = raw DEFLATE level 6, used when it shrinks a diff of 64 bytes
+or more), `varint old_num, varint (new_num - old_num),
+varint (old_num - throwaway_num)`, then the diff.
 State number `u64::MAX` is the shutdown request.
 
 Client → server diff: a sequence of `0, bytes keystrokes`,
@@ -201,6 +223,13 @@ on stdout and detaches (new session, stdio closed).
 * `transport_sim`: sans-IO sessions over a simulated lossy, delaying,
   rate-limited network: reliable ordered typing at 30% loss, large redraws,
   roaming, shutdown.
+* `net_fuzz`: deterministic network fuzzing. Each seed draws hostile links
+  (jitter and reordering, random and bursty loss, duplication, corruption,
+  rate limits, outages, ECN marks) and a random workload (typing, terminal
+  output, resizes, roaming), then checks that keystrokes arrive exactly
+  once and in order, the screen converges once the network heals, corrupt
+  datagrams are rejected and the server follows the client.
+  `ROSH_FUZZ_SEED=n` replays one seed, `ROSH_FUZZ_SEEDS=n` runs more.
 * `server_e2e`: the real `rosh-server` binary (daemonizing, pty, UDP) with a
   library client: shell round-trip, large paste, 0x0 resize, final output
   on exit.
@@ -212,8 +241,9 @@ All of these run in `nix build` (inside the Nix sandbox).
 
 ## Benchmarks
 
-`cargo run --release --example emubench` measures emulator and diff
-throughput. The mosh comparison above came from running both servers with
+[BENCHMARKS.md](BENCHMARKS.md) compares rosh with mosh 1.4 on the wire
+and in CPU (`bench/compare.py`). `cargo run --release --example emubench`
+measures emulator and diff throughput. The mosh comparison above came from running both servers with
 `sh -c 'sleep 1; seq 1 2000000; echo END-MARK'` and each client in a 160x50
 pty, measuring time until `END-MARK` is drawn and the server's CPU time from
 `/proc/<pid>/stat` (1 s of sleep subtracted from the duration).
@@ -268,8 +298,10 @@ pty, measuring time until `END-MARK` is drawn and the server's CPU time from
   mechanism.
 * **Many sessions on one UDP port** (#295).
 * **Congestion control and pacing.** Like mosh, rosh adapts the frame rate
-  to SRTT but has no bandwidth estimate. Fragment reuse and verbatim resend
-  fix the stall, but a large redraw still bursts all its fragments.
+  to SRTT and backs off on ECN marks, but has no bandwidth estimate: a
+  large redraw still bursts all its fragments. On the benchmark's slow,
+  shallow-buffered link this costs nothing measurable (selective resend
+  repairs the tail drops), so pacing waits for a link where it does.
 * utmp/syslog records.
 * Telling a displaced client that its session was taken over (it shows
   "last contact" until quit with `Ctrl-^ .`).
