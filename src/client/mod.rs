@@ -906,6 +906,28 @@ mod tests {
     }
 
     #[test]
+    fn hops_rotate_between_server_addresses() {
+        let v4: SocketAddr = "127.0.0.1:60001".parse().expect("addr");
+        let v6: SocketAddr = "[::1]:60001".parse().expect("addr");
+        let Ok(mut s) = Sockets::new(vec![v4, v6], 0) else {
+            return;
+        };
+        // Recent round trip: no hop.
+        assert_eq!(s.maintain(5_000, 4_000, 3_000), None);
+        // Nothing for >10 s: next address, with a socket of its family
+        // (skipped where IPv6 is unavailable).
+        if let Some(next) = s.maintain(11_000, 0, 3_000) {
+            assert_eq!(next, v6);
+            assert!(s.newest().local_addr().expect("local").is_ipv6());
+            assert_eq!(s.socks.len(), 2);
+            assert_eq!(s.maintain(22_000, 0, 3_000), Some(v4));
+        }
+        // Slow heartbeats stretch the threshold.
+        let mut s = Sockets::new(vec![v4], 0).expect("socket");
+        assert_eq!(s.maintain(15_000, 0, 10_000), None);
+    }
+
+    #[test]
     fn escape_keys() {
         assert_eq!(parse_escape_key("^^"), Some(Some(0x1e)));
         assert_eq!(parse_escape_key("^a"), Some(Some(0x01)));
