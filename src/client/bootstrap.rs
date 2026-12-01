@@ -114,6 +114,71 @@ impl SshForwards {
     }
 }
 
+/// Split a command line into words like a POSIX shell (quotes and
+/// backslashes; no expansions), for `--ssh` values such as
+/// `ssh -o 'RemoteForward=9000 localhost:9000'`.
+///
+/// # Errors
+/// Fails on an unterminated quote.
+pub fn shell_words(s: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(c) => cur.push(c),
+                        None => return Err(format!("unterminated quote in {s:?}")),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(c @ ('"' | '\\' | '$' | '`')) => cur.push(c),
+                            Some(c) => {
+                                cur.push('\\');
+                                cur.push(c);
+                            }
+                            None => return Err(format!("unterminated quote in {s:?}")),
+                        },
+                        Some(c) => cur.push(c),
+                        None => return Err(format!("unterminated quote in {s:?}")),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(c) = chars.next() {
+                    cur.push(c);
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            c => {
+                in_word = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(cur);
+    }
+    Ok(words)
+}
+
 /// Quote a word for a POSIX shell.
 #[must_use]
 pub fn shell_quote(s: &str) -> String {
@@ -320,6 +385,25 @@ mod tests {
         assert_eq!(shell_quote("a b"), "'a b'");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
         assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn splitting() {
+        assert_eq!(
+            shell_words("ssh -o 'RemoteForward=9000 localhost:9000' -p\\ 2 \"a \\\"b\\\"\""),
+            Ok(vec![
+                "ssh".to_string(),
+                "-o".into(),
+                "RemoteForward=9000 localhost:9000".into(),
+                "-p 2".into(),
+                "a \"b\"".into()
+            ])
+        );
+        assert_eq!(
+            shell_words("  ssh   x ''"),
+            Ok(vec!["ssh".to_string(), "x".into(), String::new()])
+        );
+        assert!(shell_words("ssh 'x").is_err());
     }
 
     #[test]

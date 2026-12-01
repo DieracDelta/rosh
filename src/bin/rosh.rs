@@ -23,7 +23,7 @@ struct Cli {
     /// Command to run instead of the login shell.
     #[arg(last = true)]
     command: Vec<String>,
-    /// ssh command to use.
+    /// ssh command to use, with options (shell-style quoting).
     #[arg(long, default_value = "ssh", env = "ROSH_SSH")]
     ssh: String,
     /// Path of rosh-server on the remote host.
@@ -137,8 +137,19 @@ fn main() -> ExitCode {
             eprintln!("rosh: missing host (see --help)");
             return ExitCode::FAILURE;
         };
+        let ssh = match bootstrap::shell_words(&cli.ssh) {
+            Ok(w) if !w.is_empty() => w,
+            Ok(_) => {
+                eprintln!("rosh: --ssh is empty");
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("rosh: --ssh: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
         let b = BootstrapOptions {
-            ssh: cli.ssh.split_whitespace().map(str::to_string).collect(),
+            ssh,
             server: cli.server,
             host,
             port: cli.port,
