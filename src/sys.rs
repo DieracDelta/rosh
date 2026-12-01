@@ -9,7 +9,6 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use rustix::event::{PollFd, PollFlags, poll};
 use rustix::net::{AddressFamily, SocketType, ipproto, sockopt};
 
 /// Milliseconds on a monotonic clock (since first use).
@@ -63,10 +62,12 @@ impl Signals {
 ///
 /// # Errors
 /// Propagates unexpected `poll` failures.
+#[cfg(not(target_vendor = "apple"))]
 pub fn wait(
     fds: &[(std::os::fd::BorrowedFd<'_>, bool, bool)],
     timeout_ms: Option<u64>,
 ) -> io::Result<Vec<(bool, bool)>> {
+    use rustix::event::{PollFd, PollFlags, poll};
     let mut pfds: Vec<PollFd<'_>> = fds
         .iter()
         .map(|(fd, r, w)| {
@@ -100,6 +101,61 @@ pub fn wait(
                 *w && (ev.contains(PollFlags::OUT) || bad),
             )
         })
+        .collect())
+}
+
+/// Wait for readiness (see the other `wait`). macOS's `poll` does not
+/// support devices, so it fails on terminals and ptys: use `select`.
+///
+/// # Errors
+/// Propagates unexpected `select` failures, and descriptors beyond
+/// `FD_SETSIZE`.
+#[cfg(target_vendor = "apple")]
+pub fn wait(
+    fds: &[(std::os::fd::BorrowedFd<'_>, bool, bool)],
+    timeout_ms: Option<u64>,
+) -> io::Result<Vec<(bool, bool)>> {
+    wait_select(fds, timeout_ms)
+}
+
+/// `wait` with `select` (built everywhere for its tests).
+#[cfg(any(target_vendor = "apple", test))]
+fn wait_select(
+    fds: &[(std::os::fd::BorrowedFd<'_>, bool, bool)],
+    timeout_ms: Option<u64>,
+) -> io::Result<Vec<(bool, bool)>> {
+    use nix::sys::select::{FdSet, select};
+    use nix::sys::time::TimeVal;
+    use std::os::fd::AsRawFd;
+    const FD_SETSIZE: i32 = 1024;
+    if fds.iter().any(|(fd, _, _)| fd.as_raw_fd() >= FD_SETSIZE) {
+        return Err(io::Error::other("file descriptor beyond FD_SETSIZE"));
+    }
+    let mut read = FdSet::new();
+    let mut write = FdSet::new();
+    for (fd, r, w) in fds {
+        if *r {
+            read.insert(*fd);
+        }
+        if *w {
+            write.insert(*fd);
+        }
+    }
+    let mut tv = timeout_ms.map(|ms| {
+        // time_t and suseconds_t differ in width between platforms.
+        TimeVal::new(
+            (ms / 1000).try_into().unwrap_or(i32::MAX.into()),
+            ((ms % 1000) * 1000).try_into().unwrap_or(0),
+        )
+    });
+    match select(None, &mut read, &mut write, None, tv.as_mut()) {
+        Ok(_) => {}
+        Err(nix::errno::Errno::EINTR) => return Ok(vec![(false, false); fds.len()]),
+        Err(e) => return Err(e.into()),
+    }
+    Ok(fds
+        .iter()
+        .map(|(fd, r, w)| (*r && read.contains(*fd), *w && write.contains(*fd)))
         .collect())
 }
 
@@ -156,6 +212,7 @@ pub fn is_msgsize(e: &io::Error) -> bool {
 
 /// ECN codepoints (the low two bits of the TOS / traffic class byte).
 const ECN_ECT0: i32 = 0b10;
+#[cfg(target_os = "linux")]
 const ECN_CE: u8 = 0b11;
 
 /// Mark our datagrams ECN-capable (ECT(0)) and ask for each received
@@ -261,4 +318,35 @@ pub fn dev_null() -> io::Result<OwnedFd> {
         rustix::fs::OFlags::RDWR | rustix::fs::OFlags::CLOEXEC,
         rustix::fs::Mode::empty(),
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::fd::AsFd;
+
+    #[test]
+    fn select_wait_reports_readiness_and_times_out() {
+        let (mut a, b) = UnixStream::pair().expect("pair");
+        let fds = [(b.as_fd(), true, false), (a.as_fd(), false, true)];
+        // Nothing to read yet; the other end is writable.
+        assert_eq!(
+            wait_select(&fds, Some(10)).expect("wait"),
+            vec![(false, false), (false, true)]
+        );
+        a.write_all(b"x").expect("write");
+        let fds = [(b.as_fd(), true, false)];
+        assert_eq!(
+            wait_select(&fds, Some(1000)).expect("wait"),
+            vec![(true, false)]
+        );
+        // A timeout with nothing ready returns no events.
+        let (_c, d) = UnixStream::pair().expect("pair");
+        let fds = [(d.as_fd(), true, false)];
+        assert_eq!(
+            wait_select(&fds, Some(5)).expect("wait"),
+            vec![(false, false)]
+        );
+    }
 }

@@ -4,10 +4,15 @@ A mobile shell in Rust: a remote terminal that survives roaming, sleep and
 packet loss, with local echo prediction. It follows the design of
 [mosh](https://mosh.org) (UDP State Synchronization Protocol plus speculative
 echo) and fixes a number of its long-standing problems along the way. See
-[DESIGN.md](DESIGN.md) for the analysis of mosh, the changes, benchmarks and
-the wire protocol.
+[DESIGN.md](DESIGN.md) for the analysis of mosh, the changes and the wire
+protocol, and [BENCHMARKS.md](BENCHMARKS.md) for measurements against
+mosh 1.4.
 
 rosh is not wire-compatible with mosh: both ends must be rosh.
+
+Platforms: Linux (client and server, tested) and macOS (client and server;
+builds for aarch64/x86_64-apple-darwin, waits with `select` there because
+macOS `poll` does not support terminals; ECN is Linux-only).
 
 ## Highlights
 

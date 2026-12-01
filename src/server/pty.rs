@@ -46,12 +46,29 @@ fn login_shell() -> (OsString, OsString) {
     (shell, argv0)
 }
 
+/// The pty master, close-on-exec.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+fn open_master() -> io::Result<OwnedFd> {
+    Ok(openpt(
+        OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC,
+    )?)
+}
+
+/// The pty master, close-on-exec (macOS has no `O_CLOEXEC` for
+/// `posix_openpt`; nothing forks between the two calls in rosh-server).
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+fn open_master() -> io::Result<OwnedFd> {
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
+    rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC)?;
+    Ok(master)
+}
+
 /// Allocate a pty of the given size and start the session in it.
 ///
 /// # Errors
 /// Fails if the pty cannot be set up or the program cannot be started.
 pub fn spawn(cmd: &SessionCommand, width: u16, height: u16) -> io::Result<Pty> {
-    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
+    let master = open_master()?;
     grantpt(&master)?;
     unlockpt(&master)?;
     let name = ptsname(&master, Vec::new())?;
