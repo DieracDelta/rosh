@@ -426,14 +426,14 @@ def make_noise_frames(tmp):
     return tmp
 
 
-def w_lossy(tool, bins, tmp):
+def w_lossy(tool, bins, tmp, link=None):
     d = make_noise_frames(tmp)
     # Each frame ends with a unique marker line drawn last.
     # Each frame ends with a marker on a row of its own (a diff would send
     # only the changed part of a marker in the same place).
     script = ("sleep 1; for i in 1 2 3; do cat %s/noise$i; printf '\\033[%%s;1H\\033[2KFRAME-MARKER-%%s' $((40 + i)) $i; sleep 4; done; sleep 60" % d)
     s = Session(tool, bins, ["sh", "-c", script],
-                {"delay": 0.04, "loss": 0.10, "rate": 200_000, "queue": 40})
+                link or {"delay": 0.04, "loss": 0.10, "rate": 200_000, "queue": 40})
     s.wait_for(b"\x1b", 15)
     times = []
     t0 = time.monotonic() + 1.0
@@ -444,6 +444,13 @@ def w_lossy(tool, bins, tmp):
     st = traffic(s)
     s.close()
     return {"frame_s": times, "down_kbytes": round(st["down_bytes"] / 1000, 1)}
+
+
+def w_slow(tool, bins, tmp):
+    """The same redraws over a slow link with a shallow buffer (512 kbit/s,
+    100 ms each way, 8 packets of queue, no random loss): losses here come
+    only from the sender's own bursts overflowing the queue."""
+    return w_lossy(tool, bins, tmp, {"delay": 0.1, "rate": 64_000, "queue": 8})
 
 
 def w_ecn(tool, bins, tmp):
@@ -490,6 +497,7 @@ WORKLOADS = {
     "idle": w_idle,
     "startup": w_startup,
     "lossy": w_lossy,
+    "slow": w_slow,
     "ecn": w_ecn,
 }
 
