@@ -141,6 +141,7 @@ impl Sim {
                         UserEvent::Resize { width, height } => {
                             self.terminal.resize(width.into(), height.into());
                         }
+                        UserEvent::Channel(_) => {}
                     }
                 }
                 let n = self.server.remote_state_num();
@@ -149,7 +150,9 @@ impl Sim {
             }
         }
         for d in self.down.due(now) {
-            let _ = self.client.recv(&d, self.server_addr, now);
+            if let Err(e) = self.client.recv(&d, self.server_addr, now) {
+                eprintln!("client recv error: {e}");
+            }
         }
         if self.terminal.set_echo_ack(now) {
             self.server.set_current_state(self.terminal.clone());
@@ -310,4 +313,46 @@ fn diff_of_identical_terminal_is_empty() {
     let b = a.clone();
     assert!(a.diff_from(&b).is_empty());
     assert!(a.same_as(&b));
+}
+
+#[test]
+fn channel_events_are_delivered_reliably() {
+    use rosh::channel::ChanEvent;
+    let mut sim = Sim::new(80, 24, 30, 0.1, 21);
+    sim.run_until_converged(5_000);
+    let mut sent = Vec::new();
+    for i in 0..40u64 {
+        for j in 0..9u64 {
+            let data: Vec<u8> = (0..32_768u64)
+                .map(|k| ((k * 7 + i + j) % 251) as u8)
+                .collect();
+            let ev = ChanEvent::Data {
+                id: 3,
+                data: data.into(),
+            };
+            sent.push(ev.clone());
+            sim.terminal.push_channel(ev);
+        }
+        sim.server.set_current_state(sim.terminal.clone());
+        for _ in 0..50 {
+            sim.step();
+        }
+    }
+    let mut got = Vec::new();
+    let mut consumed = 0;
+    for _ in 0..30_000 {
+        sim.step();
+        let st = &sim.client.latest_remote().state;
+        let (_, evs) = st.channel_since(consumed);
+        consumed = st.channel_end();
+        got.extend(evs);
+        sim.client.rationalize_remote();
+        let acked = sim.server.acked_state().channel_end();
+        sim.terminal.trim_channel(acked);
+        if got.len() == sent.len() {
+            break;
+        }
+    }
+    assert_eq!(got.len(), sent.len());
+    assert!(got == sent);
 }

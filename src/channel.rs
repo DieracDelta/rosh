@@ -1,0 +1,830 @@
+//! Multiplexed reliable byte streams (port and agent forwarding) on SSP.
+//!
+//! SSP already carries an append-only, acknowledged, ordered log in each
+//! direction (the client's input stream; the server's channel log in
+//! `Complete`). Channel events ride in those logs, so they get reliability,
+//! ordering, retransmission, encryption and roaming for free, without a
+//! second transport. Each channel has a credit window: a side only reads
+//! from its local socket while fewer than [`WINDOW`] bytes are unconsumed
+//! by the peer's socket, which bounds memory on both ends and propagates
+//! backpressure end to end.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use crate::wire::{Reader, WireError, WireResult, Writer};
+
+/// Bytes a sender may have outstanding per channel.
+pub const WINDOW: u64 = 1024 * 1024;
+/// Largest data chunk per event.
+const CHUNK: usize = 32 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Compile-time switch for event tracing (see [`trace`]).
+const TRACING: bool = cfg!(debug_assertions);
+
+/// What a newly opened channel connects to on the receiving side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// `host:port`, resolved and connected by the receiver (`-L`).
+    Tcp(String),
+    /// A connection accepted on a remote listener (`-R`), by listen id.
+    Remote(u64),
+    /// The client's ssh agent.
+    Agent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChanEvent {
+    Open {
+        id: u64,
+        target: Target,
+    },
+    Data {
+        id: u64,
+        data: Arc<[u8]>,
+    },
+    /// No more data from the sender (half close).
+    Eof {
+        id: u64,
+    },
+    /// Abort the channel.
+    Close {
+        id: u64,
+    },
+    /// The receiver has written `consumed` bytes to its socket in total.
+    Window {
+        id: u64,
+        consumed: u64,
+    },
+    /// Client asks the server to listen on `bind` (`-R`).
+    Listen {
+        listen_id: u64,
+        bind: String,
+    },
+    /// Client asks the server to provide an ssh-agent socket.
+    Agent,
+}
+
+impl ChanEvent {
+    pub fn write(&self, w: &mut Writer) {
+        match self {
+            Self::Open { id, target } => {
+                w.u8(0).varint(*id);
+                match target {
+                    Target::Tcp(t) => w.u8(0).bytes(t.as_bytes()),
+                    Target::Remote(l) => w.u8(1).varint(*l),
+                    Target::Agent => w.u8(2),
+                };
+            }
+            Self::Data { id, data } => {
+                w.u8(1).varint(*id).bytes(data);
+            }
+            Self::Eof { id } => {
+                w.u8(2).varint(*id);
+            }
+            Self::Close { id } => {
+                w.u8(3).varint(*id);
+            }
+            Self::Window { id, consumed } => {
+                w.u8(4).varint(*id).varint(*consumed);
+            }
+            Self::Listen { listen_id, bind } => {
+                w.u8(5).varint(*listen_id).bytes(bind.as_bytes());
+            }
+            Self::Agent => {
+                w.u8(6);
+            }
+        }
+    }
+
+    /// # Errors
+    /// Fails on malformed input.
+    pub fn read(r: &mut Reader<'_>) -> WireResult<Self> {
+        let text =
+            |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|_| WireError::Invalid("utf-8"));
+        Ok(match r.u8()? {
+            0 => {
+                let id = r.varint()?;
+                let target = match r.u8()? {
+                    0 => Target::Tcp(text(r.bytes()?)?),
+                    1 => Target::Remote(r.varint()?),
+                    2 => Target::Agent,
+                    _ => return Err(WireError::Invalid("channel target")),
+                };
+                Self::Open { id, target }
+            }
+            1 => Self::Data {
+                id: r.varint()?,
+                data: r.bytes()?.into(),
+            },
+            2 => Self::Eof { id: r.varint()? },
+            3 => Self::Close { id: r.varint()? },
+            4 => Self::Window {
+                id: r.varint()?,
+                consumed: r.varint()?,
+            },
+            5 => Self::Listen {
+                listen_id: r.varint()?,
+                bind: text(r.bytes()?)?,
+            },
+            6 => Self::Agent,
+            _ => return Err(WireError::Invalid("channel event")),
+        })
+    }
+
+    /// Payload bytes (for accounting).
+    #[must_use]
+    pub fn data_len(&self) -> usize {
+        match self {
+            Self::Data { data, .. } => data.len(),
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Client,
+    Server,
+}
+
+/// A port forwarding rule as given on the command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Forward {
+    /// Address to listen on (`host:port`).
+    pub bind: String,
+    /// Address to connect to (`host:port`).
+    pub target: String,
+}
+
+impl Forward {
+    /// Parse ssh-style `[bind_address:]port:host:hostport` (IPv6 hosts in
+    /// brackets).
+    ///
+    /// # Errors
+    /// Returns a message on malformed specs.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let mut parts = Vec::new();
+        let mut cur = String::new();
+        let mut in_bracket = false;
+        for c in spec.chars() {
+            match c {
+                '[' => in_bracket = true,
+                ']' => in_bracket = false,
+                ':' if !in_bracket => parts.push(std::mem::take(&mut cur)),
+                _ => cur.push(c),
+            }
+        }
+        parts.push(cur);
+        let host = |h: &str| {
+            if h.contains(':') {
+                format!("[{h}]")
+            } else {
+                h.to_string()
+            }
+        };
+        let (bind_host, port, thost, tport) = match parts.as_slice() {
+            [p, h, hp] => ("127.0.0.1".to_string(), p, h, hp),
+            [b, p, h, hp] => (
+                if b.is_empty() || b == "*" {
+                    "0.0.0.0".into()
+                } else {
+                    b.clone()
+                },
+                p,
+                h,
+                hp,
+            ),
+            _ => {
+                return Err(format!(
+                    "bad forward spec {spec:?} (want [bind:]port:host:hostport)"
+                ));
+            }
+        };
+        let port: u16 = port.parse().map_err(|_| format!("bad port in {spec:?}"))?;
+        let tport: u16 = tport.parse().map_err(|_| format!("bad port in {spec:?}"))?;
+        Ok(Self {
+            bind: format!("{}:{port}", host(&bind_host)),
+            target: format!("{}:{tport}", host(thost)),
+        })
+    }
+}
+
+enum Stream {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl Stream {
+    fn fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Tcp(s) => s.as_fd(),
+            Self::Unix(s) => s.as_fd(),
+        }
+    }
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+    fn shutdown_write(&self) {
+        let _ = match self {
+            Self::Tcp(s) => s.shutdown(Shutdown::Write),
+            Self::Unix(s) => s.shutdown(Shutdown::Write),
+        };
+    }
+    fn set_nonblocking(&self) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => {
+                let _ = s.set_nodelay(true);
+                s.set_nonblocking(true)
+            }
+            Self::Unix(s) => s.set_nonblocking(true),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Chan {
+    stream: Option<Stream>,
+    out: VecDeque<u8>,
+    sent_total: u64,
+    peer_consumed: u64,
+    written_total: u64,
+    window_sent: u64,
+    local_eof: bool,
+    peer_eof: bool,
+    shut_wr: bool,
+}
+
+enum ListenSock {
+    Tcp(TcpListener),
+    Unix(UnixListener),
+}
+
+enum AcceptKind {
+    /// Client `-L`: ask the server to connect to `target`.
+    Local(String),
+    /// Server `-R` listener.
+    Remote(u64),
+    /// Server agent socket.
+    Agent,
+}
+
+struct Listener {
+    sock: ListenSock,
+    kind: AcceptKind,
+}
+
+/// Identifies a pollable object of the mux.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Wake,
+    Listener(usize),
+    Chan(u64),
+}
+
+pub struct Mux {
+    side: Side,
+    next_id: u64,
+    chans: BTreeMap<u64, Chan>,
+    listeners: Vec<Listener>,
+    out: Vec<ChanEvent>,
+    wake_rx: UnixStream,
+    wake_tx: UnixStream,
+    done_tx: mpsc::Sender<(u64, io::Result<Stream>)>,
+    done_rx: mpsc::Receiver<(u64, io::Result<Stream>)>,
+    /// Client: listen id -> local target for `-R`.
+    remote_targets: HashMap<u64, String>,
+    /// Client: our ssh agent socket.
+    agent_path: Option<PathBuf>,
+    /// Server: the agent socket we created (and its directory).
+    agent_socket: Option<(PathBuf, PathBuf)>,
+    /// Human-readable problems to show the user.
+    pub warnings: Vec<String>,
+}
+
+impl Mux {
+    /// # Errors
+    /// Fails if the internal wakeup pipe cannot be created.
+    pub fn new(side: Side) -> io::Result<Self> {
+        let (wake_rx, wake_tx) = UnixStream::pair()?;
+        wake_rx.set_nonblocking(true)?;
+        let (done_tx, done_rx) = mpsc::channel();
+        Ok(Self {
+            side,
+            next_id: 0,
+            chans: BTreeMap::new(),
+            listeners: Vec::new(),
+            out: Vec::new(),
+            wake_rx,
+            wake_tx,
+            done_tx,
+            done_rx,
+            remote_targets: HashMap::new(),
+            agent_path: None,
+            agent_socket: None,
+            warnings: Vec::new(),
+        })
+    }
+
+    fn new_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id * 2 + u64::from(self.side == Side::Server)
+    }
+
+    /// Events to transmit to the peer.
+    pub fn take_outgoing(&mut self) -> Vec<ChanEvent> {
+        if TRACING {
+            for e in &self.out {
+                trace(self.side, &format!("out {e:?}"));
+            }
+        }
+        std::mem::take(&mut self.out)
+    }
+
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        self.chans.is_empty() && self.listeners.is_empty()
+    }
+
+    /// Client `-L`: listen locally, forward connections via the server.
+    ///
+    /// # Errors
+    /// Fails if the local address cannot be bound.
+    pub fn add_local_forward(&mut self, f: &Forward) -> io::Result<()> {
+        let l = TcpListener::bind(f.bind.as_str())?;
+        l.set_nonblocking(true)?;
+        self.listeners.push(Listener {
+            sock: ListenSock::Tcp(l),
+            kind: AcceptKind::Local(f.target.clone()),
+        });
+        Ok(())
+    }
+
+    /// Client `-R`: ask the server to listen, and connect here on accept.
+    pub fn add_remote_forward(&mut self, f: &Forward) {
+        self.next_id += 1;
+        let listen_id = self.next_id;
+        self.remote_targets.insert(listen_id, f.target.clone());
+        self.out.push(ChanEvent::Listen {
+            listen_id,
+            bind: f.bind.clone(),
+        });
+    }
+
+    /// Client `-A`: forward the agent at `path`.
+    pub fn enable_agent(&mut self, path: PathBuf) {
+        self.agent_path = Some(path);
+        self.out.push(ChanEvent::Agent);
+    }
+
+    /// Server: path of the agent socket for `SSH_AUTH_SOCK`, if requested.
+    #[must_use]
+    pub fn agent_socket(&self) -> Option<&PathBuf> {
+        self.agent_socket.as_ref().map(|(sock, _)| sock)
+    }
+
+    /// Objects to poll: (key, want read, want write).
+    #[must_use]
+    pub fn poll_keys(&self) -> Vec<(Key, bool, bool)> {
+        let mut keys = vec![(Key::Wake, true, false)];
+        keys.extend((0..self.listeners.len()).map(|i| (Key::Listener(i), true, false)));
+        for (&id, c) in &self.chans {
+            if c.stream.is_some() {
+                let want_read = !c.local_eof && c.sent_total - c.peer_consumed < WINDOW;
+                let want_write = !c.out.is_empty();
+                if want_read || want_write {
+                    keys.push((Key::Chan(id), want_read, want_write));
+                }
+            }
+        }
+        keys
+    }
+
+    /// The fd for a key returned by [`Mux::poll_keys`].
+    #[must_use]
+    pub fn fd(&self, key: Key) -> Option<BorrowedFd<'_>> {
+        match key {
+            Key::Wake => Some(self.wake_rx.as_fd()),
+            Key::Listener(i) => self.listeners.get(i).map(|l| match &l.sock {
+                ListenSock::Tcp(s) => s.as_fd(),
+                ListenSock::Unix(s) => s.as_fd(),
+            }),
+            Key::Chan(id) => self
+                .chans
+                .get(&id)
+                .and_then(|c| c.stream.as_ref())
+                .map(Stream::fd),
+        }
+    }
+
+    /// Handle readiness reported by `poll`.
+    pub fn ready(&mut self, key: Key, readable: bool, writable: bool) {
+        match key {
+            Key::Wake => {
+                if readable {
+                    let mut b = [0u8; 64];
+                    while matches!((&self.wake_rx).read(&mut b), Ok(n) if n > 0) {}
+                    self.finish_connects();
+                }
+            }
+            Key::Listener(i) => {
+                if readable {
+                    self.accept(i);
+                }
+            }
+            Key::Chan(id) => {
+                if writable {
+                    self.flush(id);
+                }
+                if readable {
+                    self.read_chan(id);
+                }
+            }
+        }
+    }
+
+    fn accept(&mut self, i: usize) {
+        loop {
+            let Some(l) = self.listeners.get(i) else {
+                return;
+            };
+            let stream = match &l.sock {
+                ListenSock::Tcp(s) => s.accept().map(|(s, _)| Stream::Tcp(s)),
+                ListenSock::Unix(s) => s.accept().map(|(s, _)| Stream::Unix(s)),
+            };
+            let Ok(stream) = stream else { return };
+            if stream.set_nonblocking().is_err() {
+                continue;
+            }
+            let target = match &l.kind {
+                AcceptKind::Local(t) => Target::Tcp(t.clone()),
+                AcceptKind::Remote(lid) => Target::Remote(*lid),
+                AcceptKind::Agent => Target::Agent,
+            };
+            let id = self.new_id();
+            self.chans.insert(
+                id,
+                Chan {
+                    stream: Some(stream),
+                    ..Chan::default()
+                },
+            );
+            self.out.push(ChanEvent::Open { id, target });
+        }
+    }
+
+    fn read_chan(&mut self, id: u64) {
+        let Some(c) = self.chans.get_mut(&id) else {
+            return;
+        };
+        let mut buf = vec![0u8; CHUNK];
+        while !c.local_eof && c.sent_total - c.peer_consumed < WINDOW {
+            let room = usize::try_from(WINDOW - (c.sent_total - c.peer_consumed)).unwrap_or(CHUNK);
+            let Some(s) = c.stream.as_mut() else { return };
+            match s.read(&mut buf[..room.min(CHUNK)]) {
+                Ok(0) => {
+                    c.local_eof = true;
+                    self.out.push(ChanEvent::Eof { id });
+                }
+                Ok(n) => {
+                    c.sent_total += n as u64;
+                    self.out.push(ChanEvent::Data {
+                        id,
+                        data: buf[..n].into(),
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    self.abort(id);
+                    return;
+                }
+            }
+        }
+        self.maybe_finish(id);
+    }
+
+    fn flush(&mut self, id: u64) {
+        let Some(c) = self.chans.get_mut(&id) else {
+            return;
+        };
+        let Some(s) = c.stream.as_mut() else { return };
+        let mut failed = false;
+        while !c.out.is_empty() {
+            let (a, _) = c.out.as_slices();
+            match s.write(a) {
+                Ok(0) => break,
+                Ok(n) => {
+                    c.out.drain(..n);
+                    c.written_total += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if failed {
+            self.abort(id);
+            return;
+        }
+        if c.written_total - c.window_sent >= WINDOW / 8
+            || (c.out.is_empty() && c.written_total > c.window_sent)
+        {
+            c.window_sent = c.written_total;
+            self.out.push(ChanEvent::Window {
+                id,
+                consumed: c.written_total,
+            });
+        }
+        if c.out.is_empty() && c.peer_eof && !c.shut_wr {
+            s.shutdown_write();
+            c.shut_wr = true;
+        }
+        self.maybe_finish(id);
+    }
+
+    fn maybe_finish(&mut self, id: u64) {
+        if let Some(c) = self.chans.get(&id)
+            && c.local_eof
+            && c.shut_wr
+        {
+            self.chans.remove(&id);
+        }
+    }
+
+    fn abort(&mut self, id: u64) {
+        if self.chans.remove(&id).is_some() {
+            self.out.push(ChanEvent::Close { id });
+        }
+    }
+
+    fn start_connect(&mut self, id: u64, f: impl FnOnce() -> io::Result<Stream> + Send + 'static) {
+        self.chans.insert(id, Chan::default());
+        let tx = self.done_tx.clone();
+        let wake = self.wake_tx.try_clone();
+        std::thread::spawn(move || {
+            let r = f();
+            let _ = tx.send((id, r));
+            if let Ok(mut w) = wake {
+                let _ = w.write(&[1]);
+            }
+        });
+    }
+
+    fn finish_connects(&mut self) {
+        while let Ok((id, r)) = self.done_rx.try_recv() {
+            match r {
+                Ok(s) if s.set_nonblocking().is_ok() => {
+                    if let Some(c) = self.chans.get_mut(&id) {
+                        c.stream = Some(s);
+                        self.flush(id);
+                    }
+                }
+                Ok(_) | Err(_) => {
+                    if let Err(e) = r {
+                        self.warnings.push(format!("forwarding: {e}"));
+                    }
+                    self.abort(id);
+                }
+            }
+        }
+    }
+
+    /// Handle an event from the peer.
+    pub fn handle(&mut self, ev: ChanEvent) {
+        if TRACING {
+            trace(self.side, &format!("in {ev:?}"));
+        }
+        match ev {
+            ChanEvent::Open { id, target } => {
+                if self.chans.contains_key(&id) {
+                    return;
+                }
+                match (self.side, target) {
+                    (Side::Server, Target::Tcp(t)) => {
+                        self.start_connect(id, move || connect_tcp(&t))
+                    }
+                    (Side::Client, Target::Remote(lid)) => {
+                        match self.remote_targets.get(&lid).cloned() {
+                            Some(t) => self.start_connect(id, move || connect_tcp(&t)),
+                            None => self.out.push(ChanEvent::Close { id }),
+                        }
+                    }
+                    (Side::Client, Target::Agent) => match self.agent_path.clone() {
+                        Some(p) => {
+                            self.start_connect(id, move || UnixStream::connect(p).map(Stream::Unix))
+                        }
+                        None => self.out.push(ChanEvent::Close { id }),
+                    },
+                    _ => self.out.push(ChanEvent::Close { id }),
+                }
+            }
+            ChanEvent::Data { id, data } => {
+                if let Some(c) = self.chans.get_mut(&id) {
+                    c.out.extend(data.iter());
+                    self.flush(id);
+                }
+            }
+            ChanEvent::Eof { id } => {
+                if let Some(c) = self.chans.get_mut(&id) {
+                    c.peer_eof = true;
+                    self.flush(id);
+                }
+            }
+            ChanEvent::Close { id } => {
+                self.chans.remove(&id);
+            }
+            ChanEvent::Window { id, consumed } => {
+                if let Some(c) = self.chans.get_mut(&id) {
+                    c.peer_consumed = c.peer_consumed.max(consumed.min(c.sent_total));
+                }
+            }
+            ChanEvent::Listen { listen_id, bind } => {
+                if self.side != Side::Server {
+                    return;
+                }
+                match TcpListener::bind(bind.as_str())
+                    .and_then(|l| l.set_nonblocking(true).map(|()| l))
+                {
+                    Ok(l) => self.listeners.push(Listener {
+                        sock: ListenSock::Tcp(l),
+                        kind: AcceptKind::Remote(listen_id),
+                    }),
+                    Err(e) => self.warnings.push(format!("cannot listen on {bind}: {e}")),
+                }
+            }
+            ChanEvent::Agent => {
+                if self.side == Side::Server && self.agent_socket.is_none() {
+                    match create_agent_socket() {
+                        Ok((l, sock, dir)) => {
+                            self.listeners.push(Listener {
+                                sock: ListenSock::Unix(l),
+                                kind: AcceptKind::Agent,
+                            });
+                            self.agent_socket = Some((sock, dir));
+                        }
+                        Err(e) => self.warnings.push(format!("agent forwarding: {e}")),
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Mux {
+    fn drop(&mut self) {
+        if let Some((sock, dir)) = &self.agent_socket {
+            let _ = std::fs::remove_file(sock);
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+fn connect_tcp(target: &str) -> io::Result<Stream> {
+    let mut last = io::Error::other(format!("cannot resolve {target}"));
+    for addr in target.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(s) => return Ok(Stream::Tcp(s)),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// A private directory with a listening agent socket in it, under
+/// `$XDG_RUNTIME_DIR` if usable, else the temporary directory.
+fn create_agent_socket() -> io::Result<(UnixListener, PathBuf, PathBuf)> {
+    let mut bases: Vec<PathBuf> = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .into_iter()
+        .collect();
+    bases.push(std::env::temp_dir());
+    let mut last = io::Error::other("no directory for the agent socket");
+    for base in bases {
+        match agent_socket_in(&base) {
+            Ok(r) => return Ok(r),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+fn agent_socket_in(base: &std::path::Path) -> io::Result<(UnixListener, PathBuf, PathBuf)> {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut rnd = [0u8; 6];
+    crate::crypto::random_bytes(&mut rnd);
+    let tag: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+    let dir = base.join(format!("rosh-{}-{tag}", std::process::id()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let sock = dir.join("agent.sock");
+    let l = match UnixListener::bind(&sock) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = std::fs::remove_dir(&dir);
+            return Err(e);
+        }
+    };
+    l.set_nonblocking(true)?;
+    Ok((l, sock, dir))
+}
+
+/// Debug tracing of channel events to `$ROSH_TRACE_DIR/{Client,Server}.log`.
+fn trace(side: Side, msg: &str) {
+    static DIR: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+    let Some(dir) = DIR.get_or_init(|| std::env::var_os("ROSH_TRACE_DIR")) else {
+        return;
+    };
+    use std::io::Write as _;
+    let path = std::path::Path::new(dir).join(format!("{side:?}.log"));
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let msg: String = msg.chars().take(200).collect();
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forward_specs() {
+        assert_eq!(
+            Forward::parse("8080:localhost:80"),
+            Ok(Forward {
+                bind: "127.0.0.1:8080".into(),
+                target: "localhost:80".into()
+            })
+        );
+        assert_eq!(
+            Forward::parse("*:8080:[::1]:80"),
+            Ok(Forward {
+                bind: "0.0.0.0:8080".into(),
+                target: "[::1]:80".into()
+            })
+        );
+        assert!(Forward::parse("8080:x").is_err());
+    }
+
+    #[test]
+    fn event_roundtrip() {
+        let evs = [
+            ChanEvent::Open {
+                id: 4,
+                target: Target::Tcp("a:1".into()),
+            },
+            ChanEvent::Open {
+                id: 5,
+                target: Target::Remote(2),
+            },
+            ChanEvent::Data {
+                id: 4,
+                data: Arc::from(&b"xyz"[..]),
+            },
+            ChanEvent::Eof { id: 4 },
+            ChanEvent::Close { id: 4 },
+            ChanEvent::Window {
+                id: 4,
+                consumed: 99,
+            },
+            ChanEvent::Listen {
+                listen_id: 1,
+                bind: "127.0.0.1:9".into(),
+            },
+            ChanEvent::Agent,
+        ];
+        let mut w = Writer::new();
+        for e in &evs {
+            e.write(&mut w);
+        }
+        let buf = w.finish();
+        let mut r = Reader::new(&buf);
+        for e in &evs {
+            assert_eq!(&ChanEvent::read(&mut r).expect("read"), e);
+        }
+        assert!(r.is_empty());
+    }
+}

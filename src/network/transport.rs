@@ -60,7 +60,9 @@ pub struct Timestamped<S> {
 
 /// The last multi-fragment instruction we sent, kept for verbatim resend.
 struct InFlight {
+    old_num: u64,
     new_num: u64,
+    sent_at: u64,
     fragments: Vec<Fragment>,
 }
 
@@ -135,8 +137,15 @@ impl<S: SyncState> Sender<S> {
     fn update_assumed_receiver_state(&mut self, now: u64, conn: &Connection) {
         // Start from what is known, and give the benefit of the doubt to
         // unacknowledged states sent recently enough.
+        // A large (multi-fragment) state is never assumed delivered: losing
+        // any one fragment loses it, and nothing should be built on it
+        // until it is acknowledged.
+        let big = self.in_flight.as_ref().map(|f| f.new_num);
         self.assumed = 0;
         for (i, s) in self.sent.iter().enumerate().skip(1) {
+            if Some(s.num) == big {
+                return;
+            }
             if now.saturating_sub(s.timestamp) < conn.rto() + ACK_DELAY {
                 self.assumed = i;
             } else {
@@ -179,6 +188,16 @@ impl<S: SyncState> Sender<S> {
             self.next_send_time = None;
         }
 
+        if let Some(inf) = &self.in_flight {
+            if self.sent[0].num >= inf.new_num || !self.sent.iter().any(|s| s.num == inf.new_num) {
+                self.in_flight = None;
+            } else if self.next_send_time.is_some() {
+                // Hold new diffs until the large one is acknowledged or
+                // times out.
+                self.next_send_time = Some(inf.sent_at + conn.rto() + ACK_DELAY);
+            }
+        }
+
         if self.shutdown_in_progress || self.ack_num == SHUTDOWN_NUM {
             self.next_ack_time = self.back().timestamp + interval;
         }
@@ -218,18 +237,27 @@ impl<S: SyncState> Sender<S> {
             return;
         }
 
-        // Finish a large in-flight diff before starting a newer one: if a
-        // multi-fragment state has not been acknowledged and has timed out,
-        // resend it verbatim so the receiver can combine fragments.
-        if let Some(inf) = &self.in_flight {
-            let still_unacked =
-                self.sent[0].num < inf.new_num && self.sent.iter().any(|s| s.num == inf.new_num);
-            let timed_out = self.sent[self.assumed].num < inf.new_num;
-            if still_unacked && timed_out && !self.shutdown_in_progress {
+        // A large diff is in flight: finish it before starting a newer one,
+        // so a big update always makes progress on a lossy link.
+        if let Some(inf) = &self.in_flight
+            && !self.shutdown_in_progress
+        {
+            let timed_out = now >= inf.sent_at + conn.rto() + ACK_DELAY;
+            if !timed_out {
+                if ack_due {
+                    // Acks ride on instructions: repeat the last fragment.
+                    if let Some(last) = inf.fragments.last().cloned() {
+                        self.emit(&[last], now, conn, out);
+                    }
+                    self.next_ack_time = now + ACK_INTERVAL;
+                }
+                return;
+            }
+            if inf.old_num == self.sent[0].num {
+                // Resend verbatim (same id) so fragments combine.
                 let frags = inf.fragments.clone();
-                let n = inf.new_num;
-                if let Some(s) = self.sent.iter_mut().find(|s| s.num == n) {
-                    s.timestamp = now;
+                if let Some(f) = &mut self.in_flight {
+                    f.sent_at = now;
                 }
                 self.emit(&frags, now, conn, out);
                 self.next_ack_time = now + ACK_INTERVAL;
@@ -237,9 +265,10 @@ impl<S: SyncState> Sender<S> {
                 self.mindelay_clock = None;
                 return;
             }
-            if !still_unacked {
-                self.in_flight = None;
-            }
+            // Its base was never acknowledged: start over from the acked
+            // state.
+            self.in_flight = None;
+            self.assumed = 0;
         }
 
         let mut diff = self.current.diff_from(&self.sent[self.assumed].state);
@@ -344,9 +373,12 @@ impl<S: SyncState> Sender<S> {
             .payload_budget()
             .saturating_sub(Fragment::MAX_HEADER + 10 + 1 + CHAFF_MAX);
         let frags = self.fragmenter.fragment(&inst, max_data);
+
         if frags.len() > 1 && new_num != SHUTDOWN_NUM {
             self.in_flight = Some(InFlight {
+                old_num,
                 new_num,
+                sent_at: now,
                 fragments: frags.clone(),
             });
         }
@@ -457,6 +489,21 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
 
     pub fn set_current_state(&mut self, s: L) {
         self.sender.current = s;
+    }
+
+    /// The newest local state the peer has acknowledged.
+    pub fn acked_state(&self) -> &L {
+        &self.sender.sent[0].state
+    }
+
+    /// Drop history shared by all received states (for append-only parts
+    /// of the remote state that the caller has consumed).
+    pub fn rationalize_remote(&mut self) {
+        let oldest = self.received[0].state.clone();
+        for s in &mut self.received {
+            s.state.subtract(&oldest);
+        }
+        self.last_receiver_state.subtract(&oldest);
     }
 
     /// The newest remote state received.

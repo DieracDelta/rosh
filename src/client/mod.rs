@@ -11,6 +11,7 @@ use std::os::fd::AsFd;
 use anyhow::{Context, Result};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr};
 
+use crate::channel::{Forward, Mux, Side};
 use crate::crypto::Key;
 use crate::network::connection::Connection;
 use crate::network::transport::Transport;
@@ -37,6 +38,12 @@ pub struct ClientOptions {
     /// Feed lines scrolled off the remote screen into the local terminal's
     /// scrollback (instead of using the alternate screen like mosh).
     pub scrollback: bool,
+    /// `-L`: listen locally, connect from the server.
+    pub local_forwards: Vec<Forward>,
+    /// `-R`: listen on the server, connect from here.
+    pub remote_forwards: Vec<Forward>,
+    /// `-A`: forward the ssh agent.
+    pub agent: bool,
 }
 
 impl Default for ClientOptions {
@@ -47,6 +54,9 @@ impl Default for ClientOptions {
             escape_key: Some(0x1e),
             datagram_size: None,
             scrollback: true,
+            local_forwards: Vec::new(),
+            remote_forwards: Vec::new(),
+            agent: false,
         }
     }
 }
@@ -222,6 +232,9 @@ struct Client {
     quit_sequence_started: bool,
     connecting_shown: bool,
     start: u64,
+    mux: Mux,
+    /// Index of the next server channel event to handle.
+    chan_consumed: u64,
 }
 
 /// Run an interactive session against `server`. Returns whether the
@@ -254,6 +267,24 @@ pub fn run(key: &Key, server: SocketAddr, opts: ClientOptions) -> Result<bool> {
     if let Some(k) = opts.escape_key {
         notifications.set_escape_key_string(&key_name(k));
     }
+    let mut mux = Mux::new(Side::Client)?;
+    for f in &opts.local_forwards {
+        mux.add_local_forward(f)
+            .with_context(|| format!("cannot listen on {}", f.bind))?;
+    }
+    for f in &opts.remote_forwards {
+        mux.add_remote_forward(f);
+    }
+    if opts.agent {
+        match std::env::var_os("SSH_AUTH_SOCK") {
+            Some(p) => mux.enable_agent(p.into()),
+            None => eprintln!("rosh: -A given but SSH_AUTH_SOCK is not set"),
+        }
+    }
+    for ev in mux.take_outgoing() {
+        net.current_state_mut().push_channel(ev);
+    }
+
     let mut predictions = PredictionEngine::default();
     predictions.display_preference = opts.predict;
     predictions.predict_overwrite = opts.predict_overwrite;
@@ -272,6 +303,8 @@ pub fn run(key: &Key, server: SocketAddr, opts: ClientOptions) -> Result<bool> {
         quit_sequence_started: false,
         connecting_shown: false,
         start: now,
+        mux,
+        chan_consumed: 0,
     };
     let init = c.display.new_frame(false, &c.local, &c.local);
     // In scrollback mode, first scroll what is on screen into the local
@@ -301,12 +334,25 @@ pub fn run(key: &Key, server: SocketAddr, opts: ClientOptions) -> Result<bool> {
             at_most(250);
         }
 
-        let mut fds: Vec<(std::os::fd::BorrowedFd<'_>, bool)> =
-            c.sockets.socks.iter().map(|s| (s.as_fd(), false)).collect();
-        let nsock = fds.len();
-        fds.push((stdin.as_fd(), false));
-        fds.push((signals.wake.as_fd(), false));
-        let ready = sys::wait(&fds, timeout)?;
+        let mux_keys = c.mux.poll_keys();
+        let nsock = c.sockets.socks.len();
+        let ready = {
+            let mut fds: Vec<(std::os::fd::BorrowedFd<'_>, bool, bool)> = c
+                .sockets
+                .socks
+                .iter()
+                .map(|s| (s.as_fd(), true, false))
+                .collect();
+            fds.push((stdin.as_fd(), true, false));
+            fds.push((signals.wake.as_fd(), true, false));
+            for &(k, r, w) in &mux_keys {
+                match c.mux.fd(k) {
+                    Some(fd) => fds.push((fd, r, w)),
+                    None => fds.push((signals.wake.as_fd(), false, false)),
+                }
+            }
+            sys::wait(&fds, timeout)?
+        };
         let now = sys::now_ms();
 
         if ready[..nsock].iter().any(|r| r.0) {
@@ -325,6 +371,12 @@ pub fn run(key: &Key, server: SocketAddr, opts: ClientOptions) -> Result<bool> {
         if ready[nsock + 1].0 {
             signals.drain();
         }
+        for (&(k, _, _), &(r, w)) in mux_keys.iter().zip(&ready[nsock + 2..]) {
+            if r || w {
+                c.mux.ready(k, r, w);
+            }
+        }
+        c.publish_channel_events(now);
         if signals.take(SIGWINCH) {
             c.resize();
         }
@@ -474,6 +526,29 @@ impl Client {
         self.predictions.set_send_interval(self.net.send_interval());
         self.predictions
             .set_local_frame_late_acked(self.net.latest_remote().state.echo_ack());
+
+        // Forwarding events from the server.
+        let state = &self.net.latest_remote().state;
+        let (_, evs) = state.channel_since(self.chan_consumed);
+
+        self.chan_consumed = state.channel_end();
+        for ev in evs {
+            self.mux.handle(ev);
+        }
+        self.net.rationalize_remote();
+    }
+
+    fn publish_channel_events(&mut self, now: u64) {
+        if let Some(w) = self.mux.warnings.pop() {
+            self.notifications.set_network_error(&w, now);
+            self.mux.warnings.clear();
+        }
+        if self.net.shutdown_in_progress() {
+            return;
+        }
+        for ev in self.mux.take_outgoing() {
+            self.net.current_state_mut().push_channel(ev);
+        }
     }
 
     /// Returns false on EOF.

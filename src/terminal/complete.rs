@@ -8,6 +8,7 @@ use std::sync::Arc;
 use super::display::{Display, render_line};
 use super::emulator::{Parser, UserInput};
 use super::framebuffer::Framebuffer;
+use crate::channel::ChanEvent;
 use crate::network::transport::SyncState;
 use crate::wire::{Reader, WireError, Writer};
 
@@ -35,6 +36,7 @@ const TAG_BYTES: u8 = 0;
 const TAG_RESIZE: u8 = 1;
 const TAG_ECHO_ACK: u8 = 2;
 const TAG_HISTORY: u8 = 3;
+const TAG_CHANNEL: u8 = 4;
 
 /// Scrollback bytes sent per update at most, so that `cat hugefile` cannot
 /// flood a slow link; older lines are reported to the user as skipped. The
@@ -56,6 +58,10 @@ pub struct Complete {
     history: VecDeque<HistoryLine>,
     history_end: u64,
     history_cap: usize,
+    /// Server-to-client channel events (forwarding): a reliable log; the
+    /// absolute index of `channel[0]` is `channel_base`.
+    channel: VecDeque<ChanEvent>,
+    channel_base: u64,
 }
 
 impl Clone for Complete {
@@ -70,6 +76,8 @@ impl Clone for Complete {
             history: self.history.clone(),
             history_end: self.history_end,
             history_cap: self.history_cap,
+            channel: self.channel.clone(),
+            channel_base: self.channel_base,
         }
     }
 }
@@ -87,6 +95,35 @@ impl Complete {
             history: VecDeque::new(),
             history_end: 0,
             history_cap: 0,
+            channel: VecDeque::new(),
+            channel_base: 0,
+        }
+    }
+
+    /// Append a channel event for the client.
+    pub fn push_channel(&mut self, ev: ChanEvent) {
+        self.generation += 1;
+        self.channel.push_back(ev);
+    }
+
+    /// Absolute index one past the newest channel event.
+    #[must_use]
+    pub fn channel_end(&self) -> u64 {
+        self.channel_base + self.channel.len() as u64
+    }
+
+    /// Channel events with index `>= from` that are still held.
+    #[must_use]
+    pub fn channel_since(&self, from: u64) -> (u64, Vec<ChanEvent>) {
+        let first = from.max(self.channel_base);
+        let skip = usize::try_from(first - self.channel_base).unwrap_or(usize::MAX);
+        (first, self.channel.iter().skip(skip).cloned().collect())
+    }
+
+    /// Forget channel events before `end` (acknowledged / consumed).
+    pub fn trim_channel(&mut self, end: u64) {
+        while self.channel_base < end && self.channel.pop_front().is_some() {
+            self.channel_base += 1;
         }
     }
 
@@ -256,6 +293,13 @@ impl SyncState for Complete {
                 w.bytes(l.as_bytes());
             }
         }
+        if self.channel_end() > existing.channel_end() {
+            let (first, evs) = self.channel_since(existing.channel_end());
+            w.u8(TAG_CHANNEL).varint(first).varint(evs.len() as u64);
+            for e in &evs {
+                e.write(&mut w);
+            }
+        }
         if existing.generation != self.generation && existing.fb != self.fb {
             if existing.fb.width() != self.fb.width() || existing.fb.height() != self.fb.height() {
                 w.u8(TAG_RESIZE)
@@ -301,6 +345,20 @@ impl SyncState for Complete {
                     }
                     self.push_history(first, lines);
                 }
+                TAG_CHANNEL => {
+                    let first = r.varint()?;
+                    let n = r.varint()?;
+                    let mut evs = Vec::new();
+                    for _ in 0..n {
+                        evs.push(ChanEvent::read(&mut r)?);
+                    }
+                    let end = self.channel_end();
+                    if first > end {
+                        return Err(WireError::Invalid("gap in channel log"));
+                    }
+                    let skip = usize::try_from(end - first).unwrap_or(usize::MAX);
+                    self.channel.extend(evs.into_iter().skip(skip));
+                }
                 _ => return Err(WireError::Invalid("unknown host instruction")),
             }
         }
@@ -311,7 +369,12 @@ impl SyncState for Complete {
         self.generation == other.generation
             || (self.echo_ack == other.echo_ack
                 && self.history_end == other.history_end
+                && self.channel_end() == other.channel_end()
                 && self.fb == other.fb)
+    }
+
+    fn subtract(&mut self, prefix: &Self) {
+        self.trim_channel(prefix.channel_end());
     }
 }
 

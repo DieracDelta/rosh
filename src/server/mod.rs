@@ -11,6 +11,7 @@ use std::process::{Command, ExitCode, Stdio};
 
 use anyhow::{Context, Result};
 
+use crate::channel::{Mux, Side};
 use crate::crypto::Key;
 use crate::network::connection::Connection;
 use crate::network::transport::Transport;
@@ -170,6 +171,7 @@ struct Server<'a> {
     size: Option<(u16, u16)>,
     last_remote_num: u64,
     last_remote_time: u64,
+    mux: Mux,
 }
 
 fn serve(opts: &ServerOptions, socket: &UdpSocket, key: &Key) -> Result<()> {
@@ -193,6 +195,7 @@ fn serve(opts: &ServerOptions, socket: &UdpSocket, key: &Key) -> Result<()> {
         size: None,
         last_remote_num: 0,
         last_remote_time: start,
+        mux: Mux::new(Side::Server)?,
     };
     let network_timeout_ms = opts.network_timeout.map(|s| s * 1000);
     let signal_timeout_ms = opts.signal_timeout.map(|s| s * 1000);
@@ -212,13 +215,31 @@ fn serve(opts: &ServerOptions, socket: &UdpSocket, key: &Key) -> Result<()> {
         }
 
         let reading_pty = !s.net.shutdown_in_progress();
-        let mut fds = vec![(socket.as_fd(), false), (signals.wake.as_fd(), false)];
-        if let Some(p) = &s.pty
-            && reading_pty
-        {
-            fds.push((p.master.as_fd(), !s.to_pty.is_empty()));
-        }
-        let ready = sys::wait(&fds, timeout)?;
+        let mux_keys = s.mux.poll_keys();
+        let ready = {
+            let mut fds = vec![
+                (socket.as_fd(), true, false),
+                (signals.wake.as_fd(), true, false),
+            ];
+            let has_pty = s.pty.is_some() && reading_pty;
+            if let Some(p) = &s.pty
+                && reading_pty
+            {
+                fds.push((p.master.as_fd(), true, !s.to_pty.is_empty()));
+            } else {
+                // Keep indices stable.
+                fds.push((signals.wake.as_fd(), false, false));
+            }
+            let _ = has_pty;
+            for &(k, r, w) in &mux_keys {
+                if let Some(fd) = s.mux.fd(k) {
+                    fds.push((fd, r, w));
+                } else {
+                    fds.push((signals.wake.as_fd(), false, false));
+                }
+            }
+            sys::wait(&fds, timeout)?
+        };
         let now = sys::now_ms();
 
         if ready[0].0 {
@@ -227,14 +248,18 @@ fn serve(opts: &ServerOptions, socket: &UdpSocket, key: &Key) -> Result<()> {
         if ready[1].0 {
             signals.drain();
         }
-        if ready.len() > 2 {
-            if ready[2].0 {
-                s.read_pty(now);
-            }
-            if ready[2].1 {
-                s.write_pty();
+        if ready[2].0 {
+            s.read_pty(now);
+        }
+        if ready[2].1 {
+            s.write_pty();
+        }
+        for (&(k, _, _), &(r, w)) in mux_keys.iter().zip(&ready[3..]) {
+            if r || w {
+                s.mux.ready(k, r, w);
             }
         }
+        s.publish_channel_events();
         // Writes queued this iteration (keystrokes, terminal replies).
         if !s.to_pty.is_empty() {
             s.write_pty();
@@ -321,6 +346,7 @@ impl Server<'_> {
                         resized = Some((*width, *height));
                     }
                 }
+                UserEvent::Channel(ev) => self.mux.handle(ev.clone()),
             }
         }
         if let Some((w, h)) = resized {
@@ -338,9 +364,13 @@ impl Server<'_> {
         }
         if self.pty.is_none() && !self.net.shutdown_in_progress() {
             let (w, h) = self.size.unwrap_or((80, 24));
+            let mut env = session_env(self.opts);
+            if let Some(sock) = self.mux.agent_socket() {
+                env.push(("SSH_AUTH_SOCK".into(), sock.into()));
+            }
             let cmd = pty::SessionCommand {
                 argv: self.opts.command.clone(),
-                env: session_env(self.opts),
+                env,
             };
             match pty::spawn(&cmd, w, h) {
                 Ok(p) => self.pty = Some(p),
@@ -352,6 +382,26 @@ impl Server<'_> {
                     self.net.start_shutdown(now);
                 }
             }
+        }
+        if !self.net.shutdown_in_progress() {
+            self.net.set_current_state(self.terminal.clone());
+        }
+    }
+
+    /// Queue channel events produced by the mux for the client, and forget
+    /// the ones the client has acknowledged.
+    fn publish_channel_events(&mut self) {
+        let acked = self.net.acked_state().channel_end();
+        self.terminal.trim_channel(acked);
+        let evs = self.mux.take_outgoing();
+        for w in self.mux.warnings.drain(..) {
+            eprintln!("rosh-server: {w}");
+        }
+        if evs.is_empty() {
+            return;
+        }
+        for ev in evs {
+            self.terminal.push_channel(ev);
         }
         if !self.net.shutdown_in_progress() {
             self.net.set_current_state(self.terminal.clone());

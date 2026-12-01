@@ -58,19 +58,22 @@ impl Signals {
     }
 }
 
-/// Wait for readiness. `fds` are (fd, want_write) pairs; returns
+/// Wait for readiness. `fds` are (fd, want read, want write); returns
 /// (readable, writable) per fd. Interrupted waits return no events.
 ///
 /// # Errors
 /// Propagates unexpected `poll` failures.
 pub fn wait(
-    fds: &[(std::os::fd::BorrowedFd<'_>, bool)],
+    fds: &[(std::os::fd::BorrowedFd<'_>, bool, bool)],
     timeout_ms: Option<u64>,
 ) -> io::Result<Vec<(bool, bool)>> {
     let mut pfds: Vec<PollFd<'_>> = fds
         .iter()
-        .map(|(fd, w)| {
-            let mut flags = PollFlags::IN;
+        .map(|(fd, r, w)| {
+            let mut flags = PollFlags::empty();
+            if *r {
+                flags |= PollFlags::IN;
+            }
             if *w {
                 flags |= PollFlags::OUT;
             }
@@ -88,11 +91,13 @@ pub fn wait(
     }
     Ok(pfds
         .iter()
-        .map(|p| {
-            let r = p.revents();
+        .zip(fds)
+        .map(|(p, (_, r, w))| {
+            let ev = p.revents();
+            let bad = ev.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL);
             (
-                r.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR),
-                r.intersects(PollFlags::OUT | PollFlags::ERR),
+                *r && (ev.contains(PollFlags::IN) || bad),
+                *w && (ev.contains(PollFlags::OUT) || bad),
             )
         })
         .collect())

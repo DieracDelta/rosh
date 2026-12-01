@@ -13,6 +13,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use crate::channel::ChanEvent;
 use crate::network::transport::SyncState;
 use crate::wire::{Reader, WireError, Writer};
 
@@ -23,6 +24,7 @@ pub const MAX_DIMENSION: u16 = 4096;
 pub enum UserEvent {
     Bytes(Arc<[u8]>),
     Resize { width: u16, height: u16 },
+    Channel(ChanEvent),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -34,6 +36,7 @@ pub struct UserStream {
 
 const TAG_BYTES: u8 = 0;
 const TAG_RESIZE: u8 = 1;
+const TAG_CHANNEL: u8 = 2;
 
 impl UserStream {
     #[must_use]
@@ -62,6 +65,10 @@ impl UserStream {
         self.events.push_back(UserEvent::Resize { width, height });
     }
 
+    pub fn push_channel(&mut self, ev: ChanEvent) {
+        self.events.push_back(UserEvent::Channel(ev));
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &UserEvent> {
         self.events.iter()
     }
@@ -81,6 +88,7 @@ impl UserStream {
                     let height = r.varint_u16()?;
                     out.push(UserEvent::Resize { width, height });
                 }
+                TAG_CHANNEL => out.push(UserEvent::Channel(ChanEvent::read(&mut r)?)),
                 _ => return Err(WireError::Invalid("unknown user event")),
             }
         }
@@ -101,6 +109,10 @@ impl SyncState for UserStream {
                     w.u8(TAG_RESIZE)
                         .varint(u64::from(*width))
                         .varint(u64::from(*height));
+                }
+                UserEvent::Channel(ev) => {
+                    w.u8(TAG_CHANNEL);
+                    ev.write(&mut w);
                 }
             }
         }

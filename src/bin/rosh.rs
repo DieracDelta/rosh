@@ -4,6 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::process::ExitCode;
 
 use clap::Parser;
+use rosh::channel::Forward;
 use rosh::client::bootstrap::{self, BootstrapOptions, Family, RemoteIp};
 use rosh::client::overlay::DisplayPreference;
 use rosh::client::{ClientOptions, parse_escape_key, run};
@@ -56,6 +57,17 @@ struct Cli {
     /// into the local terminal's scrollback.
     #[arg(long, env = "ROSH_NO_SCROLLBACK")]
     no_scrollback: bool,
+    /// Forward a local port: [bind_address:]port:host:hostport (connections
+    /// to the local port are made to host:hostport from the server).
+    #[arg(short = 'L', value_name = "SPEC", value_parser = Forward::parse)]
+    local_forward: Vec<Forward>,
+    /// Forward a remote port: [bind_address:]port:host:hostport (the server
+    /// listens; connections are made to host:hostport from here).
+    #[arg(short = 'R', value_name = "SPEC", value_parser = Forward::parse)]
+    remote_forward: Vec<Forward>,
+    /// Forward the ssh agent ($SSH_AUTH_SOCK) to the session.
+    #[arg(short = 'A', long = "forward-agent")]
+    agent: bool,
     /// Connect directly to a running server (key in $ROSH_KEY).
     #[arg(long, value_name = "IP:PORT", conflicts_with = "host")]
     connect: Option<SocketAddr>,
@@ -77,6 +89,9 @@ fn main() -> ExitCode {
         escape_key,
         datagram_size: cli.datagram_size,
         scrollback: !cli.no_scrollback,
+        local_forwards: cli.local_forward,
+        remote_forwards: cli.remote_forward,
+        agent: cli.agent,
     };
 
     let (key, addr) = if let Some(addr) = cli.connect {
