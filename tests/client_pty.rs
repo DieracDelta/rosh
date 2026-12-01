@@ -20,7 +20,48 @@ struct Term {
     child: std::process::Child,
 }
 
+/// A UDP relay that delays every datagram by `delay` in each direction.
+fn delay_proxy(server_port: u16, delay: Duration) -> u16 {
+    use std::net::{SocketAddr, UdpSocket};
+    use std::sync::mpsc;
+    let sock = UdpSocket::bind("127.0.0.1:0").expect("bind");
+    let port = sock.local_addr().expect("addr").port();
+    let server: SocketAddr = ([127, 0, 0, 1], server_port).into();
+    let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>, SocketAddr)>();
+    let out = sock.try_clone().expect("clone");
+    std::thread::spawn(move || {
+        while let Ok((at, d, to)) = rx.recv() {
+            let now = Instant::now();
+            if at > now {
+                std::thread::sleep(at - now);
+            }
+            let _ = out.send_to(&d, to);
+        }
+    });
+    std::thread::spawn(move || {
+        let mut client: Option<SocketAddr> = None;
+        let mut buf = [0u8; 4096];
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            let to = if from == server {
+                match client {
+                    Some(c) => c,
+                    None => continue,
+                }
+            } else {
+                client = Some(from);
+                server
+            };
+            let _ = tx.send((Instant::now() + delay, buf[..n].to_vec(), to));
+        }
+    });
+    port
+}
+
 fn start_client(extra: &[&str], cmd: &[&str]) -> Term {
+    start_client_via(extra, cmd, None)
+}
+
+fn start_client_via(extra: &[&str], cmd: &[&str], delay: Option<Duration>) -> Term {
     let out = Command::new(env!("CARGO_BIN_EXE_rosh-server"))
         .args(["new", "--"])
         .args(cmd)
@@ -32,8 +73,11 @@ fn start_client(extra: &[&str], cmd: &[&str]) -> Term {
         .find(|l| l.starts_with("ROSH CONNECT"))
         .expect("connect line");
     let mut it = line.split_whitespace().skip(2);
-    let port = it.next().expect("port").to_string();
+    let mut port = it.next().expect("port").to_string();
     let key = it.next().expect("key").to_string();
+    if let Some(d) = delay {
+        port = delay_proxy(port.parse().expect("port"), d).to_string();
+    }
 
     let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("openpt");
     grantpt(&master).expect("grantpt");
@@ -155,6 +199,29 @@ fn output_lands_in_local_scrollback_in_order() {
 }
 
 #[test]
+fn local_echo_prediction_on_slow_link() {
+    // 250 ms each way: typed characters should appear long before the
+    // server's echo can arrive.
+    let t = start_client_via(&[], &["/bin/sh", "-i"], Some(Duration::from_millis(250)));
+    t.wait_screen("$", 15);
+    // Let the first prediction epoch get confirmed by a real echo.
+    t.send("e");
+    t.wait_screen("$ e", 10);
+    std::thread::sleep(Duration::from_millis(1500));
+    let sent = Instant::now();
+    t.send("cho fast");
+    t.wait_screen("$ echo fast", 10);
+    let shown = sent.elapsed();
+    assert!(
+        shown < Duration::from_millis(400),
+        "prediction took {shown:?} (RTT is 500 ms)"
+    );
+    t.send("\r");
+    t.wait_screen("\nfast", 10);
+    t.quit();
+}
+
+#[test]
 fn window_resize_reaches_the_application() {
     let t = start_client(&[], &["/bin/sh", "-i"]);
     t.wait_screen("$", 10);
@@ -190,7 +257,12 @@ fn unreachable_server_times_out() {
     grantpt(&master).expect("grantpt");
     unlockpt(&master).expect("unlockpt");
     let name = ptsname(&master, Vec::new()).expect("ptsname");
-    let slave = rustix::fs::open(name.as_c_str(), OFlags::RDWR | OFlags::NOCTTY, Mode::empty()).expect("slave");
+    let slave = rustix::fs::open(
+        name.as_c_str(),
+        OFlags::RDWR | OFlags::NOCTTY,
+        Mode::empty(),
+    )
+    .expect("slave");
     let key = rosh::crypto::Key::generate().expect("key").to_base64();
     // A port nobody listens on.
     let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
@@ -209,7 +281,10 @@ fn unreachable_server_times_out() {
     let status = child.wait().expect("wait");
     let took = start.elapsed();
     assert!(!status.success());
-    assert!(took >= Duration::from_secs(14) && took < Duration::from_secs(25), "took {took:?}");
+    assert!(
+        took >= Duration::from_secs(14) && took < Duration::from_secs(25),
+        "took {took:?}"
+    );
     drop(master);
 }
 
