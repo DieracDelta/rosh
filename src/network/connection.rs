@@ -148,6 +148,12 @@ impl Connection {
         self.srtt
     }
 
+    /// Whether a round trip has been measured yet.
+    #[must_use]
+    pub const fn has_rtt(&self) -> bool {
+        self.rtt_hit
+    }
+
     /// Retransmission timeout (RFC 6298 style).
     #[must_use]
     pub fn rto(&self) -> u64 {

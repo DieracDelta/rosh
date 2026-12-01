@@ -121,6 +121,13 @@ impl<S: SyncState> Sender<S> {
     }
 
     fn send_interval(conn: &Connection) -> u64 {
+        // Until a round trip is measured, do not throttle frames on the
+        // 1 s placeholder SRTT (mosh does: the first screen of a session
+        // waits 250 ms for no reason). Retransmission timing stays
+        // conservative (RTO).
+        if !conn.has_rtt() {
+            return SEND_INTERVAL_MIN;
+        }
         // SRTT is a small positive number; truncation is fine.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let i = (conn.srtt() / 2.0).ceil() as u64;

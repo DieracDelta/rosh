@@ -155,6 +155,7 @@ class Session:
             self.proxy = Proxy(port, **proxy_args)
             argv = [bins + "/rosh", "--predict", predict, "--connect", f"127.0.0.1:{self.proxy.port}"]
             cenv = dict(env, ROSH_KEY=key)
+        self.started = time.monotonic()
         pid, fd = pty.fork()
         if pid == 0:
             os.execve(argv[0], argv, cenv)
@@ -371,15 +372,25 @@ def w_paging(tool, bins, tmp):
 
 
 def w_idle(tool, bins, tmp):
+    """An idle session in its second minute (after any back-off)."""
     s = Session(tool, bins, ["sh", "-c", "sleep 600"], {})
     s.wait_for(b"\x1b", 10)
-    settle(s, 1.0)
+    time.sleep(70)
     s.proxy.reset()
     time.sleep(30)
     st = traffic(s)
     s.close()
     return {"pkts_per_min": round((st["up_pkts"] + st["down_pkts"]) * 2, 1),
             "bytes_per_min": (st["up_bytes"] + st["down_bytes"]) * 2}
+
+
+def w_startup(tool, bins, tmp):
+    """Client start to the first screen of the session (server already
+    running, as after ssh)."""
+    s = Session(tool, bins, ["sh", "-c", "echo STARTED-OK; sleep 30"], {"delay": 0.02})
+    t = s.wait_for(b"STARTED-OK", 15)
+    s.close()
+    return {"ms": round((t - s.started) * 1000, 1) if t else None}
 
 
 def make_noise_frames(tmp):
@@ -434,6 +445,7 @@ WORKLOADS = {
     "redraw": w_redraw,
     "paging": w_paging,
     "idle": w_idle,
+    "startup": w_startup,
     "lossy": w_lossy,
 }
 
@@ -445,15 +457,17 @@ def main():
     ap.add_argument("--workloads", default=",".join(WORKLOADS))
     ap.add_argument("--tools", default="mosh,rosh")
     ap.add_argument("--json", help="write results here")
+    ap.add_argument("--repeat", type=int, default=1)
     args = ap.parse_args()
     results = {}
     with tempfile.TemporaryDirectory() as tmp:
         for w in args.workloads.split(","):
             for tool in args.tools.split(","):
                 bins = args.mosh if tool == "mosh" else args.rosh
-                r = WORKLOADS[w](tool, bins, tmp)
-                results.setdefault(w, {})[tool] = r
-                print(f"{w:8} {tool:5} {json.dumps(r)}", flush=True)
+                for _ in range(args.repeat):
+                    r = WORKLOADS[w](tool, bins, tmp)
+                    results.setdefault(w, {}).setdefault(tool, []).append(r)
+                    print(f"{w:10} {tool:5} {json.dumps(r)}", flush=True)
     if args.json:
         with open(args.json, "w") as fh:
             json.dump(results, fh, indent=1)
