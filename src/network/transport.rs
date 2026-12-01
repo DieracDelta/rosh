@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 
 use super::connection::{Connection, RecvError};
-use super::fragment::{Assembler, Fragment, Fragmenter, Instruction};
+use super::fragment::{Assembler, Fragment, Fragmenter, Instruction, Report};
 use crate::wire::{Reader, WireError, Writer};
 
 pub const SEND_INTERVAL_MIN: u64 = 20;
@@ -62,7 +62,35 @@ struct InFlight {
     new_num: u64,
     sent_at: u64,
     fragments: Vec<Fragment>,
+    /// Fragments the receiver reported missing since we last sent.
+    missing: Option<Vec<usize>>,
+    /// Full resends after the base state was culled.
+    resends: u32,
+    /// A timeout sent only the last fragment, to learn what the receiver
+    /// lacks (most timeouts are a lost ack or report, not lost data).
+    probed: bool,
 }
+
+const CULLED_BASE_RESENDS: u32 = 3;
+
+/// Acks on the wire leave room for a flag bit: the shutdown number
+/// (`u64::MAX`) is sent as 0 and everything else as `n + 1` (state numbers
+/// never come near 2^62).
+const fn encode_ack(n: u64) -> u64 {
+    if n == SHUTDOWN_NUM {
+        0
+    } else {
+        (n + 1) & (u64::MAX >> 2)
+    }
+}
+
+const fn decode_ack(v: u64) -> u64 {
+    if v == 0 { SHUTDOWN_NUM } else { v - 1 }
+}
+
+/// How long the receiver waits before reporting gaps (so that a burst of
+/// fragments has finished arriving).
+const REPORT_DELAY: u64 = 5;
 
 pub struct Sender<S: SyncState> {
     current: S,
@@ -84,6 +112,8 @@ pub struct Sender<S: SyncState> {
     last_ack_sent: u64,
     /// Heartbeat interval when there is nothing to send.
     ack_interval: u64,
+    /// Gaps in the instruction we are receiving, reported to the peer.
+    report: Option<Report>,
 }
 
 impl<S: SyncState> Sender<S> {
@@ -112,6 +142,7 @@ impl<S: SyncState> Sender<S> {
             shutdown_start: 0,
             last_ack_sent: 0,
             ack_interval: ACK_INTERVAL,
+            report: None,
         }
     }
 
@@ -132,6 +163,15 @@ impl<S: SyncState> Sender<S> {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let i = (conn.srtt() / 2.0).ceil() as u64;
         i.clamp(SEND_INTERVAL_MIN, SEND_INTERVAL_MAX)
+    }
+
+    /// Time after a send before a gap report is believed (fragments may
+    /// still be in flight or reordered).
+    fn reorder_grace(conn: &Connection) -> u64 {
+        // SRTT is small and positive; truncation is fine.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let half = (conn.srtt() / 2.0) as u64;
+        half.max(5)
     }
 
     fn update_assumed_receiver_state(&mut self, now: u64, conn: &Connection) {
@@ -191,6 +231,8 @@ impl<S: SyncState> Sender<S> {
         if let Some(inf) = &self.in_flight {
             if self.sent[0].num >= inf.new_num || !self.sent.iter().any(|s| s.num == inf.new_num) {
                 self.in_flight = None;
+            } else if inf.missing.is_some() {
+                self.next_send_time = Some(inf.sent_at + Self::reorder_grace(conn));
             } else if self.next_send_time.is_some() {
                 // Hold new diffs until the large one is acknowledged or
                 // times out.
@@ -243,6 +285,26 @@ impl<S: SyncState> Sender<S> {
             && !self.shutdown_in_progress
         {
             let timed_out = now >= inf.sent_at + conn.rto() + ACK_DELAY;
+            // The receiver told us which fragments it lacks: resend just
+            // those, about a round trip after the last send.
+            if let Some(missing) = &inf.missing
+                && (timed_out || now >= inf.sent_at + Self::reorder_grace(conn))
+            {
+                let frags: Vec<Fragment> = missing
+                    .iter()
+                    .filter_map(|&i| inf.fragments.get(i).cloned())
+                    .collect();
+                if let Some(f) = &mut self.in_flight {
+                    f.sent_at = now;
+                    f.missing = None;
+                    f.probed = false;
+                }
+                self.emit(&frags, now, conn, out);
+                self.next_ack_time = now + self.ack_interval;
+                self.next_send_time = None;
+                self.mindelay_clock = None;
+                return;
+            }
             if !timed_out {
                 if ack_due {
                     // Acks ride on instructions: repeat the last fragment.
@@ -253,11 +315,23 @@ impl<S: SyncState> Sender<S> {
                 }
                 return;
             }
-            if inf.old_num == self.sent[0].num {
-                // Resend verbatim (same id) so fragments combine.
-                let frags = inf.fragments.clone();
+            // Resend verbatim (same id) so fragments combine. The base may
+            // have been culled by a newer ack meanwhile; the receiver still
+            // holds it (nothing since told it to throw states away), but
+            // only trust that for a few rounds.
+            if inf.old_num == self.sent[0].num || inf.resends < CULLED_BASE_RESENDS {
+                let probe = !inf.probed;
+                let frags = if probe {
+                    inf.fragments.last().cloned().into_iter().collect()
+                } else {
+                    inf.fragments.clone()
+                };
                 if let Some(f) = &mut self.in_flight {
                     f.sent_at = now;
+                    f.probed = probe;
+                    if !probe && f.old_num != self.sent[0].num {
+                        f.resends += 1;
+                    }
                 }
                 self.emit(&frags, now, conn, out);
                 self.next_ack_time = now + self.ack_interval;
@@ -380,6 +454,9 @@ impl<S: SyncState> Sender<S> {
                 new_num,
                 sent_at: now,
                 fragments: frags.clone(),
+                missing: None,
+                resends: 0,
+                probed: false,
             });
         }
         self.emit(&frags, now, conn, out);
@@ -395,12 +472,20 @@ impl<S: SyncState> Sender<S> {
     ) {
         for f in frags {
             let mut w = Writer::with_capacity(f.data.len() + 32);
-            w.varint(self.ack_num);
+            // The ack, and a flag for a fragment report after it.
+            w.varint((encode_ack(self.ack_num) << 1) | u64::from(self.report.is_some()));
+            if let Some(r) = &self.report {
+                r.write(&mut w);
+            }
             f.write(&mut w);
             out.push(conn.seal(&w.finish(), now));
         }
         self.last_ack_sent = self.ack_num;
         self.pending_data_ack = false;
+    }
+
+    fn schedule_reack(&mut self, now: u64) {
+        self.next_ack_time = self.next_ack_time.min(now + ACK_DELAY);
     }
 
     fn process_acknowledgment_through(&mut self, ack_num: u64) {
@@ -569,16 +654,45 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
             roamed: rx.roamed,
         };
         let mut r = Reader::new(&rx.payload);
-        let ack_num = r.varint()?;
+        let ack_field = r.varint()?;
+        let ack_num = decode_ack(ack_field >> 1);
+        if ack_field & 1 == 1 {
+            let report = Report::read(&mut r)?;
+            if let Some(inf) = &mut self.sender.in_flight
+                && inf.fragments.first().is_some_and(|f| f.id == report.id)
+                && report.have.len() == inf.fragments.len()
+            {
+                inf.missing = Some(report.missing().collect());
+            }
+        }
         let frag = Fragment::read(&mut r)?;
+        let last = frag.last;
         self.sender.process_acknowledgment_through(ack_num);
 
-        let Some(inst) = self.assembler.add(frag)? else {
+        // A resend of something we already have means our ack was lost:
+        // repeat it soon rather than at the next heartbeat.
+        let mut reack = self.assembler.delivered(frag.id);
+        let assembled = self.assembler.add(frag);
+        // Report gaps promptly so the sender can fill them.
+        let report = self.assembler.report();
+        // (The last fragment again is a probe, or an ack carrier: answer.)
+        if report.is_some() && (last || report != self.sender.report) {
+            self.sender.next_ack_time = self.sender.next_ack_time.min(now + REPORT_DELAY);
+        }
+        self.sender.report = report;
+        let Some(inst) = assembled? else {
+            if reack {
+                self.sender.schedule_reack(now);
+            }
             return Ok(outcome);
         };
 
         // Already have it?
         if self.received.iter().any(|s| s.num == inst.new_num) {
+            reack |= !inst.diff.is_empty();
+            if reack {
+                self.sender.schedule_reack(now);
+            }
             return Ok(outcome);
         }
         // Need the reference state (security-sensitive: this is how

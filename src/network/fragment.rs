@@ -190,6 +190,50 @@ struct Partial {
     touched: u64,
 }
 
+/// Which fragments of an instruction a receiver holds (for selective
+/// retransmission): `have[i]` for fragment `i`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub id: u64,
+    pub have: Vec<bool>,
+}
+
+impl Report {
+    pub fn write(&self, w: &mut Writer) {
+        w.varint(self.id).varint(self.have.len() as u64);
+        for chunk in self.have.chunks(8) {
+            let mut b = 0u8;
+            for (i, &h) in chunk.iter().enumerate() {
+                b |= u8::from(h) << i;
+            }
+            w.u8(b);
+        }
+    }
+
+    /// # Errors
+    /// Fails on malformed input.
+    pub fn read(r: &mut Reader<'_>) -> WireResult<Self> {
+        let id = r.varint()?;
+        let n = r.varint()?;
+        if n > MAX_FRAGMENTS {
+            return Err(WireError::Invalid("report too long"));
+        }
+        let n = n as usize;
+        let bytes = r.take(n.div_ceil(8))?;
+        let have = (0..n).map(|i| bytes[i / 8] & (1 << (i % 8)) != 0).collect();
+        Ok(Self { id, have })
+    }
+
+    /// Indices of the fragments not yet received.
+    pub fn missing(&self) -> impl Iterator<Item = usize> + '_ {
+        self.have
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| !**h)
+            .map(|(i, _)| i)
+    }
+}
+
 /// Reassembles fragments; tolerant of loss, reordering and duplication.
 #[derive(Debug, Default)]
 pub struct Assembler {
@@ -199,6 +243,27 @@ pub struct Assembler {
 }
 
 impl Assembler {
+    /// Whether `id` is a multi-fragment instruction already delivered.
+    #[must_use]
+    pub fn delivered(&self, id: u64) -> bool {
+        id != SINGLE_ID && self.completed.contains(&id)
+    }
+    /// What we hold of the most recent incomplete instruction whose last
+    /// fragment has arrived. Fragments go out in order, so the gaps are
+    /// losses (or reordering, which the sender allows for). If the last
+    /// one is lost the sender times out and probes with it.
+    #[must_use]
+    pub fn report(&self) -> Option<Report> {
+        let p = self.partial.iter().max_by_key(|p| p.touched)?;
+        let total = p.total?;
+        Some(Report {
+            id: p.id,
+            have: (0..total)
+                .map(|i| p.parts.get(i).is_some_and(Option::is_some))
+                .collect(),
+        })
+    }
+
     /// Add a fragment. Returns the decoded instruction once complete.
     ///
     /// # Errors
@@ -353,6 +418,27 @@ mod tests {
         );
         let mut asm = Assembler::default();
         assert_eq!(asm.add(frags[0].clone()), Ok(Some(i)));
+    }
+
+    #[test]
+    fn reports_name_the_missing_fragments() {
+        let mut f = Fragmenter::default();
+        let frags = f.fragment(&inst(9, 6000), 500);
+        let mut asm = Assembler::default();
+        for fr in frags.iter().filter(|f| f.index != 3 && f.index != 7) {
+            assert_eq!(asm.add(fr.clone()), Ok(None));
+        }
+        let report = asm.report().expect("report");
+        assert_eq!(report.id, frags[0].id);
+        assert_eq!(report.missing().collect::<Vec<_>>(), vec![3, 7]);
+        let mut w = Writer::new();
+        report.write(&mut w);
+        let buf = w.finish();
+        assert_eq!(Report::read(&mut Reader::new(&buf)), Ok(report));
+        // Filling the gaps completes it and clears the report.
+        asm.add(frags[3].clone()).expect("ok");
+        assert!(asm.add(frags[7].clone()).expect("ok").is_some());
+        assert!(asm.report().is_none());
     }
 
     #[test]

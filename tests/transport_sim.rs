@@ -86,6 +86,7 @@ struct Sim {
     server_addr: SocketAddr,
     up_count: usize,
     down_count: usize,
+    down_bytes: usize,
 }
 
 impl Sim {
@@ -121,6 +122,7 @@ impl Sim {
             server_addr,
             up_count: 0,
             down_count: 0,
+            down_bytes: 0,
         }
     }
 
@@ -174,6 +176,7 @@ impl Sim {
         }
         for d in self.server.tick(now) {
             self.down_count += 1;
+            self.down_bytes += d.len();
             self.down.send(now, d, &mut self.rng);
         }
     }
@@ -404,4 +407,39 @@ fn idle_heartbeats_slow_down_and_recover() {
     assert!(sim.received_input.ends_with(b"z"));
     let (u, d) = count(&mut sim, 60_000);
     assert!(u >= 15 && d >= 15, "active again: {u} up, {d} down");
+}
+
+#[test]
+fn lossy_redraw_resends_only_missing_fragments() {
+    // Selective retransmission: the receiver reports which fragments of a
+    // large update it lacks, and only those are sent again.
+    let (w, h) = (200, 60);
+    let mut sim = Sim::new(w, h, 40, 0.10, 17);
+    sim.run_until_converged(10_000);
+    let mut total_payload = 0;
+    let mut total_sent = 0;
+    for round in 0..6 {
+        let before = sim.terminal.clone();
+        sim.host_output(&big_screen_text(w, h, round + 500));
+        let payload = rosh::network::fragment::Instruction {
+            old_num: 1,
+            new_num: 2,
+            throwaway_num: 1,
+            diff: sim.terminal.diff_from(&before),
+        }
+        .encode()
+        .len();
+        let start = sim.down_bytes;
+        sim.run_until_converged(30_000);
+        total_payload += payload;
+        total_sent += sim.down_bytes - start;
+        eprintln!(
+            "round {round}: payload {payload} sent {}",
+            sim.down_bytes - start
+        );
+    }
+    assert!(
+        total_sent * 2 < total_payload * 3,
+        "sent {total_sent} bytes for {total_payload} bytes of updates at 10% loss"
+    );
 }
