@@ -1,0 +1,204 @@
+# rosh design notes: what was wrong with mosh, and what rosh does instead
+
+rosh re-implements [mosh](https://github.com/mobile-shell/mosh)'s design in
+Rust: a UDP State Synchronization Protocol (SSP) carrying screen states from
+server to client and keystrokes from client to server, plus speculative
+local echo. This document covers what we found in mosh's source (at
+`decd9b7`, March 2026) and its issue tracker, what rosh changes and why, the
+rosh wire protocol, and what is still missing.
+
+rosh does **not** speak mosh's protocol. Interoperability would have frozen
+the design decisions this rewrite exists to change (protobuf, OCB,
+acks inside fragments).
+
+## Architecture in one picture
+
+```
+ rosh (client)                                   rosh-server
+ ─────────────                                   ───────────
+ stdin ──► escape keys ──► UserStream ──SSP──►  UserStream ──► key translation ──► pty
+                │                                                        │
+                ▼                                                        ▼
+        PredictionEngine                               vte parser ─► Framebuffer
+                │                                                        │
+ stdout ◄─ Display diff ◄─ overlays ◄─ Complete ◄─SSP── Complete (diff = escape bytes)
+```
+
+Both directions use the same `Transport<Local, Remote>`: each side sends
+"diff from a state the receiver has (or is assumed to have) to my newest
+state". Lost packets are never resent as they were; a newer diff replaces
+them. The server→client diff is literally the escape-sequence stream that
+turns the old screen into the new one (`Display::new_frame`), which the
+client feeds to its own emulator.
+
+## Findings and changes
+
+Each item gives the mosh evidence (source location and/or issue) and the
+rosh change. Issue numbers refer to `mobile-shell/mosh`.
+
+### Robustness
+
+| Problem in mosh | rosh |
+|---|---|
+| **Pty write deadlock on large pastes** (#1356). `mosh-server.cc:882` writes user input to the pty with a blocking `swrite`. If the application is blocked writing output that mosh is not reading (vim echoing a 10 KB paste), both sides wait forever. | Pty master is non-blocking; input waits in a queue that is drained on `POLLOUT` while output keeps being read (`server/mod.rs: write_pty`). Covered by the `large_paste_does_not_deadlock` test (240 KB into `cat`). |
+| **Aborts on bad input.** `Framebuffer::resize` `assert(s_width > 0)` kills the server when a client reports a 0x0 window (#1386); `fatal_assert(close(fd) == 0)` kills the client on a harmless `EIO` (#1349); `FragmentAssembly::add_fragment` asserts on inconsistent fragments; protobuf parse failures are `fatal_assert`. | Every decoder returns `Result`; nothing that comes off the network or a pty can panic. Sizes are clamped (`sane_size`), 0x0 resizes are ignored. The parser and display are fuzzed (`tests/display_fuzz.rs`), and hostile CSI parameters are unit-tested. |
+| **Final output lost on exit.** Output read in the same iteration that sees EOF can miss the last state. | The last screen state is set before the shutdown starts and travels with it (`session_exit_shuts_down` test). |
+| **Hangs at connect** (#814, #1273). The Perl wrapper waits for ssh to exit; a server-side process holding the session open hangs the connection. | The client stops reading ssh's output once `ROSH CONNECT` arrives and reaps ssh in the background. |
+| **Display corruption from the scroll heuristic** (#1400). `terminaldisplay.cc:166` guesses a scroll by matching row *contents*; identical (e.g. blank) rows match falsely and the bookkeeping goes wrong. | Rows carry a lineage id that moves with them, so scrolls are recognized by identity rather than content. Scrolling is done with DL/IL, and the model rows are moved exactly as the terminal moves them before every row is diffed, so a wrong guess can cost bytes but never corrupt the screen. The invariant "applying diff(A→B) to A gives B" is fuzzed over 1000 random sessions, including wide characters, combining marks, scroll regions and alternate screens. |
+| **Client/server disagree on character widths** (#234, #1295). Widths come from each host's libc `wcwidth`, so different libc versions draw different screens. | Both ends use the same compiled-in Unicode tables (`unicode-width`). No locale dependency at all: rosh always speaks UTF-8, removing the "locale not found" failure class (#793, #1018). |
+| **Combining characters stored differently on each end.** mosh's "fallback" flag makes the server's cell and the client's re-parsed cell differ. | A combining mark with no base is printed on a real no-break space, identical on both ends. |
+| **Wide characters split at the edge.** Insert/delete-character and resize can leave half a wide character in the last column, or a narrow character inside a wide one's placeholder. | Explicit wide-character overlap rules in the emulator and the display (found by the fuzzer). |
+
+### Performance
+
+Measured on the same machine (heavily loaded, so absolute numbers are noisy).
+Workload: `seq 1 2000000` (15.8 MB of output) into a 160x50 session over
+loopback, with each client driven through a real pty (see "Benchmarks"
+below).
+
+| | flood duration | server CPU | client CPU |
+|---|---|---|---|
+| mosh 1.4.0 (nixpkgs) | 2.1–2.3 s | 2.0–2.2 s | 0.07–0.09 s |
+| rosh, scrollback on (default) | 1.15 s | 1.1 s | 0.02 s |
+| rosh `--no-scrollback` | 0.85 s | 0.8 s | 0.01–0.02 s |
+
+Emulator throughput alone (`cargo run --release --example emubench`): 38 MB/s
+without scrollback, 22 MB/s with it.
+
+Where the time went in mosh and what rosh does instead:
+
+* **Cells are big and rows are copied often.** mosh's `Cell` holds a
+  `std::string` and a `shared_ptr` (~64 bytes); every scrolled line allocates
+  a new row and frees one. rosh's `Cell` is 24 bytes: grapheme clusters and
+  hyperlinks, which are rare, live in a side box. Rows are `Rc`
+  copy-on-write (no atomics: everything is single-threaded), and rows that
+  scroll off are recycled in place instead of freed and reallocated.
+* **Keystrokes are stored one heap object per byte.** `UserStream` keeps a
+  `std::deque<UserEvent>` of polymorphic actions (`user.h:74`), copied for
+  each of up to 32 sent states and walked element by element (with
+  assertions) to diff and subtract. A 1 MB paste costs O(bytes × states).
+  rosh stores input as an append-only log of reference-counted chunks with
+  absolute indices: clones are cheap, diffs are O(new chunks), equality is
+  one integer comparison.
+* **State equality is a full screen compare, many times per loop.**
+  `TransportSender::calculate_timers` compares the current terminal with
+  sent states on every loop iteration (`transportsender-impl.h:89`), which
+  for a `Complete` means comparing framebuffers. rosh keeps a generation
+  counter per state and only falls back to a deep (pointer-first)
+  comparison when generations differ.
+* **One packet per wakeup.** The client reads one datagram per `select`
+  (`stmclient.cc:481`). rosh drains every socket each wakeup.
+* **Server reads in 16 KB slices.** Each slice triggers a full state copy
+  and timer pass. rosh reads up to 256 KB per wakeup and publishes the state
+  once.
+
+### Protocol and design
+
+| mosh | rosh |
+|---|---|
+| **Fragments restart on every retransmission.** The instruction id changes whenever any instruction field changes (`transportfragment.cc:162`), and the instruction contains random chaff (`transportsender-impl.h:316`) and the current ack number. So every retransmission has a new id, the receiver throws away the fragments it already has, and a large frame on a lossy or slow link must arrive in one lossless burst. This is one cause of multi-second or indefinite redraw stalls (#832). The assembler also tracks a single id and resets when another arrives. | Acks and chaff travel in each packet header, not in the fragmented instruction, so a retransmitted diff keeps its id and fragments from different transmissions combine. The assembler keeps several partial instructions. A multi-fragment diff that times out is resent verbatim rather than replaced by a new diff to an even newer state, so a large redraw always makes progress even while the screen keeps changing. The simulator tests a 200x60 redraw under 15% loss and a 160x50 redraw over a 50 kB/s link with a 20-packet queue while a clock updates every second. |
+| **Protobuf** for three tiny messages: a large C++ dependency with ABI breakage (#1278, #1306) and packaging pain (#1006). | LEB128 varints and length-prefixed bytes (`wire.rs`, ~150 lines), bounds-checked. |
+| **Hand-written AES-OCB** (`ocb_internal.cc`, 1459 lines, with SIMD paths that break on some platforms, #1321) or whichever OpenSSL/Nettle/Apple backend is present. 128-bit key. | ChaCha20-Poly1305 from RustCrypto: constant-time on every CPU, audited, pure Rust. 256-bit key. The nonce is the 64-bit direction+sequence header, so reflected packets cannot authenticate. |
+| **Key passed in the environment** (`MOSH_KEY`, `mosh-client.cc:167`), visible via `/proc` or old-style `ps` (#156). | The client is one binary that runs ssh itself; the key never leaves the process. A separate `--connect` mode reads `$ROSH_KEY` for manual use. |
+| **Perl wrapper** (`scripts/mosh.pl`, 538 lines) that runs ssh with itself as a fake `ProxyCommand` to learn the address. | `ssh -G` resolves the host exactly as ssh would (aliases, `HostName`, `Match`), with the server-reported `SSH_CONNECTION` address as a fallback (`--remote-ip remote`). Any ssh options, `ProxyJump` and `ProxyCommand` work for the ssh step (#285, #970). |
+| **Clock read from a global, sockets owned deep inside `Connection`.** The protocol cannot be tested without real networks and real time. | Sans-IO transport: time is a parameter and datagrams go to an outbox. `tests/transport_sim.rs` runs full sessions over a simulated network with loss, delay, bandwidth limits and roaming, in milliseconds of real time. |
+| **No alternate screen** in the server emulator (#843, #2). After `vim` exits, its screen stays instead of the shell's. | 47/1047/1048/1049 implemented; the primary screen and cursor are restored. |
+| **No scrollback** (#122, the most-upvoted open issue): mosh syncs only the visible screen and shows it in the local alternate screen. | Rows that scroll off the top of the server's primary screen become part of the synchronized state (bounded: `--scrollback N` lines, at most 64 KB per update; gaps are shown as `[rosh: N lines not shown]`). The client writes them into the local terminal's own scrollback: draw on the top row, scroll it off with a line feed at the bottom, then repaint. The client no longer uses the alternate screen, so the session's output also stays visible after exit, as with ssh. `--no-scrollback` restores mosh behavior. |
+| **Resize drops the bottom of the screen** when the window gets shorter, which usually removes the shell prompt. | Rows are dropped from the top as far as needed to keep the cursor's line visible (as xterm and VTE do), and go to scrollback. |
+| **MTU**: 1280-byte IP packets with fallback to 500 only after `EMSGSIZE`, which never arrives over IPsec and some VPNs (#299). | 1200-byte datagrams by default (fits a 1280-byte IPv6 minimum MTU with room for tunnel overhead) and `--datagram-size` / `ROSH_DATAGRAM_SIZE` to go lower. |
+| **Cursor style** (DECSCUSR) ignored (#352). DEC special graphics, REP, faint, strikethrough missing. Backspace sent as ^H not predicted (#655). `MOSH_ESCAPE_KEY` needs a literal control character (#619). | All supported. `ROSH_ESCAPE_KEY` accepts `^X` notation or `none`. |
+| **OSC 52** strings are silently truncated at 16 KB (`terminaldispatcher.cc:243`), so a larger copy arrives as corrupt base64. | OSC strings up to 64 KB; a payload that hits the limit is dropped instead of truncated. Clipboard *queries* are never forwarded (a remote program must not read the local clipboard). |
+
+### Kept from mosh on purpose
+
+* SSP itself: the timers (20–250 ms frame interval from SRTT, 100 ms delayed
+  ack, 3 s heartbeat), the "assumed receiver state" heuristic, the
+  prophylactic resend from the acknowledged state, and the shutdown
+  handshake.
+* Prediction: the epoch/confirmation scheme, adaptive display (shown when
+  SRTT exceeds 30 ms or a prediction is slow) and underlining of
+  unconfirmed predictions on slow links.
+* Server-side translation of cursor keys between application and normal
+  mode, so that keys are interpreted in the mode in effect when they reach
+  the application.
+* Client port hopping after 10 s without a round trip (new NAT bindings),
+  and server roaming to the source address of any authenticated, in-order
+  packet.
+* The server starts the shell only once the first client packet arrives, at
+  the client's window size.
+
+## Wire protocol (version 1)
+
+Datagram:
+
+```
+u64 header (big endian): bit 63 = direction (1 = to client), bits 0-62 = sequence number
+ChaCha20-Poly1305(key, nonce = 0x00000000 || header) over:
+    u16 timestamp       (ms, mod 65536; 0xffff = none)
+    u16 timestamp_reply (peer's timestamp + hold time; 0xffff = none)
+    varint ack_num      (newest remote state received)
+    varint instruction_id
+    varint (fragment_index << 1 | last)
+    bytes  fragment     (varint length + data)
+    chaff               (0-16 random bytes, ignored)
+16-byte tag
+```
+
+Reassembled instruction: `u8 compression (0 = none, 1 = raw DEFLATE)` then
+`u8 version, varint old_num, varint new_num, varint throwaway_num, diff`.
+State number `u64::MAX` is the shutdown request.
+
+Client → server diff: a sequence of `0, bytes keystrokes` and
+`1, varint width, varint height` events.
+
+Server → client diff: `2, varint echo_ack`, `3, varint first, varint n,
+n × bytes line` (scrollback lines with SGR attributes), `1, varint width,
+varint height`, `0, bytes escape-sequences`.
+
+Startup: `rosh-server new` prints `ROSH CONNECT <port> <base64 key> [ip]`
+on stdout and detaches (new session, stdio closed).
+
+## Tests
+
+* Unit tests in every module (codec, crypto tampering, fragment loss and
+  reordering, emulator behavior including hostile parameters, display
+  round-trips, prediction confirm and withdraw, scrollback dedup).
+* `display_fuzz`: random terminal output on random sizes; each step checks
+  that the incremental diff and a full repaint both reproduce the server's
+  screen, for wire and local-terminal display settings.
+* `transport_sim`: sans-IO sessions over a simulated lossy, delaying,
+  rate-limited network: reliable ordered typing at 30% loss, large redraws,
+  roaming, shutdown.
+* `server_e2e`: the real `rosh-server` binary (daemonizing, pty, UDP) with a
+  library client: shell round-trip, large paste, 0x0 resize, final output
+  on exit.
+* `client_pty`: the real `rosh` client in a pty against a real server; its
+  output is replayed into an emulator that records scrollback, to check
+  that `seq 1 100` lands in the local scrollback exactly once and in order.
+
+All of these run in `nix build` (inside the Nix sandbox).
+
+## Benchmarks
+
+`cargo run --release --example emubench` measures emulator and diff
+throughput. The mosh comparison above came from running both servers with
+`sh -c 'sleep 1; seq 1 2000000; echo END-MARK'` and each client in a 160x50
+pty, measuring time until `END-MARK` is drawn and the server's CPU time from
+`/proc/<pid>/stat` (1 s of sleep subtracted from the duration).
+
+## Not done yet
+
+* **Reliable side channels.** Port forwarding (#337), agent forwarding
+  (#120), X11 (#41), file transfer: these need reliable streams next to
+  SSP. A QUIC transport (datagrams for SSP, streams for these) is the
+  natural route; the transport boundary is sans-IO to keep that possible.
+* **Session reattach** from a new client (#394, #12) and many sessions on
+  one UDP port (#295).
+* **Congestion control and pacing.** Like mosh, rosh adapts the frame rate
+  to SRTT but has no bandwidth estimate. Fragment reuse and verbatim resend
+  fix the stall, but a large redraw still bursts all its fragments.
+* **Idle keepalive back-off** (#449): heartbeats are still every 3 s.
+* **Reflow on width change**, OSC 10/11 color queries (#1145), utmp/syslog
+  records, a dedicated "lag-o-meter" (#565).
+* **IPv4/IPv6 roaming of the client socket family** (#855): the client socket
+  family is fixed by the server address at startup.

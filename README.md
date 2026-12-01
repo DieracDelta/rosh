@@ -1,3 +1,106 @@
 # rosh
 
-A mobile shell in Rust, after mosh.
+A mobile shell in Rust: a remote terminal that survives roaming, sleep and
+packet loss, with local echo prediction. It follows the design of
+[mosh](https://mosh.org) (UDP State Synchronization Protocol plus speculative
+echo) and fixes a number of its long-standing problems along the way. See
+[DESIGN.md](DESIGN.md) for the analysis of mosh, the changes, benchmarks and
+the wire protocol.
+
+rosh is not wire-compatible with mosh: both ends must be rosh.
+
+## Highlights
+
+* Remote output scrolls into your **local terminal's scrollback** (mosh's
+  most requested feature); `--no-scrollback` gives the mosh behavior.
+* No deadlock on large pastes, no aborts on 0x0 windows or flaky sockets,
+  no hangs when ssh does not exit.
+* Large redraws keep making progress on slow, lossy links (fragments from
+  retransmissions are combined).
+* About half the server CPU of mosh 1.4 for a large output flood.
+* Alternate screen support (the shell's screen comes back after `vim`),
+  DECSCUSR cursor shapes, DEC line drawing, OSC 52 up to 64 KB.
+* One self-contained binary per side. No Perl, protobuf, OpenSSL or locale
+  requirements; ChaCha20-Poly1305 with 256-bit keys; the session key never
+  leaves the client process.
+
+## Usage
+
+```sh
+rosh user@host                         # login shell
+rosh host -- tmux new -A -s main       # run a command
+rosh --ssh 'ssh -p 2222 -J bastion' host
+rosh --predict always host             # always show local echo
+```
+
+`rosh-server` must be on the remote `PATH` (or pass `--server /path/to/rosh-server`).
+The server listens on a UDP port in 60001–60999 (`-p PORT` or `-p LOW:HIGH`
+to choose), so that range must be open in the server's firewall.
+
+While connected, `Ctrl-^ .` quits, `Ctrl-^ Ctrl-Z` suspends, and
+`Ctrl-^ ^` sends a literal `Ctrl-^`.
+
+### Client options
+
+| option | env | meaning |
+|---|---|---|
+| `--ssh CMD` | `ROSH_SSH` | ssh command and options (default `ssh`) |
+| `--server CMD` | `ROSH_SERVER` | remote server command (default `rosh-server`) |
+| `-p PORT[:HIGH]` | | server UDP port or range |
+| `--predict MODE` | `ROSH_PREDICTION_DISPLAY` | `adaptive` (default), `always`, `never`, `experimental` |
+| `--predict-overwrite` | `ROSH_PREDICTION_OVERWRITE` | predict overwrite instead of insert |
+| `--no-scrollback` | `ROSH_NO_SCROLLBACK` | use the alternate screen instead of the local scrollback |
+| `--escape-key K` | `ROSH_ESCAPE_KEY` | a character, `^X` notation, or `none` (default `^^`) |
+| `--datagram-size N` | `ROSH_DATAGRAM_SIZE` | max UDP payload, for VPNs with small MTUs (default 1200) |
+| `--remote-ip ssh\|remote` | | find the server address via `ssh -G` (default) or from the server's `SSH_CONNECTION` |
+| `--addr IP` | | connect to this address instead |
+| `--family inet\|inet6` | | address family when resolving |
+| `--connect IP:PORT` | `ROSH_KEY` | attach to an already started server (key from the environment) |
+
+### Server options (`rosh-server new`)
+
+`-p PORT[:HIGH]`, `-i IP` (bind address), `-l NAME=VALUE` (locale and
+`COLORTERM` from the client; locale is used only if the server's own locale
+is not UTF-8), `--scrollback N` (lines kept for the client, default 500,
+0 disables), `--foreground` (do not detach; for debugging), `-- command...`.
+
+Environment: `ROSH_SERVER_NETWORK_TMOUT=SECONDS` exits after that long
+without hearing from the client; `ROSH_SERVER_SIGNAL_TMOUT=SECONDS` makes
+`SIGUSR1` end sessions idle that long; `ROSH_SERVER_LOG=PATH` keeps the
+detached server's stderr.
+
+Starting a server by hand (for example where ssh is not available):
+
+```sh
+server$ rosh-server new
+ROSH CONNECT 60001 ab3...Kq 
+client$ ROSH_KEY=ab3...Kq rosh --connect 203.0.113.5:60001
+```
+
+## Building
+
+```sh
+nix build                       # binaries in result/bin, runs all tests
+nix develop -c cargo test
+nix develop -c cargo clippy --all-targets
+nix develop -c cargo run --release --example emubench
+```
+
+Plain `cargo build --release` works too (Rust 2024 edition, no C dependencies).
+
+## Layout
+
+| path | contents |
+|---|---|
+| `src/wire.rs` | varint/bytes codec |
+| `src/crypto.rs` | ChaCha20-Poly1305 sessions, keys |
+| `src/network/` | sans-IO datagram layer (`connection`), fragments, SSP (`transport`) |
+| `src/user.rs` | client→server state: the input stream |
+| `src/terminal/` | cells, framebuffer, emulator (on `vte`), display diff, `Complete` (server→client state) |
+| `src/client/` | client loop, prediction and status overlays, ssh bootstrap |
+| `src/server/` | server loop, pty |
+| `tests/` | display fuzzing, network simulation, real-binary end-to-end tests |
+
+## License
+
+GPL-3.0-or-later, like mosh, whose design and algorithms rosh follows.

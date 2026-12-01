@@ -155,6 +155,65 @@ fn output_lands_in_local_scrollback_in_order() {
 }
 
 #[test]
+fn window_resize_reaches_the_application() {
+    let t = start_client(&[], &["/bin/sh", "-i"]);
+    t.wait_screen("$", 10);
+    tcsetwinsize(
+        &t.master,
+        Winsize {
+            ws_row: 30,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .expect("winsize");
+    let pid = rustix::process::Pid::from_raw(t.child.id() as i32).expect("pid");
+    rustix::process::kill_process(pid, rustix::process::Signal::WINCH).expect("kill");
+    std::thread::sleep(Duration::from_millis(300));
+    t.send("stty size\r");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let bytes = t.output.lock().map(|o| o.clone()).unwrap_or_default();
+        if String::from_utf8_lossy(&bytes).contains("30 100") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "resize not seen");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    t.quit();
+}
+
+#[test]
+fn unreachable_server_times_out() {
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("openpt");
+    grantpt(&master).expect("grantpt");
+    unlockpt(&master).expect("unlockpt");
+    let name = ptsname(&master, Vec::new()).expect("ptsname");
+    let slave = rustix::fs::open(name.as_c_str(), OFlags::RDWR | OFlags::NOCTTY, Mode::empty()).expect("slave");
+    let key = rosh::crypto::Key::generate().expect("key").to_base64();
+    // A port nobody listens on.
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+    let port = sock.local_addr().expect("addr").port();
+    drop(sock);
+    let start = Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rosh"))
+        .arg("--connect")
+        .arg(format!("127.0.0.1:{port}"))
+        .env("ROSH_KEY", key)
+        .stdin(Stdio::from(slave.try_clone().expect("dup")))
+        .stdout(Stdio::from(slave.try_clone().expect("dup")))
+        .stderr(Stdio::from(slave))
+        .spawn()
+        .expect("client");
+    let status = child.wait().expect("wait");
+    let took = start.elapsed();
+    assert!(!status.success());
+    assert!(took >= Duration::from_secs(14) && took < Duration::from_secs(25), "took {took:?}");
+    drop(master);
+}
+
+#[test]
 fn no_scrollback_mode_uses_alternate_screen() {
     let t = start_client(&["--no-scrollback"], &["/bin/sh", "-i"]);
     t.wait_screen("$", 10);
