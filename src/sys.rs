@@ -1,0 +1,178 @@
+//! Small OS helpers: monotonic clock, signals, sockets, ptys.
+
+use std::io;
+use std::net::{SocketAddr, UdpSocket};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::net::{AddressFamily, SocketType, ipproto, sockopt};
+
+/// Milliseconds on a monotonic clock (since first use).
+#[must_use]
+pub fn now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let start = START.get_or_init(Instant::now);
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// A set of signals delivered as flags plus a wakeup fd for `poll`.
+pub struct Signals {
+    pub wake: UnixStream,
+    flags: Vec<(i32, Arc<AtomicBool>)>,
+}
+
+impl Signals {
+    /// # Errors
+    /// Fails if handlers cannot be installed.
+    pub fn new(signals: &[i32]) -> io::Result<Self> {
+        let (read, write) = UnixStream::pair()?;
+        read.set_nonblocking(true)?;
+        write.set_nonblocking(true)?;
+        let mut flags = Vec::new();
+        for &s in signals {
+            let flag = Arc::new(AtomicBool::new(false));
+            signal_hook::flag::register(s, flag.clone())?;
+            signal_hook::low_level::pipe::register(s, write.try_clone()?)?;
+            flags.push((s, flag));
+        }
+        Ok(Self { wake: read, flags })
+    }
+
+    /// Returns and clears whether `sig` arrived.
+    pub fn take(&self, sig: i32) -> bool {
+        self.flags
+            .iter()
+            .find(|(s, _)| *s == sig)
+            .is_some_and(|(_, f)| f.swap(false, Ordering::SeqCst))
+    }
+
+    /// Drain the wakeup pipe.
+    pub fn drain(&self) {
+        let mut buf = [0u8; 64];
+        while matches!(io::Read::read(&mut &self.wake, &mut buf), Ok(n) if n > 0) {}
+    }
+}
+
+/// Wait for readiness. `fds` are (fd, want_write) pairs; returns
+/// (readable, writable) per fd. Interrupted waits return no events.
+///
+/// # Errors
+/// Propagates unexpected `poll` failures.
+pub fn wait(fds: &[(std::os::fd::BorrowedFd<'_>, bool)], timeout_ms: Option<u64>) -> io::Result<Vec<(bool, bool)>> {
+    let mut pfds: Vec<PollFd<'_>> = fds
+        .iter()
+        .map(|(fd, w)| {
+            let mut flags = PollFlags::IN;
+            if *w {
+                flags |= PollFlags::OUT;
+            }
+            PollFd::from_borrowed_fd(*fd, flags)
+        })
+        .collect();
+    let ts = timeout_ms.map(|ms| rustix::event::Timespec {
+        tv_sec: i64::try_from(ms / 1000).unwrap_or(i64::MAX),
+        tv_nsec: i64::try_from((ms % 1000) * 1_000_000).unwrap_or(0),
+    });
+    match poll(&mut pfds, ts.as_ref()) {
+        Ok(_) => {}
+        Err(rustix::io::Errno::INTR) => return Ok(vec![(false, false); fds.len()]),
+        Err(e) => return Err(e.into()),
+    }
+    Ok(pfds
+        .iter()
+        .map(|p| {
+            let r = p.revents();
+            (
+                r.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR),
+                r.intersects(PollFlags::OUT | PollFlags::ERR),
+            )
+        })
+        .collect())
+}
+
+/// Bind a UDP socket to `ip` (default: dual-stack any) on the first free
+/// port in `low..=high`.
+///
+/// # Errors
+/// Fails if no port in the range can be bound.
+pub fn bind_udp(ip: Option<std::net::IpAddr>, low: u16, high: u16) -> io::Result<UdpSocket> {
+    let candidates: Vec<std::net::IpAddr> = match ip {
+        Some(ip) => vec![ip],
+        None => vec![
+            std::net::Ipv6Addr::UNSPECIFIED.into(),
+            std::net::Ipv4Addr::UNSPECIFIED.into(),
+        ],
+    };
+    let mut last_err = io::Error::other("no ports to try");
+    for ip in candidates {
+        let family = if ip.is_ipv6() {
+            AddressFamily::INET6
+        } else {
+            AddressFamily::INET
+        };
+        let fd = match rustix::net::socket(family, SocketType::DGRAM, Some(ipproto::UDP)) {
+            Ok(fd) => fd,
+            Err(e) => {
+                last_err = e.into();
+                continue;
+            }
+        };
+        if ip.is_ipv6() && ip.is_unspecified() {
+            let _ = sockopt::set_ipv6_v6only(&fd, false);
+        }
+        for port in low..=high {
+            match rustix::net::bind(&fd, &SocketAddr::new(ip, port)) {
+                Ok(()) => {
+                    let sock = UdpSocket::from(fd);
+                    sock.set_nonblocking(true)?;
+                    return Ok(sock);
+                }
+                Err(e) => last_err = e.into(),
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Is this a "datagram too large" send error?
+#[must_use]
+pub fn is_msgsize(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(rustix::io::Errno::MSGSIZE.raw_os_error())
+}
+
+/// Receive all pending datagrams from a non-blocking socket.
+pub fn recv_all(sock: &UdpSocket, limit: usize) -> Vec<(Vec<u8>, SocketAddr)> {
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; crate::network::connection::RECEIVE_MTU + 1];
+    while out.len() < limit {
+        match sock.recv_from(&mut buf) {
+            Ok((n, from)) if n <= crate::network::connection::RECEIVE_MTU => out.push((buf[..n].to_vec(), from)),
+            Ok(_) => {} // oversize: not ours
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+pub fn set_nonblocking(fd: impl AsFd) -> io::Result<()> {
+    let flags = rustix::fs::fcntl_getfl(&fd)?;
+    rustix::fs::fcntl_setfl(&fd, flags | rustix::fs::OFlags::NONBLOCK)?;
+    Ok(())
+}
+
+/// Open `/dev/null` for reading and writing.
+///
+/// # Errors
+/// Fails if `/dev/null` cannot be opened.
+pub fn dev_null() -> io::Result<OwnedFd> {
+    Ok(rustix::fs::open(
+        "/dev/null",
+        rustix::fs::OFlags::RDWR | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?)
+}

@@ -1,0 +1,298 @@
+//! End-to-end protocol tests over a simulated lossy, delaying network with
+//! a fake clock. Possible because the transport is sans-IO.
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+
+use rosh::crypto::Key;
+use rosh::network::connection::Connection;
+use rosh::network::transport::{SyncState, Transport};
+use rosh::terminal::Complete;
+use rosh::user::{UserEvent, UserStream};
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn chance(&mut self, p: f64) -> bool {
+        (self.next() % 1_000_000) as f64 / 1_000_000.0 < p
+    }
+}
+
+struct Link {
+    queue: VecDeque<(u64, Vec<u8>)>,
+    delay: u64,
+    loss: f64,
+    /// Bytes per millisecond (0 = unlimited); models a slow link whose
+    /// queue drops packets when full.
+    rate: usize,
+    queue_limit: usize,
+    busy_until: u64,
+}
+
+impl Link {
+    fn new(delay: u64, loss: f64) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            delay,
+            loss,
+            rate: 0,
+            queue_limit: usize::MAX,
+            busy_until: 0,
+        }
+    }
+
+    fn send(&mut self, now: u64, d: Vec<u8>, rng: &mut Rng) {
+        if rng.chance(self.loss) {
+            return;
+        }
+        let mut at = now + self.delay;
+        if self.rate > 0 {
+            if self.queue.len() >= self.queue_limit {
+                return; // tail drop
+            }
+            let start = self.busy_until.max(now);
+            self.busy_until = start + (d.len() / self.rate) as u64 + 1;
+            at = self.busy_until + self.delay;
+        }
+        self.queue.push_back((at, d));
+    }
+
+    fn due(&mut self, now: u64) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        while self.queue.front().is_some_and(|(t, _)| *t <= now) {
+            if let Some((_, d)) = self.queue.pop_front() {
+                out.push(d);
+            }
+        }
+        out
+    }
+}
+
+struct Sim {
+    client: Transport<UserStream, Complete>,
+    server: Transport<Complete, UserStream>,
+    terminal: Complete,
+    up: Link,
+    down: Link,
+    rng: Rng,
+    now: u64,
+    received_input: Vec<u8>,
+    client_addr: SocketAddr,
+    server_addr: SocketAddr,
+}
+
+impl Sim {
+    fn new(w: usize, h: usize, delay: u64, loss: f64, seed: u64) -> Self {
+        let key = Key::generate().expect("rng");
+        let server_addr: SocketAddr = "10.0.0.1:60001".parse().expect("addr");
+        let client_addr: SocketAddr = "10.0.0.2:5555".parse().expect("addr");
+        let terminal = Complete::new(w, h);
+        let mut client = Transport::new(
+            Connection::new_client(&key, server_addr),
+            UserStream::new(),
+            Complete::new(w, h),
+            0,
+        );
+        client.set_send_delay(1);
+        client.current_state_mut().push_resize(w as u16, h as u16);
+        let server = Transport::new(Connection::new_server(&key), terminal.clone(), UserStream::new(), 0);
+        Self {
+            client,
+            server,
+            terminal,
+            up: Link::new(delay, loss),
+            down: Link::new(delay, loss),
+            rng: Rng(seed),
+            now: 0,
+            received_input: Vec::new(),
+            client_addr,
+            server_addr,
+        }
+    }
+
+    fn step(&mut self) {
+        self.now += 1;
+        let now = self.now;
+        for d in self.up.due(now) {
+            if self.server.recv(&d, self.client_addr, now).is_ok_and(|o| o.new_state) {
+                let diff = self.server.take_remote_diff();
+                for ev in UserStream::parse_diff(&diff).expect("parse") {
+                    match ev {
+                        UserEvent::Bytes(b) => {
+                            self.received_input.extend_from_slice(&b);
+                            // The "application" echoes input.
+                            let echo = self.terminal.act_user(&b);
+                            self.terminal.act_host(&echo);
+                        }
+                        UserEvent::Resize { width, height } => {
+                            self.terminal.resize(width.into(), height.into());
+                        }
+                    }
+                }
+                let n = self.server.remote_state_num();
+                self.terminal.register_input_frame(n, now);
+                self.server.set_current_state(self.terminal.clone());
+            }
+        }
+        for d in self.down.due(now) {
+            let _ = self.client.recv(&d, self.server_addr, now);
+        }
+        if self.terminal.set_echo_ack(now) {
+            self.server.set_current_state(self.terminal.clone());
+        }
+        for d in self.client.tick(now) {
+            self.up.send(now, d, &mut self.rng);
+        }
+        for d in self.server.tick(now) {
+            self.down.send(now, d, &mut self.rng);
+        }
+    }
+
+    fn host_output(&mut self, bytes: &[u8]) {
+        self.terminal.act_host(bytes);
+        self.server.set_current_state(self.terminal.clone());
+    }
+
+    fn converged(&self) -> bool {
+        self.client.latest_remote().state.fb().text() == self.terminal.fb().text()
+    }
+
+    fn run_until_converged(&mut self, limit_ms: u64) -> u64 {
+        let start = self.now;
+        while self.now - start < limit_ms {
+            self.step();
+            if self.converged() && self.client.latest_remote().num > 0 {
+                return self.now - start;
+            }
+        }
+        panic!(
+            "did not converge in {limit_ms}ms\nclient:\n{}\nserver:\n{}",
+            self.client.latest_remote().state.fb().text(),
+            self.terminal.fb().text()
+        );
+    }
+}
+
+fn big_screen_text(w: usize, h: usize, seed: u64) -> Vec<u8> {
+    let mut rng = Rng(seed);
+    let mut out = b"\x1b[H\x1b[2J".to_vec();
+    for y in 0..h {
+        out.extend_from_slice(format!("\x1b[{};1H\x1b[3{}m", y + 1, rng.next() % 8).as_bytes());
+        for _ in 0..w {
+            out.push(b'!' + (rng.next() % 90) as u8);
+        }
+    }
+    out
+}
+
+#[test]
+fn typing_is_reliable_and_ordered_under_loss() {
+    let mut sim = Sim::new(80, 24, 40, 0.3, 7);
+    let mut typed = Vec::new();
+    for i in 0..200u32 {
+        let b = b'a' + (i % 26) as u8;
+        typed.push(b);
+        sim.client.current_state_mut().push_bytes(&[b]);
+        for _ in 0..30 {
+            sim.step();
+        }
+    }
+    for _ in 0..20_000 {
+        sim.step();
+        if sim.received_input == typed {
+            break;
+        }
+    }
+    assert_eq!(sim.received_input, typed, "every keystroke arrives exactly once, in order");
+    sim.run_until_converged(20_000);
+    let text = sim.client.latest_remote().state.fb().text();
+    assert!(text.starts_with("abcdefghij"), "{text}");
+    assert!(sim.client.latest_remote().state.echo_ack() > 0);
+}
+
+#[test]
+fn large_redraw_over_lossy_link_converges() {
+    // mosh #832: a full redraw of a big screen needs many fragments; with
+    // per-send fragment ids a single loss forces a complete retransmission.
+    let (w, h) = (200, 60);
+    let mut sim = Sim::new(w, h, 60, 0.15, 11);
+    sim.run_until_converged(10_000);
+    for round in 0..5 {
+        sim.host_output(&big_screen_text(w, h, round + 100));
+        let took = sim.run_until_converged(30_000);
+        assert!(took < 15_000, "round {round} took {took}ms");
+    }
+}
+
+#[test]
+fn large_redraw_over_slow_link_with_changing_screen() {
+    // A slow (≈ 50 kB/s) link with a small queue, and a clock that changes
+    // every second while the big redraw is in flight.
+    let (w, h) = (160, 50);
+    let mut sim = Sim::new(w, h, 30, 0.02, 5);
+    sim.up.rate = 50;
+    sim.down.rate = 50;
+    sim.down.queue_limit = 20;
+    sim.run_until_converged(10_000);
+    sim.host_output(&big_screen_text(w, h, 42));
+    let mut seen_full = false;
+    for t in 0..60_000u64 {
+        sim.step();
+        if t % 1000 == 0 {
+            sim.host_output(format!("\x1b[1;1H{t:>8}").as_bytes());
+        }
+        let client = sim.client.latest_remote().state.fb().text();
+        // Has the bulk of the redraw arrived (ignore the clock row)?
+        let server = sim.terminal.fb().text();
+        if client.lines().skip(1).eq(server.lines().skip(1)) {
+            seen_full = true;
+            break;
+        }
+    }
+    assert!(seen_full, "big redraw never completed while the screen kept changing");
+}
+
+#[test]
+fn roaming_client_is_followed() {
+    let mut sim = Sim::new(40, 10, 20, 0.0, 3);
+    sim.run_until_converged(5_000);
+    sim.client_addr = "192.168.1.50:7777".parse().expect("addr");
+    sim.client.current_state_mut().push_bytes(b"x");
+    for _ in 0..5_000 {
+        sim.step();
+        if sim.received_input.ends_with(b"x") {
+            break;
+        }
+    }
+    assert_eq!(sim.server.connection().remote_addr(), Some(sim.client_addr));
+    assert!(sim.received_input.ends_with(b"x"));
+}
+
+#[test]
+fn shutdown_handshake() {
+    let mut sim = Sim::new(40, 10, 20, 0.2, 9);
+    sim.run_until_converged(5_000);
+    sim.client.start_shutdown(sim.now);
+    for _ in 0..10_000 {
+        sim.step();
+        if sim.client.shutdown_acknowledged() {
+            break;
+        }
+    }
+    assert!(sim.client.shutdown_acknowledged());
+    assert!(sim.server.counterparty_shutdown_ack_sent());
+}
+
+#[test]
+fn diff_of_identical_terminal_is_empty() {
+    let mut a = Complete::new(10, 3);
+    a.act_host(b"hi");
+    let b = a.clone();
+    assert!(a.diff_from(&b).is_empty());
+    assert!(a.same_as(&b));
+}

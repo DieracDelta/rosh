@@ -1,0 +1,113 @@
+//! Pseudo-terminal allocation and the session child process.
+
+use std::ffi::OsString;
+use std::io;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+
+use rustix::fs::{Mode, OFlags};
+use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+use rustix::termios::{InputModes, OptionalActions, Winsize, tcgetattr, tcsetattr, tcsetwinsize};
+
+pub struct Pty {
+    pub master: OwnedFd,
+    pub child: Child,
+}
+
+#[must_use]
+pub fn winsize(width: u16, height: u16) -> Winsize {
+    Winsize {
+        ws_row: height,
+        ws_col: width,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    }
+}
+
+/// What to run in the session.
+pub struct SessionCommand {
+    /// Program and arguments; `None` means the user's login shell.
+    pub argv: Option<Vec<OsString>>,
+    /// Extra environment for the child.
+    pub env: Vec<(OsString, OsString)>,
+}
+
+fn login_shell() -> (OsString, OsString) {
+    let shell = std::env::var_os("SHELL")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/sh".into());
+    let base = std::path::Path::new(&shell)
+        .file_name()
+        .map_or_else(|| shell.clone(), std::ffi::OsStr::to_os_string);
+    let mut argv0 = OsString::from("-");
+    argv0.push(base);
+    (shell, argv0)
+}
+
+/// Allocate a pty of the given size and start the session in it.
+///
+/// # Errors
+/// Fails if the pty cannot be set up or the program cannot be started.
+pub fn spawn(cmd: &SessionCommand, width: u16, height: u16) -> io::Result<Pty> {
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
+    grantpt(&master)?;
+    unlockpt(&master)?;
+    let name = ptsname(&master, Vec::new())?;
+    let slave = rustix::fs::open(
+        std::ffi::OsStr::from_bytes(name.as_bytes()),
+        OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+
+    // The client always speaks UTF-8.
+    if let Ok(mut t) = tcgetattr(&slave) {
+        t.input_modes |= InputModes::IUTF8;
+        let _ = tcsetattr(&slave, OptionalActions::Now, &t);
+    }
+    tcsetwinsize(&slave, winsize(width, height))?;
+
+    let mut command = match &cmd.argv {
+        Some(argv) if !argv.is_empty() => {
+            let mut c = Command::new(&argv[0]);
+            c.args(&argv[1..]);
+            c
+        }
+        _ => {
+            let (shell, argv0) = login_shell();
+            let mut c = Command::new(shell);
+            c.arg0(argv0);
+            c
+        }
+    };
+    command
+        .stdin(Stdio::from(slave.try_clone()?))
+        .stdout(Stdio::from(slave.try_clone()?))
+        .stderr(Stdio::from(slave))
+        .env("TERM", "xterm-256color")
+        .env_remove("ROSH_KEY");
+    for (k, v) in &cmd.env {
+        command.env(k, v);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        command.current_dir(home);
+    }
+    // SAFETY: the closure runs in the forked child before exec and only
+    // makes async-signal-safe system calls (setsid, ioctl).
+    #[allow(unsafe_code)]
+    unsafe {
+        command.pre_exec(|| {
+            rustix::process::setsid()?;
+            rustix::process::ioctl_tiocsctty(std::io::stdin().as_fd())?;
+            Ok(())
+        });
+    }
+    let child = command.spawn()?;
+    crate::sys::set_nonblocking(&master)?;
+    Ok(Pty { master, child })
+}
+
+pub fn resize(master: &OwnedFd, width: u16, height: u16) -> io::Result<()> {
+    Ok(tcsetwinsize(master, winsize(width, height))?)
+}

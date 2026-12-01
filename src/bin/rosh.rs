@@ -1,1 +1,115 @@
-fn main(){}
+//! rosh: mobile shell client.
+
+use std::net::{IpAddr, SocketAddr};
+use std::process::ExitCode;
+
+use clap::Parser;
+use rosh::client::bootstrap::{self, BootstrapOptions, Family, RemoteIp};
+use rosh::client::overlay::DisplayPreference;
+use rosh::client::{ClientOptions, parse_escape_key, run};
+use rosh::crypto::Key;
+
+#[derive(Parser)]
+#[command(
+    name = "rosh",
+    version,
+    about = "Mobile shell: a roaming, loss-tolerant remote terminal with local echo",
+    after_help = "Examples:\n  rosh user@host\n  rosh --ssh 'ssh -p 2222' host -- tmux attach\n  ROSH_KEY=... rosh --connect 203.0.113.5:60001"
+)]
+struct Cli {
+    /// [user@]host to connect to (anything ssh accepts, including aliases).
+    host: Option<String>,
+    /// Command to run instead of the login shell.
+    #[arg(last = true)]
+    command: Vec<String>,
+    /// ssh command to use.
+    #[arg(long, default_value = "ssh", env = "ROSH_SSH")]
+    ssh: String,
+    /// Path of rosh-server on the remote host.
+    #[arg(long, default_value = "rosh-server", env = "ROSH_SERVER")]
+    server: String,
+    /// Server UDP port or range LOW:HIGH.
+    #[arg(short = 'p', long)]
+    port: Option<String>,
+    /// Local echo prediction.
+    #[arg(long, value_enum, default_value_t, env = "ROSH_PREDICTION_DISPLAY")]
+    predict: DisplayPreference,
+    /// Predict overwrite instead of insert.
+    #[arg(long, env = "ROSH_PREDICTION_OVERWRITE")]
+    predict_overwrite: bool,
+    /// How to find the server's UDP address.
+    #[arg(long, value_enum, default_value_t)]
+    remote_ip: RemoteIp,
+    /// Connect to this IP instead of resolving the host.
+    #[arg(long)]
+    addr: Option<IpAddr>,
+    /// Address family when resolving.
+    #[arg(long, value_enum)]
+    family: Option<Family>,
+    /// Escape key: a character, ^X notation, or "none" (default ^^).
+    #[arg(long, env = "ROSH_ESCAPE_KEY")]
+    escape_key: Option<String>,
+    /// Maximum UDP datagram size in bytes (for VPNs with small MTUs).
+    #[arg(long, env = "ROSH_DATAGRAM_SIZE")]
+    datagram_size: Option<usize>,
+    /// Connect directly to a running server (key in $ROSH_KEY).
+    #[arg(long, value_name = "IP:PORT", conflicts_with = "host")]
+    connect: Option<SocketAddr>,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let escape_key = match cli.escape_key.as_deref().map(parse_escape_key) {
+        None => Some(0x1e),
+        Some(Some(k)) => k,
+        Some(None) => {
+            eprintln!("rosh: bad escape key (use a character, ^X, or none)");
+            return ExitCode::FAILURE;
+        }
+    };
+    let opts = ClientOptions {
+        predict: cli.predict,
+        predict_overwrite: cli.predict_overwrite,
+        escape_key,
+        datagram_size: cli.datagram_size,
+    };
+
+    let (key, addr) = if let Some(addr) = cli.connect {
+        let Some(key) = std::env::var("ROSH_KEY").ok().and_then(|k| Key::from_base64(&k).ok()) else {
+            eprintln!("rosh: --connect needs the session key in $ROSH_KEY");
+            return ExitCode::FAILURE;
+        };
+        (key, addr)
+    } else {
+        let Some(host) = cli.host else {
+            eprintln!("rosh: missing host (see --help)");
+            return ExitCode::FAILURE;
+        };
+        let b = BootstrapOptions {
+            ssh: cli.ssh.split_whitespace().map(str::to_string).collect(),
+            server: cli.server,
+            host,
+            port: cli.port,
+            command: cli.command,
+            remote_ip: cli.remote_ip,
+            addr: cli.addr,
+            family: cli.family,
+        };
+        match bootstrap::start(&b) {
+            Ok(c) => (c.key, c.addr),
+            Err(e) => {
+                eprintln!("rosh: {e:#}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+
+    match run(&key, addr, opts) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("rosh: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}

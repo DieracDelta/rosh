@@ -1,0 +1,404 @@
+//! `rosh-server`: owns the pty and the authoritative terminal state.
+
+pub mod pty;
+
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::{IpAddr, UdpSocket};
+use std::os::fd::AsFd;
+use std::process::{Command, ExitCode, Stdio};
+
+use anyhow::{Context, Result};
+
+use crate::crypto::Key;
+use crate::network::connection::Connection;
+use crate::network::transport::Transport;
+use crate::sys;
+use crate::terminal::Complete;
+use crate::user::{UserEvent, UserStream};
+
+pub const DEFAULT_PORT_LOW: u16 = 60001;
+pub const DEFAULT_PORT_HIGH: u16 = 60999;
+/// Give up if no client shows up within this long.
+const TIMEOUT_IF_NO_CLIENT: u64 = 60_000;
+/// Read at most this much pty output per loop iteration, so network input
+/// is never starved by a flood of output.
+const PTY_READ_BUDGET: usize = 256 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct ServerOptions {
+    pub bind_ip: Option<IpAddr>,
+    pub port_low: u16,
+    pub port_high: u16,
+    /// `NAME=VALUE` settings from the client (locale, `COLORTERM`).
+    pub env: Vec<(String, String)>,
+    pub command: Option<Vec<OsString>>,
+    /// Exit after this many seconds without hearing from the client.
+    pub network_timeout: Option<u64>,
+    /// On SIGUSR1, exit if the client has been silent this long.
+    pub signal_timeout: Option<u64>,
+}
+
+fn is_utf8_locale_value(v: &str) -> bool {
+    let v = v.to_ascii_lowercase();
+    v.contains("utf-8") || v.contains("utf8")
+}
+
+fn server_locale_is_utf8() -> bool {
+    for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if let Ok(v) = std::env::var(var)
+            && !v.is_empty()
+        {
+            return is_utf8_locale_value(&v);
+        }
+    }
+    false
+}
+
+/// Environment to give the session, derived from the client's settings.
+fn session_env(opts: &ServerOptions) -> Vec<(OsString, OsString)> {
+    let take_locale = !server_locale_is_utf8();
+    opts.env
+        .iter()
+        .filter(|(k, _)| k == "COLORTERM" || (take_locale && (k == "LANG" || k.starts_with("LC_"))))
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect()
+}
+
+/// `rosh-server new`: start a detached server and print the connect line.
+///
+/// The server re-executes itself with stdout piped back to us; once it has
+/// bound its socket it prints `ROSH CONNECT`, which we relay, and exits.
+/// The detached child closes its stdio so that ssh can exit.
+pub fn run_new(args: &[OsString]) -> ExitCode {
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("rosh-server: cannot find own executable: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut child = match Command::new(exe)
+        .arg("new")
+        .arg("--daemon-child")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("rosh-server: cannot start: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return ExitCode::FAILURE;
+    };
+    for line in BufReader::new(stdout).lines() {
+        let Ok(line) = line else { break };
+        if line.starts_with("ROSH CONNECT ") {
+            let mut out = io::stdout().lock();
+            let _ = writeln!(out, "{line}");
+            let _ = out.flush();
+            eprintln!("rosh-server: started (pid {})", child.id());
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("{line}");
+    }
+    let _ = child.wait();
+    eprintln!("rosh-server: server failed to start");
+    ExitCode::FAILURE
+}
+
+/// The detached server process.
+///
+/// # Errors
+/// Fails if the socket cannot be bound or the key generated.
+pub fn run_daemon(opts: &ServerOptions, detach: bool) -> Result<()> {
+    if detach {
+        // New session: no controlling terminal, immune to ssh's SIGHUP.
+        let _ = rustix::process::setsid();
+    }
+    let socket = sys::bind_udp(opts.bind_ip, opts.port_low, opts.port_high)
+        .with_context(|| format!("cannot bind UDP port in {}:{}", opts.port_low, opts.port_high))?;
+    let port = socket.local_addr()?.port();
+    let key = Key::generate()?;
+
+    // Hint for the client: the address the ssh connection reached.
+    let ip_hint = std::env::var("SSH_CONNECTION")
+        .ok()
+        .and_then(|s| s.split_whitespace().nth(2).map(str::to_string))
+        .unwrap_or_default();
+    {
+        let mut out = io::stdout().lock();
+        writeln!(out, "ROSH CONNECT {port} {} {ip_hint}", key.to_base64())?;
+        out.flush()?;
+    }
+    if detach {
+        let null = sys::dev_null()?;
+        rustix::stdio::dup2_stdout(&null)?;
+        match std::env::var_os("ROSH_SERVER_LOG") {
+            Some(path) => {
+                let log = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+                rustix::stdio::dup2_stderr(&log)?;
+            }
+            None => rustix::stdio::dup2_stderr(&null)?,
+        }
+    }
+    serve(opts, &socket, &key)
+}
+
+struct Server<'a> {
+    opts: &'a ServerOptions,
+    socket: &'a UdpSocket,
+    terminal: Complete,
+    net: Transport<Complete, UserStream>,
+    pty: Option<pty::Pty>,
+    to_pty: VecDeque<u8>,
+    size: Option<(u16, u16)>,
+    last_remote_num: u64,
+    last_remote_time: u64,
+}
+
+fn serve(opts: &ServerOptions, socket: &UdpSocket, key: &Key) -> Result<()> {
+    use signal_hook::consts::{SIGINT, SIGTERM, SIGUSR1};
+    let signals = sys::Signals::new(&[SIGTERM, SIGINT, SIGUSR1])?;
+    let start = sys::now_ms();
+    let terminal = Complete::new(80, 24);
+    let mut s = Server {
+        opts,
+        socket,
+        net: Transport::new(Connection::new_server(key), terminal.clone(), UserStream::new(), start),
+        terminal,
+        pty: None,
+        to_pty: VecDeque::new(),
+        size: None,
+        last_remote_num: 0,
+        last_remote_time: start,
+    };
+    let network_timeout_ms = opts.network_timeout.map(|s| s * 1000);
+    let signal_timeout_ms = opts.signal_timeout.map(|s| s * 1000);
+
+    loop {
+        let now = sys::now_ms();
+        let mut timeout = s.net.wait_time(now);
+        let mut at_most = |t: u64| timeout = Some(timeout.map_or(t, |x| x.min(t)));
+        if let Some(t) = s.terminal.wait_time(now) {
+            at_most(t);
+        }
+        if s.net.remote_state_num() == 0 || s.net.shutdown_in_progress() {
+            at_most(5000);
+        }
+        if let Some(limit) = network_timeout_ms {
+            at_most(limit.saturating_sub(now - s.last_remote_time));
+        }
+
+        let reading_pty = !s.net.shutdown_in_progress();
+        let mut fds = vec![(socket.as_fd(), false), (signals.wake.as_fd(), false)];
+        if let Some(p) = &s.pty
+            && reading_pty
+        {
+            fds.push((p.master.as_fd(), !s.to_pty.is_empty()));
+        }
+        let ready = sys::wait(&fds, timeout)?;
+        let now = sys::now_ms();
+
+        if ready[0].0 {
+            s.receive(now);
+        }
+        if ready[1].0 {
+            signals.drain();
+        }
+        if ready.len() > 2 {
+            if ready[2].0 {
+                s.read_pty(now);
+            }
+            if ready[2].1 {
+                s.write_pty();
+            }
+        }
+        // Writes queued this iteration (keystrokes, terminal replies).
+        if !s.to_pty.is_empty() {
+            s.write_pty();
+        }
+
+        if s.terminal.set_echo_ack(now) && !s.net.shutdown_in_progress() {
+            s.net.set_current_state(s.terminal.clone());
+        }
+
+        let silent_for = now - s.last_remote_time;
+        let mut idle_shutdown = network_timeout_ms.is_some_and(|l| silent_for >= l);
+        if signals.take(SIGUSR1) && signal_timeout_ms.is_none_or(|l| silent_for >= l) {
+            idle_shutdown = true;
+        }
+        if signals.take(SIGTERM) || signals.take(SIGINT) || idle_shutdown {
+            if s.net.connection().remote_addr().is_some() && !s.net.shutdown_in_progress() {
+                s.net.start_shutdown(now);
+            } else {
+                break;
+            }
+        }
+        if s.net.shutdown_in_progress() && (s.net.shutdown_acknowledged() || s.net.shutdown_ack_timed_out(now)) {
+            break;
+        }
+        if s.net.counterparty_shutdown_ack_sent() {
+            break;
+        }
+        if s.net.remote_state_num() == 0 && now - start >= TIMEOUT_IF_NO_CLIENT {
+            eprintln!("rosh-server: no connection within {}s", TIMEOUT_IF_NO_CLIENT / 1000);
+            break;
+        }
+
+        s.send(now);
+    }
+
+    if let Some(mut p) = s.pty.take() {
+        drop(p.master); // hangs up the session
+        let _ = p.child.try_wait();
+    }
+    Ok(())
+}
+
+impl Server<'_> {
+    fn receive(&mut self, now: u64) {
+        for (d, from) in sys::recv_all(self.socket, 1024) {
+            match self.net.recv(&d, from, now) {
+                Ok(o) => {
+                    if o.roamed {
+                        eprintln!("rosh-server: client at {from}");
+                    }
+                }
+                Err(e) => eprintln!("rosh-server: dropped packet from {from}: {e}"),
+            }
+        }
+        if self.net.remote_state_num() == self.last_remote_num {
+            return;
+        }
+        self.last_remote_num = self.net.remote_state_num();
+        self.last_remote_time = now;
+        let diff = self.net.take_remote_diff();
+        let events = match UserStream::parse_diff(&diff) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("rosh-server: bad user stream: {e}");
+                return;
+            }
+        };
+        let mut had_input = false;
+        let mut resized = None;
+        for ev in &events {
+            match ev {
+                UserEvent::Bytes(b) => {
+                    let bytes = self.terminal.act_user(b);
+                    self.to_pty.extend(bytes);
+                    had_input = true;
+                }
+                UserEvent::Resize { width, height } => {
+                    if *width > 0 && *height > 0 {
+                        resized = Some((*width, *height));
+                    }
+                }
+            }
+        }
+        if let Some((w, h)) = resized {
+            self.size = Some((w, h));
+            self.terminal.resize(w.into(), h.into());
+            if let Some(p) = &self.pty
+                && let Err(e) = pty::resize(&p.master, w, h)
+            {
+                eprintln!("rosh-server: resize: {e}");
+            }
+        }
+        if had_input || resized.is_some() {
+            self.terminal.register_input_frame(self.last_remote_num, now);
+        }
+        if self.pty.is_none() && !self.net.shutdown_in_progress() {
+            let (w, h) = self.size.unwrap_or((80, 24));
+            let cmd = pty::SessionCommand {
+                argv: self.opts.command.clone(),
+                env: session_env(self.opts),
+            };
+            match pty::spawn(&cmd, w, h) {
+                Ok(p) => self.pty = Some(p),
+                Err(e) => {
+                    let msg = format!("rosh-server: cannot start session: {e}\r\n");
+                    self.terminal.act_host(msg.as_bytes());
+                    self.net.start_shutdown(now);
+                }
+            }
+        }
+        if !self.net.shutdown_in_progress() {
+            self.net.set_current_state(self.terminal.clone());
+        }
+    }
+
+    fn read_pty(&mut self, now: u64) {
+        let Some(p) = &self.pty else { return };
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut total = 0;
+        let mut changed = false;
+        while total < PTY_READ_BUDGET {
+            match rustix::io::read(&p.master, &mut buf).map_err(io::Error::from) {
+                Ok(0) => {
+                    self.net.start_shutdown(now);
+                    break;
+                }
+                Ok(n) => {
+                    total += n;
+                    let reply = self.terminal.act_host(&buf[..n]);
+                    self.to_pty.extend(reply);
+                    changed = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    // EIO: the session has exited.
+                    self.net.start_shutdown(now);
+                    break;
+                }
+            }
+        }
+        if changed && !self.net.shutdown_in_progress() {
+            self.net.set_current_state(self.terminal.clone());
+        }
+    }
+
+    /// Non-blocking write of queued input. mosh writes user input with a
+    /// blocking loop, which deadlocks when the application is itself
+    /// blocked writing output that mosh is not reading (#1356: large
+    /// pastes into vim). Here input waits in a queue while output keeps
+    /// flowing.
+    fn write_pty(&mut self) {
+        let Some(p) = &self.pty else {
+            return;
+        };
+        while !self.to_pty.is_empty() {
+            let (a, _) = self.to_pty.as_slices();
+            match rustix::io::write(&p.master, a) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.to_pty.drain(..n);
+                }
+                Err(rustix::io::Errno::INTR) => {}
+                Err(_) => break, // EAGAIN (full) or EIO (gone)
+            }
+        }
+    }
+
+    fn send(&mut self, now: u64) {
+        let datagrams = self.net.tick(now);
+        let Some(addr) = self.net.connection().remote_addr() else {
+            return;
+        };
+        for d in datagrams {
+            if let Err(e) = self.socket.send_to(&d, addr) {
+                if sys::is_msgsize(&e) {
+                    self.net.connection_mut().shrink_datagram_size();
+                }
+            }
+        }
+    }
+}

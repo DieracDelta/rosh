@@ -1,0 +1,522 @@
+//! The interactive client: local terminal, prediction, and the network.
+
+pub mod bootstrap;
+pub mod overlay;
+
+use std::collections::VecDeque;
+use std::io::{self, Write};
+use std::net::{SocketAddr, UdpSocket};
+use std::os::fd::AsFd;
+
+use anyhow::{Context, Result};
+use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr};
+
+use crate::crypto::Key;
+use crate::network::connection::Connection;
+use crate::network::transport::Transport;
+use crate::sys;
+use crate::terminal::{Complete, Display, Framebuffer};
+use crate::user::UserStream;
+use overlay::{DisplayPreference, NotificationEngine, PredictionEngine};
+
+/// Open a new source port if nothing has round-tripped for this long (the
+/// NAT binding may have changed under us).
+const PORT_HOP_INTERVAL: u64 = 10_000;
+const MAX_OLD_SOCKET_AGE: u64 = 60_000;
+const MAX_PORTS_OPEN: usize = 10;
+const CONNECT_TIMEOUT: u64 = 15_000;
+
+#[derive(Debug, Clone)]
+pub struct ClientOptions {
+    pub predict: DisplayPreference,
+    pub predict_overwrite: bool,
+    /// Escape key byte (default Ctrl-^), or `None` to disable.
+    pub escape_key: Option<u8>,
+    /// Datagram size override (for paths with small MTUs).
+    pub datagram_size: Option<usize>,
+}
+
+impl Default for ClientOptions {
+    fn default() -> Self {
+        Self {
+            predict: DisplayPreference::Adaptive,
+            predict_overwrite: false,
+            escape_key: Some(0x1e),
+            datagram_size: None,
+        }
+    }
+}
+
+/// Human-readable name of a control key, e.g. `Ctrl-^`.
+#[must_use]
+pub fn key_name(b: u8) -> String {
+    if b < 0x20 {
+        format!("Ctrl-{}", char::from(b + 0x40))
+    } else if b == 0x7f {
+        "Ctrl-?".into()
+    } else {
+        char::from(b).to_string()
+    }
+}
+
+/// Parse `ROSH_ESCAPE_KEY`: a single character, `^X` notation, or `none`.
+#[must_use]
+pub fn parse_escape_key(s: &str) -> Option<Option<u8>> {
+    if s.eq_ignore_ascii_case("none") || s.is_empty() {
+        return Some(None);
+    }
+    let b = s.as_bytes();
+    match b {
+        [c] if c.is_ascii() => Some(Some(*c)),
+        [b'^', c] => {
+            let c = c.to_ascii_uppercase();
+            if c == b'?' {
+                Some(Some(0x7f))
+            } else if (0x40..=0x5f).contains(&c) {
+                Some(Some(c - 0x40))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// UDP sockets with source-port hopping.
+struct Sockets {
+    socks: VecDeque<UdpSocket>,
+    last_port_choice: u64,
+    v6: bool,
+}
+
+impl Sockets {
+    fn new(v6: bool, now: u64) -> io::Result<Self> {
+        let mut s = Self {
+            socks: VecDeque::new(),
+            last_port_choice: now,
+            v6,
+        };
+        s.open()?;
+        Ok(s)
+    }
+
+    fn open(&mut self) -> io::Result<()> {
+        let bind: SocketAddr = if self.v6 {
+            "[::]:0".parse().map_err(io::Error::other)?
+        } else {
+            "0.0.0.0:0".parse().map_err(io::Error::other)?
+        };
+        let s = UdpSocket::bind(bind)?;
+        s.set_nonblocking(true)?;
+        self.socks.push_back(s);
+        while self.socks.len() > MAX_PORTS_OPEN {
+            self.socks.pop_front();
+        }
+        Ok(())
+    }
+
+    fn newest(&self) -> &UdpSocket {
+        &self.socks[self.socks.len() - 1]
+    }
+
+    fn maintain(&mut self, now: u64, last_roundtrip_success: u64) {
+        if now.saturating_sub(self.last_port_choice) > PORT_HOP_INTERVAL
+            && now.saturating_sub(last_roundtrip_success) > PORT_HOP_INTERVAL
+        {
+            if self.open().is_ok() {
+                self.last_port_choice = now;
+            }
+        } else if self.socks.len() > 1 && now.saturating_sub(self.last_port_choice) > MAX_OLD_SOCKET_AGE {
+            while self.socks.len() > 1 {
+                self.socks.pop_front();
+            }
+        }
+    }
+}
+
+/// Restores the terminal on drop.
+struct RawMode {
+    saved: Termios,
+}
+
+impl RawMode {
+    fn enter() -> io::Result<Self> {
+        let stdin = io::stdin();
+        let saved = tcgetattr(stdin.as_fd())?;
+        let mut raw = saved.clone();
+        raw.make_raw();
+        // Keep the kernel's UTF-8 awareness for anything that cares.
+        raw.input_modes |= rustix::termios::InputModes::IUTF8;
+        tcsetattr(stdin.as_fd(), OptionalActions::Now, &raw)?;
+        Ok(Self { saved })
+    }
+
+    fn restore(&self) {
+        let _ = tcsetattr(io::stdin().as_fd(), OptionalActions::Now, &self.saved);
+    }
+
+    fn reenter(&self) {
+        let mut raw = self.saved.clone();
+        raw.make_raw();
+        let _ = tcsetattr(io::stdin().as_fd(), OptionalActions::Now, &raw);
+    }
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+fn window_size() -> (u16, u16) {
+    match tcgetwinsize(io::stdout().as_fd()) {
+        Ok(ws) if ws.ws_col > 0 && ws.ws_row > 0 => (ws.ws_col, ws.ws_row),
+        // Not a tty or a 0x0 pty (mosh #1386): pick something sane.
+        _ => (80, 24),
+    }
+}
+
+fn write_out(s: &str) -> io::Result<()> {
+    if s.is_empty() {
+        return Ok(());
+    }
+    let mut out = io::stdout().lock();
+    out.write_all(s.as_bytes())?;
+    out.flush()
+}
+
+const ENTER: &str = "\x1b[?1049h\x1b[?1h";
+const LEAVE: &str = "\x1b[?1049l";
+
+struct Client {
+    opts: ClientOptions,
+    net: Transport<UserStream, Complete>,
+    sockets: Sockets,
+    display: Display,
+    /// What the local terminal currently shows.
+    local: Framebuffer,
+    predictions: PredictionEngine,
+    notifications: NotificationEngine,
+    repaint: bool,
+    quit_sequence_started: bool,
+    connecting_shown: bool,
+    start: u64,
+}
+
+/// Run an interactive session against `server`. Returns whether the
+/// session ended cleanly.
+///
+/// # Errors
+/// Fails if the terminal or network cannot be set up.
+pub fn run(key: &Key, server: SocketAddr, opts: ClientOptions) -> Result<bool> {
+    use signal_hook::consts::{SIGCONT, SIGHUP, SIGINT, SIGTERM, SIGWINCH};
+    let signals = sys::Signals::new(&[SIGWINCH, SIGTERM, SIGINT, SIGHUP, SIGCONT])?;
+    let raw = RawMode::enter().context("stdin must be a terminal")?;
+    let now = sys::now_ms();
+    let (w, h) = window_size();
+    let term = std::env::var("TERM").unwrap_or_default();
+
+    let mut conn = Connection::new_client(key, server);
+    if let Some(sz) = opts.datagram_size {
+        conn.set_datagram_size(sz);
+    }
+    let mut net = Transport::new(conn, UserStream::new(), Complete::new(w.into(), h.into()), now);
+    net.set_send_delay(1);
+    net.current_state_mut().push_resize(w, h);
+
+    let mut notifications = NotificationEngine::new(now);
+    if let Some(k) = opts.escape_key {
+        notifications.set_escape_key_string(&key_name(k));
+    }
+    let mut predictions = PredictionEngine::default();
+    predictions.display_preference = opts.predict;
+    predictions.predict_overwrite = opts.predict_overwrite;
+
+    let mut c = Client {
+        sockets: Sockets::new(server.is_ipv6(), now)?,
+        opts,
+        net,
+        display: Display::for_term(&term),
+        local: Framebuffer::new(w.into(), h.into()),
+        predictions,
+        notifications,
+        repaint: false,
+        quit_sequence_started: false,
+        connecting_shown: false,
+        start: now,
+    };
+    let init = c.display.new_frame(false, &c.local, &c.local);
+    write_out(&format!("{ENTER}{init}"))?;
+
+    let mut clean = false;
+    let stdin = io::stdin();
+    loop {
+        let now = sys::now_ms();
+        c.output_frame(now)?;
+
+        let mut timeout = c.net.wait_time(now);
+        let mut at_most = |t: u64| timeout = Some(timeout.map_or(t, |x| x.min(t)));
+        if let Some(t) = c.predictions.wait_time() {
+            at_most(t);
+        }
+        if let Some(t) = c.notifications.wait_time(now) {
+            at_most(t);
+        }
+        if c.still_connecting() {
+            at_most(250);
+        }
+
+        let mut fds: Vec<(std::os::fd::BorrowedFd<'_>, bool)> =
+            c.sockets.socks.iter().map(|s| (s.as_fd(), false)).collect();
+        let nsock = fds.len();
+        fds.push((stdin.as_fd(), false));
+        fds.push((signals.wake.as_fd(), false));
+        let ready = sys::wait(&fds, timeout)?;
+        let now = sys::now_ms();
+
+        if ready[..nsock].iter().any(|r| r.0) {
+            c.network_input(now);
+        }
+        if ready[nsock].0 && !c.user_input(now, &raw)? {
+            if c.net.connection().remote_addr().is_none() || c.still_connecting() {
+                break;
+            }
+            if !c.net.shutdown_in_progress() {
+                c.notifications.set_notification("Exiting...", true, true, now);
+                c.net.start_shutdown(now);
+            }
+        }
+        if ready[nsock + 1].0 {
+            signals.drain();
+        }
+        if signals.take(SIGWINCH) {
+            c.resize();
+        }
+        if signals.take(SIGCONT) {
+            raw.reenter();
+            write_out(ENTER)?;
+            c.repaint = true;
+        }
+        if signals.take(SIGTERM) || signals.take(SIGINT) || signals.take(SIGHUP) {
+            if c.still_connecting() {
+                break;
+            }
+            if !c.net.shutdown_in_progress() {
+                c.notifications
+                    .set_notification("Signal received, shutting down...", true, true, now);
+                c.net.start_shutdown(now);
+            }
+        }
+
+        if c.net.shutdown_in_progress() && c.net.shutdown_acknowledged() {
+            clean = true;
+            break;
+        }
+        if c.net.shutdown_in_progress() && c.net.shutdown_ack_timed_out(now) {
+            break;
+        }
+        if c.net.counterparty_shutdown_ack_sent() {
+            clean = true;
+            break;
+        }
+
+        if c.still_connecting() && !c.net.shutdown_in_progress() {
+            let waited = now - c.start;
+            if waited > CONNECT_TIMEOUT {
+                break;
+            } else if waited > 250 && !c.connecting_shown {
+                c.notifications.set_notification("Connecting...", true, true, now);
+                c.connecting_shown = true;
+            }
+        } else if c.connecting_shown && c.net.remote_state_num() != 0 {
+            c.notifications.set_notification("", false, true, now);
+            c.connecting_shown = false;
+        }
+
+        c.sockets.maintain(now, c.net.sent_state_acked_timestamp());
+        c.send(now);
+    }
+
+    // Restore the terminal.
+    c.notifications.set_notification("", false, true, sys::now_ms());
+    let now = sys::now_ms();
+    c.notifications.server_heard(now);
+    c.notifications.server_acked(now);
+    let _ = c.output_frame(now);
+    let _ = write_out(&format!("{}{LEAVE}", Display::close()));
+    raw.restore();
+    if c.still_connecting() {
+        eprintln!(
+            "\nrosh did not make a successful connection to {server}.\n\
+             Please verify that UDP port {} is not firewalled and can reach the server.\n\
+             (By default, rosh uses a UDP port between 60001 and 60999; the -p option\n\
+             selects a specific port.)",
+            server.port()
+        );
+    } else if !clean {
+        eprintln!("\nrosh did not shut down cleanly. The rosh-server process may still be running on the server.");
+    }
+    Ok(clean)
+}
+
+impl Client {
+    fn still_connecting(&self) -> bool {
+        self.net.remote_state_num() == 0
+    }
+
+    fn output_frame(&mut self, now: u64) -> io::Result<()> {
+        let mut frame = self.net.latest_remote().state.fb().clone();
+        self.predictions.cull(&frame, now);
+        self.predictions.apply(&mut frame);
+        self.notifications.adjust_message(now);
+        self.notifications.apply(&mut frame, now);
+        let diff = self.display.new_frame(!self.repaint, &self.local, &frame);
+        self.repaint = false;
+        self.local = frame;
+        write_out(&diff)
+    }
+
+    fn network_input(&mut self, now: u64) {
+        for sock in &self.sockets.socks {
+            for (d, from) in sys::recv_all(sock, 1024) {
+                let _ = self.net.recv(&d, from, now);
+            }
+        }
+        self.notifications.server_heard(self.net.latest_remote().timestamp);
+        self.notifications.server_acked(self.net.sent_state_acked_timestamp());
+        self.predictions.set_local_frame_acked(self.net.sent_state_acked());
+        self.predictions.set_send_interval(self.net.send_interval());
+        self.predictions
+            .set_local_frame_late_acked(self.net.latest_remote().state.echo_ack());
+    }
+
+    /// Returns false on EOF.
+    fn user_input(&mut self, now: u64, raw: &RawMode) -> io::Result<bool> {
+        let mut buf = [0u8; 16384];
+        let n = match rustix::io::read(io::stdin().as_fd(), &mut buf) {
+            Ok(0) => return Ok(false),
+            Ok(n) => n,
+            Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => return Ok(true),
+            Err(_) => return Ok(false),
+        };
+        if self.net.shutdown_in_progress() {
+            return Ok(true);
+        }
+        self.predictions.set_local_frame_sent(self.net.sent_state_last());
+        // Don't predict bulk input (pastes).
+        let paste = n > 100;
+        if paste {
+            self.predictions.reset();
+        }
+        let mut out: Vec<u8> = Vec::with_capacity(n);
+        for &b in &buf[..n] {
+            if !paste {
+                self.predictions.new_user_byte(b, &self.local, now);
+            }
+            if let Some(esc) = self.opts.escape_key {
+                if self.quit_sequence_started {
+                    self.quit_sequence_started = false;
+                    if self.notifications.message().starts_with("Commands:") {
+                        self.notifications.set_notification("", false, true, now);
+                    }
+                    match b {
+                        b'.' => {
+                            if self.net.connection().remote_addr().is_some() {
+                                self.notifications
+                                    .set_notification("Exiting on user request...", true, true, now);
+                                self.net.current_state_mut().push_bytes(&out);
+                                self.net.start_shutdown(now);
+                                return Ok(true);
+                            }
+                            return Ok(false);
+                        }
+                        0x1a => {
+                            self.net.current_state_mut().push_bytes(&out);
+                            out.clear();
+                            self.suspend(raw)?;
+                        }
+                        b'^' => out.push(esc),
+                        _ if b == esc => out.push(esc),
+                        _ => {
+                            out.push(esc);
+                            out.push(b);
+                        }
+                    }
+                    continue;
+                }
+                if b == esc {
+                    self.quit_sequence_started = true;
+                    let name = key_name(esc);
+                    self.notifications.set_notification(
+                        &format!("Commands: Ctrl-Z suspends, \".\" quits, \"^\" or {name} sends {name}"),
+                        true,
+                        false,
+                        now,
+                    );
+                    continue;
+                }
+            }
+            if b == 0x0c {
+                self.repaint = true;
+            }
+            out.push(b);
+        }
+        self.net.current_state_mut().push_bytes(&out);
+        Ok(true)
+    }
+
+    fn suspend(&mut self, raw: &RawMode) -> io::Result<()> {
+        write_out(&format!("{}{LEAVE}", Display::close()))?;
+        raw.restore();
+        write_out("\n\x1b[37;44m[rosh is suspended.]\x1b[m\n")?;
+        let _ = rustix::process::kill_current_process_group(rustix::process::Signal::STOP);
+        // Resumed.
+        raw.reenter();
+        write_out(ENTER)?;
+        self.repaint = true;
+        Ok(())
+    }
+
+    fn resize(&mut self) {
+        let (w, h) = window_size();
+        if !self.net.shutdown_in_progress() {
+            self.net.current_state_mut().push_resize(w, h);
+        }
+        self.predictions.reset();
+    }
+
+    fn send(&mut self, now: u64) {
+        let datagrams = self.net.tick(now);
+        let Some(addr) = self.net.connection().remote_addr() else {
+            return;
+        };
+        let mut error = None;
+        for d in datagrams {
+            if let Err(e) = self.sockets.newest().send_to(&d, addr) {
+                if sys::is_msgsize(&e) {
+                    self.net.connection_mut().shrink_datagram_size();
+                }
+                error = Some(e);
+            }
+        }
+        match error {
+            Some(e) => self.notifications.set_network_error(&format!("sendto: {e}"), now),
+            None => self.notifications.clear_network_error(now),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_keys() {
+        assert_eq!(parse_escape_key("^^"), Some(Some(0x1e)));
+        assert_eq!(parse_escape_key("^a"), Some(Some(0x01)));
+        assert_eq!(parse_escape_key("none"), Some(None));
+        assert_eq!(parse_escape_key("\x1d"), Some(Some(0x1d)));
+        assert_eq!(parse_escape_key("abc"), None);
+        assert_eq!(key_name(0x1e), "Ctrl-^");
+    }
+}
