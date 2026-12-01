@@ -19,8 +19,12 @@ use thiserror::Error;
 
 pub const KEY_LEN: usize = 32;
 pub const TAG_LEN: usize = 16;
-/// 8-byte cleartext header carrying direction and sequence number.
-pub const HEADER_LEN: usize = 8;
+/// 4-byte cleartext header: direction bit and the low 31 bits of the
+/// sequence number (the receiver reconstructs the rest, as QUIC does with
+/// packet numbers). The full 64-bit number is in the nonce, so a forged or
+/// misreconstructed header cannot authenticate.
+pub const HEADER_LEN: usize = 4;
+const SEQ_MASK: u64 = (1 << 31) - 1;
 /// Bytes a sealed datagram adds on top of the plaintext.
 pub const OVERHEAD: usize = HEADER_LEN + TAG_LEN;
 
@@ -122,58 +126,78 @@ impl Session {
         }
     }
 
-    fn nonce(header: u64) -> Nonce {
-        let mut n = [0u8; 12];
-        n[4..].copy_from_slice(&header.to_be_bytes());
-        n.into()
-    }
-
-    /// Encrypt `plaintext` into a datagram.
-    #[must_use]
-    pub fn seal(&self, direction: Direction, seq: u64, plaintext: &[u8]) -> Vec<u8> {
+    fn nonce(direction: Direction, seq: u64) -> Nonce {
         let header = (seq & !DIRECTION_BIT)
             | match direction {
                 Direction::ToServer => 0,
                 Direction::ToClient => DIRECTION_BIT,
             };
+        let mut n = [0u8; 12];
+        n[4..].copy_from_slice(&header.to_be_bytes());
+        n.into()
+    }
+
+    /// The full sequence number closest to `expected` with these low bits.
+    #[must_use]
+    pub fn reconstruct_seq(low: u64, expected: u64) -> u64 {
+        const WINDOW: u64 = SEQ_MASK + 1;
+        const HALF: u64 = WINDOW / 2;
+        let candidate = (expected & !SEQ_MASK) | (low & SEQ_MASK);
+        if candidate + HALF <= expected {
+            candidate + WINDOW
+        } else if candidate > expected + HALF && candidate >= WINDOW {
+            candidate - WINDOW
+        } else {
+            candidate
+        }
+    }
+
+    /// Encrypt `plaintext` into a datagram.
+    #[must_use]
+    pub fn seal(&self, direction: Direction, seq: u64, plaintext: &[u8]) -> Vec<u8> {
+        let header = (seq & SEQ_MASK) as u32
+            | if direction == Direction::ToClient {
+                1 << 31
+            } else {
+                0
+            };
         let mut out = Vec::with_capacity(plaintext.len() + OVERHEAD);
         out.extend_from_slice(&header.to_be_bytes());
         out.extend_from_slice(plaintext);
-        let (head, body) = out.split_at_mut(HEADER_LEN);
-        let _ = head;
         // Encrypting a buffer that fits in memory cannot fail for this AEAD.
         let tag = self
             .cipher
-            .encrypt_in_place_detached(&Self::nonce(header), &[], body)
+            .encrypt_in_place_detached(&Self::nonce(direction, seq), &[], &mut out[HEADER_LEN..])
             .unwrap_or_default();
         out.extend_from_slice(&tag);
         out
     }
 
-    /// Authenticate and decrypt a datagram.
+    /// Authenticate and decrypt a datagram. `expected_seq` is the next
+    /// sequence number the receiver expects (to rebuild the full number).
     ///
     /// # Errors
     /// Fails if the datagram is truncated or does not authenticate.
-    pub fn open(&self, datagram: &[u8]) -> Result<Opened, CryptoError> {
+    pub fn open(&self, datagram: &[u8], expected_seq: u64) -> Result<Opened, CryptoError> {
         if datagram.len() < OVERHEAD {
             return Err(CryptoError::Short);
         }
-        let mut hdr = [0u8; HEADER_LEN];
-        hdr.copy_from_slice(&datagram[..HEADER_LEN]);
-        let header = u64::from_be_bytes(hdr);
+        let header = u32::from_be_bytes([datagram[0], datagram[1], datagram[2], datagram[3]]);
+        let direction = if header >> 31 == 0 {
+            Direction::ToServer
+        } else {
+            Direction::ToClient
+        };
+        let seq = Self::reconstruct_seq(u64::from(header) & SEQ_MASK, expected_seq);
         let tag_at = datagram.len() - TAG_LEN;
         let mut plaintext = datagram[HEADER_LEN..tag_at].to_vec();
         let tag = Tag::from_slice(&datagram[tag_at..]);
         self.cipher
-            .decrypt_in_place_detached(&Self::nonce(header), &[], &mut plaintext, tag)
+            .decrypt_in_place_detached(&Self::nonce(direction, seq), &[], &mut plaintext, tag)
             .map_err(|_| CryptoError::Auth)?;
         Ok(Opened {
-            direction: if header & DIRECTION_BIT == 0 {
-                Direction::ToServer
-            } else {
-                Direction::ToClient
-            },
-            seq: header & !DIRECTION_BIT,
+            direction,
+            seq,
             plaintext,
         })
     }
@@ -198,17 +222,27 @@ mod tests {
         assert_eq!(key, parsed);
         let s = Session::new(&key);
         let d = s.seal(Direction::ToClient, 42, b"hello");
-        let o = s.open(&d).expect("open");
+        let o = s.open(&d, 40).expect("open");
         assert_eq!(o.direction, Direction::ToClient);
         assert_eq!(o.seq, 42);
         assert_eq!(o.plaintext, b"hello");
 
         let mut bad = d.clone();
         bad[HEADER_LEN] ^= 1;
-        assert!(s.open(&bad).is_err());
+        assert!(s.open(&bad, 40).is_err());
         let mut bad = d;
         bad[0] ^= 0x80; // flip direction: nonce changes, must not authenticate
-        assert!(s.open(&bad).is_err());
-        assert!(s.open(&[0; 5]).is_err());
+        assert!(s.open(&bad, 40).is_err());
+        assert!(s.open(&[0; 5], 0).is_err());
+        // Far from the expected number, the reconstruction is wrong and the
+        // packet does not authenticate (it is not ours to use).
+        let d = s.seal(Direction::ToServer, 5, b"x");
+        assert!(s.open(&d, 5 + (1 << 31)).is_err());
+        // Across the 31-bit wrap.
+        let big = (1u64 << 31) + 3;
+        let d = s.seal(Direction::ToServer, big, b"y");
+        assert_eq!(s.open(&d, (1 << 31) - 10).expect("open").seq, big);
+        let d = s.seal(Direction::ToServer, (1 << 31) - 2, b"z");
+        assert_eq!(s.open(&d, big).expect("open").seq, (1 << 31) - 2);
     }
 }

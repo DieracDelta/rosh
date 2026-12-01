@@ -18,7 +18,9 @@
 
 use crate::wire::{Reader, WireError, WireResult, Writer};
 
-pub const PROTOCOL_VERSION: u8 = 1;
+/// Wire protocol version (4 bits). 2: truncated sequence numbers, delta
+/// state numbers, no chaff.
+pub const PROTOCOL_VERSION: u8 = 2;
 /// Hard cap on fragments per instruction; bounds receiver memory.
 pub const MAX_FRAGMENTS: u64 = 8192;
 /// Hard cap on decompressed instruction size (zip-bomb guard).
@@ -39,53 +41,50 @@ pub struct Instruction {
 }
 
 impl Instruction {
+    /// Wire form: one byte (protocol version << 4 | compression), the old
+    /// state number, then the new and throwaway numbers as differences from
+    /// it (usually one byte each), then the diff, compressed when that helps.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut w = Writer::with_capacity(self.diff.len() + 32);
-        w.u8(PROTOCOL_VERSION)
-            .varint(self.old_num)
-            .varint(self.new_num)
-            .varint(self.throwaway_num)
-            .raw(&self.diff);
-        let raw = w.finish();
-        let mut out = Vec::with_capacity(raw.len() + 1);
-        if raw.len() >= COMPRESS_THRESHOLD {
-            let compressed = miniz_oxide::deflate::compress_to_vec(&raw, 3);
-            if compressed.len() < raw.len() {
-                out.push(1);
-                out.extend_from_slice(&compressed);
-                return out;
+        let mut w = Writer::with_capacity(self.diff.len() + 16);
+        let mut compressed = None;
+        if self.diff.len() >= COMPRESS_THRESHOLD {
+            let c = miniz_oxide::deflate::compress_to_vec(&self.diff, 3);
+            if c.len() < self.diff.len() {
+                compressed = Some(c);
             }
         }
-        out.push(0);
-        out.extend_from_slice(&raw);
-        out
+        w.u8((PROTOCOL_VERSION << 4) | u8::from(compressed.is_some()))
+            .varint(self.old_num)
+            .varint(self.new_num.wrapping_sub(self.old_num))
+            .varint(self.old_num.wrapping_sub(self.throwaway_num))
+            .raw(compressed.as_deref().unwrap_or(&self.diff));
+        w.finish()
     }
 
     /// # Errors
     /// Fails on malformed, oversized or wrong-version input.
     pub fn decode(buf: &[u8]) -> WireResult<Self> {
-        let (&method, body) = buf.split_first().ok_or(WireError::Truncated)?;
-        let owned;
-        let raw: &[u8] = match method {
-            0 => body,
-            1 => {
-                owned =
-                    miniz_oxide::inflate::decompress_to_vec_with_limit(body, MAX_INSTRUCTION_BYTES)
-                        .map_err(|_| WireError::Invalid("bad compressed instruction"))?;
-                &owned
-            }
-            _ => return Err(WireError::Invalid("unknown compression")),
-        };
-        let mut r = Reader::new(raw);
-        if r.u8()? != PROTOCOL_VERSION {
+        let mut r = Reader::new(buf);
+        let flags = r.u8()?;
+        if flags >> 4 != PROTOCOL_VERSION {
             return Err(WireError::Invalid("protocol version mismatch"));
         }
+        let old_num = r.varint()?;
+        let new_num = old_num.wrapping_add(r.varint()?);
+        let throwaway_num = old_num.wrapping_sub(r.varint()?);
+        let body = r.rest();
+        let diff = match flags & 0x0f {
+            0 => body.to_vec(),
+            1 => miniz_oxide::inflate::decompress_to_vec_with_limit(body, MAX_INSTRUCTION_BYTES)
+                .map_err(|_| WireError::Invalid("bad compressed instruction"))?,
+            _ => return Err(WireError::Invalid("unknown compression")),
+        };
         Ok(Self {
-            old_num: r.varint()?,
-            new_num: r.varint()?,
-            throwaway_num: r.varint()?,
-            diff: r.rest().to_vec(),
+            old_num,
+            new_num,
+            throwaway_num,
+            diff,
         })
     }
 }
@@ -100,10 +99,11 @@ pub struct Fragment {
 }
 
 impl Fragment {
+    /// The fragment's data runs to the end of the packet.
     pub fn write(&self, w: &mut Writer) {
         w.varint(self.id)
             .varint((self.index << 1) | u64::from(self.last))
-            .bytes(&self.data);
+            .raw(&self.data);
     }
 
     /// # Errors
@@ -111,7 +111,7 @@ impl Fragment {
     pub fn read(r: &mut Reader<'_>) -> WireResult<Self> {
         let id = r.varint()?;
         let idx = r.varint()?;
-        let data = r.bytes()?.to_vec();
+        let data = std::mem::replace(r, Reader::new(&[])).rest().to_vec();
         let index = idx >> 1;
         if index >= MAX_FRAGMENTS {
             return Err(WireError::Invalid("too many fragments"));
@@ -125,7 +125,7 @@ impl Fragment {
     }
 
     /// Worst-case header bytes added by [`Fragment::write`].
-    pub const MAX_HEADER: usize = 10 + 3 + 3;
+    pub const MAX_HEADER: usize = 10 + 3;
 }
 
 /// Splits instructions into fragments, reusing the instruction id when the

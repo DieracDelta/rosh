@@ -27,6 +27,8 @@ const TIMEOUT_IF_NO_CLIENT: u64 = 60_000;
 /// Read at most this much pty output per loop iteration, so network input
 /// is never starved by a flood of output.
 const PTY_READ_BUDGET: usize = 256 * 1024;
+/// Output this soon after a keystroke counts as its echo.
+const ECHO_WINDOW: u64 = 100;
 
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
@@ -177,6 +179,10 @@ struct Server<'a> {
     mux: Mux,
     /// A client has connected at least once.
     ever_connected: bool,
+    /// When keystrokes last arrived.
+    last_input: u64,
+    /// Unsent changes beyond a new echo ack (screen, size, channels).
+    urgent: bool,
 }
 
 fn serve(opts: &ServerOptions, socket: &UdpSocket, key: &Key) -> Result<()> {
@@ -202,6 +208,8 @@ fn serve(opts: &ServerOptions, socket: &UdpSocket, key: &Key) -> Result<()> {
         last_remote_time: start,
         mux: Mux::new(Side::Server)?,
         ever_connected: false,
+        last_input: 0,
+        urgent: false,
     };
     let control = match control::Control::bind() {
         Ok(c) => Some(c),
@@ -333,7 +341,20 @@ fn serve(opts: &ServerOptions, socket: &UdpSocket, key: &Key) -> Result<()> {
             break;
         }
 
-        s.send(now);
+        // Echoes and redraws in answer to keystrokes go out after 1 ms;
+        // other output is collected for up to 8 ms (mosh always waits 8). A
+        // change that is only a new echo ack waits up to 20 ms for output to
+        // ride along with, instead of using up the frame and delaying the
+        // next echo by a whole frame interval.
+        let interactive = now.saturating_sub(s.last_input) < ECHO_WINDOW;
+        s.net.set_send_delay(match (s.urgent, interactive) {
+            (true, true) => 1,
+            (true, false) => 8,
+            (false, _) => 20,
+        });
+        if s.send(now) {
+            s.urgent = false;
+        }
     }
 
     if let Some(mut p) = s.pty.take() {
@@ -377,6 +398,7 @@ impl Server<'_> {
                     let bytes = self.terminal.act_user(b);
                     self.to_pty.extend(bytes);
                     had_input = true;
+                    self.last_input = now;
                 }
                 UserEvent::Resize { width, height } => {
                     if *width > 0 && *height > 0 {
@@ -395,6 +417,7 @@ impl Server<'_> {
             }
         }
         if let Some((w, h)) = resized {
+            self.urgent = true;
             self.size = Some((w, h));
             self.terminal.resize(w.into(), h.into());
             if let Some(p) = &self.pty
@@ -474,6 +497,7 @@ impl Server<'_> {
         for ev in evs {
             self.terminal.push_channel(ev);
         }
+        self.urgent = true;
         if !self.net.shutdown_in_progress() {
             self.net.set_current_state(self.terminal.clone());
         }
@@ -509,6 +533,7 @@ impl Server<'_> {
         if changed {
             // Even when ending: the last output travels with the shutdown.
             self.net.set_current_state(self.terminal.clone());
+            self.urgent = true;
         }
         if ended {
             self.net.start_shutdown(now);
@@ -537,11 +562,13 @@ impl Server<'_> {
         }
     }
 
-    fn send(&mut self, now: u64) {
+    /// Returns whether anything was sent.
+    fn send(&mut self, now: u64) -> bool {
         let datagrams = self.net.tick(now);
         let Some(addr) = self.net.connection().remote_addr() else {
-            return;
+            return false;
         };
+        let sent = !datagrams.is_empty();
         for d in datagrams {
             if let Err(e) = self.socket.send_to(&d, addr)
                 && sys::is_msgsize(&e)
@@ -549,5 +576,6 @@ impl Server<'_> {
                 self.net.connection_mut().shrink_datagram_size();
             }
         }
+        sent
     }
 }

@@ -402,7 +402,7 @@ pub fn run(key: &Key, servers: Vec<SocketAddr>, opts: ClientOptions) -> Result<E
         Complete::new(w.into(), h.into()),
         now,
     );
-    net.set_send_delay(1);
+    net.set_send_delay(0);
     net.current_state_mut().push_resize(w, h);
 
     let mut notifications = NotificationEngine::new(now);

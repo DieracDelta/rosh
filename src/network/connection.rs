@@ -192,7 +192,7 @@ impl Connection {
             direction,
             seq,
             plaintext,
-        } = self.session.open(datagram)?;
+        } = self.session.open(datagram, self.expected_receiver_seq)?;
         if direction != self.direction.opposite() {
             return Err(RecvError::WrongDirection);
         }

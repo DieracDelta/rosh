@@ -20,7 +20,6 @@ use std::net::SocketAddr;
 
 use super::connection::{Connection, RecvError};
 use super::fragment::{Assembler, Fragment, Fragmenter, Instruction};
-use crate::crypto::random_bytes;
 use crate::wire::{Reader, WireError, Writer};
 
 pub const SEND_INTERVAL_MIN: u64 = 20;
@@ -32,7 +31,6 @@ pub const ACTIVE_RETRY_TIMEOUT: u64 = 10_000;
 const MAX_SENT_STATES: usize = 32;
 const MAX_RECEIVED_STATES: usize = 1024;
 const SHUTDOWN_NUM: u64 = u64::MAX;
-const CHAFF_MAX: usize = 16;
 
 /// An object that can be synchronized with SSP.
 pub trait SyncState: Clone {
@@ -86,9 +84,6 @@ pub struct Sender<S: SyncState> {
     last_ack_sent: u64,
     /// Heartbeat interval when there is nothing to send.
     ack_interval: u64,
-    /// Chaff only needs an unpredictable *length* (its bytes are encrypted),
-    /// so a seeded xorshift avoids two getrandom calls per packet.
-    chaff_rng: u64,
 }
 
 impl<S: SyncState> Sender<S> {
@@ -117,11 +112,6 @@ impl<S: SyncState> Sender<S> {
             shutdown_start: 0,
             last_ack_sent: 0,
             ack_interval: ACK_INTERVAL,
-            chaff_rng: {
-                let mut seed = [0u8; 8];
-                random_bytes(&mut seed);
-                u64::from_le_bytes(seed) | 1
-            },
         }
     }
 
@@ -374,7 +364,7 @@ impl<S: SyncState> Sender<S> {
         }
         let max_data = conn
             .payload_budget()
-            .saturating_sub(Fragment::MAX_HEADER + 10 + 1 + CHAFF_MAX);
+            .saturating_sub(Fragment::MAX_HEADER + 10);
         let frags = self.fragmenter.fragment(&inst, max_data);
 
         if frags.len() > 1 && new_num != SHUTDOWN_NUM {
@@ -400,13 +390,6 @@ impl<S: SyncState> Sender<S> {
             let mut w = Writer::with_capacity(f.data.len() + 32);
             w.varint(self.ack_num);
             f.write(&mut w);
-            // Chaff: random-length padding so packet sizes leak less about
-            // what was typed.
-            self.chaff_rng ^= self.chaff_rng << 13;
-            self.chaff_rng ^= self.chaff_rng >> 7;
-            self.chaff_rng ^= self.chaff_rng << 17;
-            let n = (self.chaff_rng % (CHAFF_MAX as u64 + 1)) as usize;
-            w.raw(&[0u8; CHAFF_MAX][..n]);
             out.push(conn.seal(&w.finish(), now));
         }
         self.last_ack_sent = self.ack_num;

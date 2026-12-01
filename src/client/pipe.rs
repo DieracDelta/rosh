@@ -41,7 +41,7 @@ pub fn run(
         conn.set_datagram_size(sz);
     }
     let mut net = Transport::new(conn, UserStream::new(), Complete::new(1, 1), now);
-    net.set_send_delay(1);
+    net.set_send_delay(0);
 
     let mut mux = Mux::new(Side::Client)?;
     for f in &opts.local_forwards {
