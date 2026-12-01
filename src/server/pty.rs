@@ -90,9 +90,10 @@ pub fn spawn(cmd: &SessionCommand, width: u16, height: u16) -> io::Result<Pty> {
     for (k, v) in &cmd.env {
         command.env(k, v);
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        command.current_dir(home);
-    }
+    match std::env::var_os("HOME") {
+        Some(home) if std::path::Path::new(&home).is_dir() => command.current_dir(home),
+        _ => command.current_dir("/"),
+    };
     // SAFETY: the closure runs in the forked child before exec and only
     // makes async-signal-safe system calls (setsid, ioctl).
     #[allow(unsafe_code)]

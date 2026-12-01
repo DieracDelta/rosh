@@ -347,6 +347,8 @@ impl Server<'_> {
                 Err(e) => {
                     let msg = format!("rosh-server: cannot start session: {e}\r\n");
                     self.terminal.act_host(msg.as_bytes());
+                    // The final state travels with the shutdown request.
+                    self.net.set_current_state(self.terminal.clone());
                     self.net.start_shutdown(now);
                 }
             }
@@ -361,10 +363,11 @@ impl Server<'_> {
         let mut buf = vec![0u8; 64 * 1024];
         let mut total = 0;
         let mut changed = false;
+        let mut ended = false;
         while total < PTY_READ_BUDGET {
             match rustix::io::read(&p.master, &mut buf).map_err(io::Error::from) {
                 Ok(0) => {
-                    self.net.start_shutdown(now);
+                    ended = true;
                     break;
                 }
                 Ok(n) => {
@@ -377,13 +380,17 @@ impl Server<'_> {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => {
                     // EIO: the session has exited.
-                    self.net.start_shutdown(now);
+                    ended = true;
                     break;
                 }
             }
         }
-        if changed && !self.net.shutdown_in_progress() {
+        if changed {
+            // Even when ending: the last output travels with the shutdown.
             self.net.set_current_state(self.terminal.clone());
+        }
+        if ended {
+            self.net.start_shutdown(now);
         }
     }
 
