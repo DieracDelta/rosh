@@ -278,9 +278,25 @@ fn resolve_all(host: &str, port: u16, family: Option<Family>) -> Vec<SocketAddr>
     addrs
 }
 
+/// The remote host has no rosh-server: ssh ran the command and the remote
+/// shell answered "command not found" (status 127). Callers can fall back
+/// to something else for this host; `rosh` exits with
+/// [`ServerMissing::EXIT_CODE`].
+#[derive(Debug, thiserror::Error)]
+#[error("rosh-server is not installed on {host} (or not on its PATH; see --server)")]
+pub struct ServerMissing {
+    pub host: String,
+}
+
+impl ServerMissing {
+    /// `rosh`'s exit status for this (the shell's "command not found").
+    pub const EXIT_CODE: u8 = 127;
+}
+
 /// Start the server over ssh and return where and how to connect.
 ///
 /// # Errors
+/// [`ServerMissing`] when the remote host has no rosh-server.
 /// Fails if ssh fails, the server does not start, or the address cannot be
 /// determined.
 pub fn start(o: &BootstrapOptions) -> Result<Connect> {
@@ -325,15 +341,24 @@ pub fn start(o: &BootstrapOptions) -> Result<Connect> {
         }
         eprintln!("{line}");
     }
-    // Do not wait for ssh: reap it in the background.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
     let Some((port, key, hint)) = found else {
+        // ssh closed its output without the startup line: it has exited
+        // (or is about to). 127 is the remote shell's "command not found";
+        // ssh itself fails with 255.
+        if child.wait().ok().and_then(|s| s.code()) == Some(127) {
+            return Err(ServerMissing {
+                host: o.host.clone(),
+            }
+            .into());
+        }
         bail!(
             "did not find rosh-server startup message (is rosh-server installed on the remote host?)"
         );
     };
+    // Do not wait for ssh: reap it in the background.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 
     let config = ssh_g(o);
     let ssh_forwards = config

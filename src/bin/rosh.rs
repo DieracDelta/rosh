@@ -194,6 +194,9 @@ fn main() -> ExitCode {
             }
             Err(e) => {
                 eprintln!("rosh: {e:#}");
+                if e.downcast_ref::<bootstrap::ServerMissing>().is_some() {
+                    return ExitCode::from(bootstrap::ServerMissing::EXIT_CODE);
+                }
                 return ExitCode::FAILURE;
             }
         }

@@ -768,3 +768,46 @@ fn unix_socket_remote_forward() {
     t.quit();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_host_without_rosh_server_exits_127_and_unreachable_does_not() {
+    // Callers (rmux-deck) fall back to SSH for a host without rosh-server,
+    // but must not mistake an unreachable host for one.
+    let dir = std::env::temp_dir().join(format!("rosh-missing-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let ssh = fake_ssh(&dir, "");
+    let run = |ssh: &str| {
+        Command::new(env!("CARGO_BIN_EXE_rosh"))
+            .args([
+                "--pipe",
+                "--ssh",
+                ssh,
+                "--server",
+                "no-such-rosh-server-here",
+            ])
+            .args(["somehost", "--", "true"])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run rosh")
+    };
+    let out = run(&ssh);
+    assert_eq!(
+        out.status.code(),
+        Some(127),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("rosh-server is not installed on somehost")
+    );
+    // ssh itself failing (exit 255, like an unreachable host): not 127.
+    let down = dir.join("downssh");
+    std::fs::write(&down, "#!/bin/sh\nexit 255\n").expect("write");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&down, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let out = run(&down.to_string_lossy());
+    assert_eq!(out.status.code(), Some(1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
