@@ -304,7 +304,10 @@ pub fn start(o: &BootstrapOptions) -> Result<Connect> {
         .arg(&o.host)
         .arg("--")
         .arg(remote_command(o))
-        .stdin(Stdio::inherit())
+        // Like `ssh -n`: ssh would forward our stdin to the remote command,
+        // swallowing keystrokes typed meanwhile, or a pipe's whole input in
+        // `--pipe` mode. Prompts use /dev/tty.
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()

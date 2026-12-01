@@ -513,7 +513,10 @@ shift
 if [ "$G" = 1 ]; then printf 'hostname 127.0.0.1\n{extra_config}'; exit 0; fi
 [ "$1" = "--" ] && shift
 export SSH_CONNECTION="127.0.0.1 5555 127.0.0.1 22"
-exec /bin/sh -c "$*"
+# Like ssh, forward (here: consume) whatever stdin it is given while it
+# runs. (A background job's stdin would be /dev/null without <&0.)
+timeout 1 cat >/dev/null <&0 &
+exec /bin/sh -c "$*" </dev/null
 "#
     );
     std::fs::write(&path, script).expect("write fakessh");
