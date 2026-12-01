@@ -82,6 +82,9 @@ pub struct Sender<S: SyncState> {
     shutdown_start: u64,
     /// Last ack number we put on the wire.
     last_ack_sent: u64,
+    /// Chaff only needs an unpredictable *length* (its bytes are encrypted),
+    /// so a seeded xorshift avoids two getrandom calls per packet.
+    chaff_rng: u64,
 }
 
 impl<S: SyncState> Sender<S> {
@@ -109,6 +112,11 @@ impl<S: SyncState> Sender<S> {
             shutdown_tries: 0,
             shutdown_start: 0,
             last_ack_sent: 0,
+            chaff_rng: {
+                let mut seed = [0u8; 8];
+                random_bytes(&mut seed);
+                u64::from_le_bytes(seed) | 1
+            },
         }
     }
 
@@ -359,11 +367,11 @@ impl<S: SyncState> Sender<S> {
             f.write(&mut w);
             // Chaff: random-length padding so packet sizes leak less about
             // what was typed.
-            let mut chaff = [0u8; CHAFF_MAX];
-            random_bytes(&mut chaff[..1]);
-            let n = usize::from(chaff[0]) % (CHAFF_MAX + 1);
-            random_bytes(&mut chaff[..n]);
-            w.raw(&chaff[..n]);
+            self.chaff_rng ^= self.chaff_rng << 13;
+            self.chaff_rng ^= self.chaff_rng >> 7;
+            self.chaff_rng ^= self.chaff_rng << 17;
+            let n = (self.chaff_rng % (CHAFF_MAX as u64 + 1)) as usize;
+            w.raw(&[0u8; CHAFF_MAX][..n]);
             out.push(conn.seal(&w.finish(), now));
         }
         self.last_ack_sent = self.ack_num;

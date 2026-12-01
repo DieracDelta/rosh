@@ -817,8 +817,10 @@ impl NotificationEngine {
 
     #[must_use]
     pub fn wait_time(&self, now: u64) -> Option<u64> {
-        let mut next = (self.message_expiration != u64::MAX)
-            .then(|| self.message_expiration.saturating_sub(now));
+        // Only a pending expiry is a reason to wake up (an expired one
+        // would otherwise make the loop spin).
+        let mut next = (!self.message.is_empty() && self.message_expiration != u64::MAX)
+            .then(|| self.message_expiration.saturating_sub(now).max(1));
         if self.need_countup(now) {
             // After a minute disconnected, update less often to save power.
             let interval = if now.saturating_sub(self.last_word_from_server) > 60_000 {
@@ -971,6 +973,15 @@ mod tests {
         let mut out = server.clone();
         p.apply(&mut out);
         assert_eq!(out.row(0).text(), "$ lsQ");
+    }
+
+    #[test]
+    fn expired_message_does_not_spin() {
+        let mut n = NotificationEngine::new(0);
+        n.set_notification("hi", false, true, 0);
+        assert_eq!(n.wait_time(10), Some(990));
+        n.adjust_message(2000);
+        assert_eq!(n.wait_time(2000), None);
     }
 
     #[test]
