@@ -1,0 +1,145 @@
+//! Runs the real `rosh` client in a pseudo-terminal against a real
+//! `rosh-server`, and replays everything the client writes into an emulator
+//! that records its scrollback, to check what a user would see.
+
+use std::io::Read;
+use std::os::fd::OwnedFd;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rosh::terminal::emulator::Parser;
+use rosh::terminal::framebuffer::Framebuffer;
+use rustix::fs::{Mode, OFlags};
+use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+use rustix::termios::{Winsize, tcsetwinsize};
+
+struct Term {
+    master: OwnedFd,
+    output: Arc<Mutex<Vec<u8>>>,
+    child: std::process::Child,
+}
+
+fn start_client(extra: &[&str], cmd: &[&str]) -> Term {
+    let out = Command::new(env!("CARGO_BIN_EXE_rosh-server"))
+        .args(["new", "--"])
+        .args(cmd)
+        .output()
+        .expect("server");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout.lines().find(|l| l.starts_with("ROSH CONNECT")).expect("connect line");
+    let mut it = line.split_whitespace().skip(2);
+    let port = it.next().expect("port").to_string();
+    let key = it.next().expect("key").to_string();
+
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("openpt");
+    grantpt(&master).expect("grantpt");
+    unlockpt(&master).expect("unlockpt");
+    let name = ptsname(&master, Vec::new()).expect("ptsname");
+    let slave = rustix::fs::open(name.as_c_str(), OFlags::RDWR | OFlags::NOCTTY, Mode::empty()).expect("slave");
+    tcsetwinsize(
+        &slave,
+        Winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .expect("winsize");
+    let child = Command::new(env!("CARGO_BIN_EXE_rosh"))
+        .args(extra)
+        .arg("--connect")
+        .arg(format!("127.0.0.1:{port}"))
+        .env("ROSH_KEY", key)
+        .env("TERM", "xterm-256color")
+        .stdin(Stdio::from(slave.try_clone().expect("dup")))
+        .stdout(Stdio::from(slave.try_clone().expect("dup")))
+        .stderr(Stdio::from(slave))
+        .spawn()
+        .expect("client");
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let reader = std::fs::File::from(master.try_clone().expect("dup"));
+    let sink = output.clone();
+    std::thread::spawn(move || {
+        let mut reader = reader;
+        let mut buf = [0u8; 65536];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            if let Ok(mut o) = sink.lock() {
+                o.extend_from_slice(&buf[..n]);
+            }
+        }
+    });
+    Term { master, output, child }
+}
+
+impl Term {
+    fn send(&self, s: &str) {
+        rustix::io::write(&self.master, s.as_bytes()).expect("write");
+    }
+
+    /// Replay the output so far into a fresh 80x24 terminal.
+    fn replay(&self) -> (Framebuffer, Vec<String>) {
+        let mut fb = Framebuffer::new(80, 24);
+        fb.set_record_scrollback(true);
+        let mut sink = Vec::new();
+        let bytes = self.output.lock().map(|o| o.clone()).unwrap_or_default();
+        Parser::default().feed(&mut fb, &mut sink, &bytes);
+        let history = fb.take_scrolled_off().iter().map(|r| r.text()).collect();
+        (fb, history)
+    }
+
+    fn wait_screen(&self, what: &str, secs: u64) -> (Framebuffer, Vec<String>) {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            let (fb, h) = self.replay();
+            if fb.text().contains(what) {
+                return (fb, h);
+            }
+            assert!(Instant::now() < deadline, "timeout waiting for {what:?}:\n{}", fb.text());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn quit(mut self) {
+        self.send("\x1e.");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(Some(st)) = self.child.try_wait() {
+                assert!(st.success(), "client exit status {st}");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+        panic!("client did not exit");
+    }
+}
+
+#[test]
+fn output_lands_in_local_scrollback_in_order() {
+    let t = start_client(&[], &["/bin/sh", "-i"]);
+    t.wait_screen("$", 10);
+    t.send("seq 1 100; echo DONE-$((1+1))\r");
+    let (fb, history) = t.wait_screen("DONE-2", 10);
+    // Everything the user could scroll through, top to bottom.
+    let mut all: Vec<String> = history.clone();
+    all.extend(fb.text().lines().map(str::to_string));
+    let numbers: Vec<u32> = all.iter().filter_map(|l| l.trim().parse().ok()).collect();
+    assert_eq!(numbers, (1..=100).collect::<Vec<_>>(), "scrollback:\n{}", all.join("\n"));
+    t.quit();
+}
+
+#[test]
+fn no_scrollback_mode_uses_alternate_screen() {
+    let t = start_client(&["--no-scrollback"], &["/bin/sh", "-i"]);
+    t.wait_screen("$", 10);
+    t.send("echo hello-alt\r");
+    t.wait_screen("hello-alt", 10);
+    let bytes = t.output.lock().map(|o| o.clone()).unwrap_or_default();
+    assert!(String::from_utf8_lossy(&bytes).contains("\x1b[?1049h"));
+    t.quit();
+}

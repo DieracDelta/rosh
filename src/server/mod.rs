@@ -38,6 +38,8 @@ pub struct ServerOptions {
     pub network_timeout: Option<u64>,
     /// On SIGUSR1, exit if the client has been silent this long.
     pub signal_timeout: Option<u64>,
+    /// Scrollback lines kept for the client (0 disables).
+    pub scrollback: usize,
 }
 
 fn is_utf8_locale_value(v: &str) -> bool {
@@ -167,7 +169,8 @@ fn serve(opts: &ServerOptions, socket: &UdpSocket, key: &Key) -> Result<()> {
     use signal_hook::consts::{SIGINT, SIGTERM, SIGUSR1};
     let signals = sys::Signals::new(&[SIGTERM, SIGINT, SIGUSR1])?;
     let start = sys::now_ms();
-    let terminal = Complete::new(80, 24);
+    let mut terminal = Complete::new(80, 24);
+    terminal.set_scrollback(opts.scrollback);
     let mut s = Server {
         opts,
         socket,

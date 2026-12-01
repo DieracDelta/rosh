@@ -37,6 +37,9 @@ struct NewArgs {
     /// Accepted for mosh compatibility.
     #[arg(short = 's', hide = true)]
     s: bool,
+    /// Scrollback lines to keep for the client (0 disables).
+    #[arg(long, default_value_t = 500)]
+    scrollback: usize,
     /// Do not detach (debugging): stay in the foreground, log to stderr.
     #[arg(long)]
     foreground: bool,
@@ -94,6 +97,7 @@ fn main() -> ExitCode {
         command: (!args.command.is_empty()).then(|| args.command.clone()),
         network_timeout: env_secs("ROSH_SERVER_NETWORK_TMOUT"),
         signal_timeout: env_secs("ROSH_SERVER_SIGNAL_TMOUT"),
+        scrollback: args.scrollback,
     };
     if args.foreground || args.daemon_child {
         return match run_daemon(&opts, args.daemon_child) {

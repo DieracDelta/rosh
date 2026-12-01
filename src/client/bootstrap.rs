@@ -44,6 +44,8 @@ pub struct BootstrapOptions {
     /// Connect to this address instead of resolving.
     pub addr: Option<IpAddr>,
     pub family: Option<Family>,
+    /// Ask the server to keep scrollback for us.
+    pub scrollback: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -91,6 +93,10 @@ fn remote_command(o: &BootstrapOptions) -> String {
     if let Some(p) = &o.port {
         words.push("-p".into());
         words.push(p.clone());
+    }
+    if !o.scrollback {
+        words.push("--scrollback".into());
+        words.push("0".into());
     }
     if !o.command.is_empty() {
         words.push("--".into());

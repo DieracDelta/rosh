@@ -52,6 +52,10 @@ struct Cli {
     /// Maximum UDP datagram size in bytes (for VPNs with small MTUs).
     #[arg(long, env = "ROSH_DATAGRAM_SIZE")]
     datagram_size: Option<usize>,
+    /// Use the alternate screen like mosh instead of feeding remote output
+    /// into the local terminal's scrollback.
+    #[arg(long, env = "ROSH_NO_SCROLLBACK")]
+    no_scrollback: bool,
     /// Connect directly to a running server (key in $ROSH_KEY).
     #[arg(long, value_name = "IP:PORT", conflicts_with = "host")]
     connect: Option<SocketAddr>,
@@ -72,6 +76,7 @@ fn main() -> ExitCode {
         predict_overwrite: cli.predict_overwrite,
         escape_key,
         datagram_size: cli.datagram_size,
+        scrollback: !cli.no_scrollback,
     };
 
     let (key, addr) = if let Some(addr) = cli.connect {
@@ -94,6 +99,7 @@ fn main() -> ExitCode {
             remote_ip: cli.remote_ip,
             addr: cli.addr,
             family: cli.family,
+            scrollback: !cli.no_scrollback,
         };
         match bootstrap::start(&b) {
             Ok(c) => (c.key, c.addr),

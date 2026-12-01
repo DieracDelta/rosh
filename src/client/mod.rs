@@ -34,6 +34,9 @@ pub struct ClientOptions {
     pub escape_key: Option<u8>,
     /// Datagram size override (for paths with small MTUs).
     pub datagram_size: Option<usize>,
+    /// Feed lines scrolled off the remote screen into the local terminal's
+    /// scrollback (instead of using the alternate screen like mosh).
+    pub scrollback: bool,
 }
 
 impl Default for ClientOptions {
@@ -43,6 +46,7 @@ impl Default for ClientOptions {
             predict_overwrite: false,
             escape_key: Some(0x1e),
             datagram_size: None,
+            scrollback: true,
         }
     }
 }
@@ -185,8 +189,15 @@ fn write_out(s: &str) -> io::Result<()> {
     out.flush()
 }
 
-const ENTER: &str = "\x1b[?1049h\x1b[?1h";
-const LEAVE: &str = "\x1b[?1049l";
+/// Terminal setup. The client keeps the local terminal in application
+/// cursor-key mode; the server translates for the application.
+fn enter_seq(scrollback: bool) -> &'static str {
+    if scrollback { "\x1b[?1h" } else { "\x1b[?1049h\x1b[?1h" }
+}
+
+fn leave_seq(scrollback: bool) -> &'static str {
+    if scrollback { "" } else { "\x1b[?1049l" }
+}
 
 struct Client {
     opts: ClientOptions,
@@ -198,6 +209,10 @@ struct Client {
     predictions: PredictionEngine,
     notifications: NotificationEngine,
     repaint: bool,
+    /// Rows of the local terminal (may briefly differ from the frame).
+    term_rows: u16,
+    /// Absolute index of the next scrollback line to write locally.
+    injected_end: u64,
     quit_sequence_started: bool,
     connecting_shown: bool,
     start: u64,
@@ -241,12 +256,21 @@ pub fn run(key: &Key, server: SocketAddr, opts: ClientOptions) -> Result<bool> {
         predictions,
         notifications,
         repaint: false,
+        term_rows: h,
+        injected_end: 0,
         quit_sequence_started: false,
         connecting_shown: false,
         start: now,
     };
     let init = c.display.new_frame(false, &c.local, &c.local);
-    write_out(&format!("{ENTER}{init}"))?;
+    // In scrollback mode, first scroll what is on screen into the local
+    // scrollback rather than erasing it.
+    let keep = if c.opts.scrollback {
+        format!("\x1b[{h};1H{}", "\n".repeat(h.into()))
+    } else {
+        String::new()
+    };
+    write_out(&format!("{}{keep}{init}", enter_seq(c.opts.scrollback)))?;
 
     let mut clean = false;
     let stdin = io::stdin();
@@ -294,7 +318,7 @@ pub fn run(key: &Key, server: SocketAddr, opts: ClientOptions) -> Result<bool> {
         }
         if signals.take(SIGCONT) {
             raw.reenter();
-            write_out(ENTER)?;
+            write_out(enter_seq(c.opts.scrollback))?;
             c.repaint = true;
         }
         if signals.take(SIGTERM) || signals.take(SIGINT) || signals.take(SIGHUP) {
@@ -343,7 +367,7 @@ pub fn run(key: &Key, server: SocketAddr, opts: ClientOptions) -> Result<bool> {
     c.notifications.server_heard(now);
     c.notifications.server_acked(now);
     let _ = c.output_frame(now);
-    let _ = write_out(&format!("{}{LEAVE}", Display::close()));
+    let _ = write_out(&format!("{}{}", Display::close(), leave_seq(c.opts.scrollback)));
     raw.restore();
     if c.still_connecting() {
         eprintln!(
@@ -364,7 +388,39 @@ impl Client {
         self.net.remote_state_num() == 0
     }
 
+    /// Write scrollback lines that arrived since last time into the local
+    /// terminal's own scrollback: each line is drawn on the top row, which
+    /// is then scrolled off with a line feed at the bottom. The screen is
+    /// repainted afterwards.
+    fn inject_scrollback(&mut self) -> io::Result<()> {
+        let state = &self.net.latest_remote().state;
+        if !self.opts.scrollback || state.history_end() <= self.injected_end {
+            return Ok(());
+        }
+        let (first, lines) = state.history_since(self.injected_end);
+        let rows = self.term_rows.max(1);
+        let mut out = String::from("\x1b[r\x1b[0m\x1b[?7l\x1b[?25l");
+        let mut push = |line: &str| {
+            out.push_str("\x1b[H\x1b[2K");
+            out.push_str(line);
+            out.push_str("\x1b[0m\x1b[");
+            out.push_str(&rows.to_string());
+            out.push_str(";1H\n");
+        };
+        if first > self.injected_end {
+            push(&format!("\x1b[7m[rosh: {} lines not shown]", first - self.injected_end));
+        }
+        for l in &lines {
+            push(l);
+        }
+        out.push_str("\x1b[?7h");
+        self.injected_end = state.history_end();
+        self.repaint = true;
+        write_out(&out)
+    }
+
     fn output_frame(&mut self, now: u64) -> io::Result<()> {
+        self.inject_scrollback()?;
         let mut frame = self.net.latest_remote().state.fb().clone();
         self.predictions.cull(&frame, now);
         self.predictions.apply(&mut frame);
@@ -466,19 +522,20 @@ impl Client {
     }
 
     fn suspend(&mut self, raw: &RawMode) -> io::Result<()> {
-        write_out(&format!("{}{LEAVE}", Display::close()))?;
+        write_out(&format!("{}{}", Display::close(), leave_seq(self.opts.scrollback)))?;
         raw.restore();
         write_out("\n\x1b[37;44m[rosh is suspended.]\x1b[m\n")?;
         let _ = rustix::process::kill_current_process_group(rustix::process::Signal::STOP);
         // Resumed.
         raw.reenter();
-        write_out(ENTER)?;
+        write_out(enter_seq(self.opts.scrollback))?;
         self.repaint = true;
         Ok(())
     }
 
     fn resize(&mut self) {
         let (w, h) = window_size();
+        self.term_rows = h;
         if !self.net.shutdown_in_progress() {
             self.net.current_state_mut().push_resize(w, h);
         }

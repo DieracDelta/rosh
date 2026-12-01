@@ -101,7 +101,10 @@ impl Display {
         }
 
         if !initialized || f.width() != last.width() || f.height() != last.height() {
-            frame.out.push_str("\x1b[r\x1b[0m\x1b[H\x1b[2J");
+            // ED 0 from home rather than ED 2: some terminals copy the
+            // screen into their scrollback on ED 2, which would pollute
+            // the scrollback that rosh maintains.
+            frame.out.push_str("\x1b[r\x1b[0m\x1b[H\x1b[J");
             initialized = false;
             frame.cursor_x = 0;
             frame.cursor_y = 0;
@@ -375,6 +378,33 @@ impl Display {
     fn can_use_erase(&self, frame: &FrameState) -> bool {
         self.has_bce || (frame.current_rendition == Renditions::default() && frame.current_hyperlink.is_none())
     }
+}
+
+/// Render a row as a self-contained line of text with SGR attributes
+/// (used for scrollback lines). Trailing blanks are dropped.
+#[must_use]
+pub fn render_line(row: &Row) -> String {
+    let end = row
+        .cells
+        .iter()
+        .rposition(|c| !c.is_blank() || c.renditions.bg != Color::Default)
+        .map_or(0, |i| i + 1);
+    let mut out = String::new();
+    let mut current = Renditions::default();
+    let mut x = 0;
+    while x < end {
+        let cell = &row.cells[x];
+        if cell.renditions != current {
+            cell.renditions.write_sgr(&mut out);
+            current = cell.renditions;
+        }
+        cell.write_grapheme(&mut out);
+        x += cell.width();
+    }
+    if current != Renditions::default() {
+        out.push_str("\x1b[0m");
+    }
+    out
 }
 
 struct FrameState {

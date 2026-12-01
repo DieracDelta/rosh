@@ -3,8 +3,9 @@
 //! processed long enough ago that its echo should be on screen).
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
-use super::display::Display;
+use super::display::{Display, render_line};
 use super::emulator::{Parser, UserInput};
 use super::framebuffer::Framebuffer;
 use crate::network::transport::SyncState;
@@ -16,6 +17,12 @@ pub const ECHO_TIMEOUT: u64 = 50;
 const TAG_BYTES: u8 = 0;
 const TAG_RESIZE: u8 = 1;
 const TAG_ECHO_ACK: u8 = 2;
+const TAG_HISTORY: u8 = 3;
+
+/// Scrollback bytes sent per update at most, so that `cat hugefile` cannot
+/// flood a slow link; older lines are reported to the user as skipped. The
+/// line count is bounded by the server's retention (`--scrollback`).
+const HISTORY_BYTES_PER_DIFF: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub struct Complete {
@@ -27,6 +34,11 @@ pub struct Complete {
     parser: Option<Parser>,
     user_input: UserInput,
     input_history: VecDeque<(u64, u64)>,
+    /// Lines that scrolled off the top of the primary screen, rendered,
+    /// with `history_end` the absolute index one past the newest.
+    history: VecDeque<Arc<str>>,
+    history_end: u64,
+    history_cap: usize,
 }
 
 impl Clone for Complete {
@@ -38,6 +50,9 @@ impl Clone for Complete {
             parser: None,
             user_input: self.user_input.clone(),
             input_history: self.input_history.clone(),
+            history: self.history.clone(),
+            history_end: self.history_end,
+            history_cap: self.history_cap,
         }
     }
 }
@@ -52,6 +67,69 @@ impl Complete {
             parser: None,
             user_input: UserInput::default(),
             input_history: VecDeque::new(),
+            history: VecDeque::new(),
+            history_end: 0,
+            history_cap: 0,
+        }
+    }
+
+    /// Keep up to `lines` of scrollback (server side; 0 disables).
+    pub fn set_scrollback(&mut self, lines: usize) {
+        self.history_cap = lines;
+        self.fb.set_record_scrollback(lines > 0);
+    }
+
+    /// Absolute index one past the newest scrollback line.
+    #[must_use]
+    pub const fn history_end(&self) -> u64 {
+        self.history_end
+    }
+
+    /// Scrollback lines with absolute index `>= from` that are still held,
+    /// and the index of the first one returned.
+    #[must_use]
+    pub fn history_since(&self, from: u64) -> (u64, Vec<Arc<str>>) {
+        let start = self.history_end - self.history.len() as u64;
+        let first = from.max(start);
+        let skip = usize::try_from(first - start).unwrap_or(usize::MAX);
+        (first, self.history.iter().skip(skip).cloned().collect())
+    }
+
+    fn collect_scrollback(&mut self) {
+        let rows = self.fb.take_scrolled_off();
+        if self.history_cap == 0 || rows.is_empty() {
+            return;
+        }
+        self.history_end += rows.len() as u64;
+        for r in rows {
+            self.history.push_back(render_line(&r).into());
+        }
+        self.trim_history();
+    }
+
+    fn push_history(&mut self, start: u64, lines: Vec<Arc<str>>) {
+        let held_start = self.history_end - self.history.len() as u64;
+        if start > self.history_end {
+            // Lines were skipped: start over from here.
+            self.history.clear();
+            self.history_end = start;
+        } else if start < held_start {
+            return;
+        }
+        let new_end = start + lines.len() as u64;
+        if new_end <= self.history_end {
+            return;
+        }
+        let skip = usize::try_from(self.history_end - start).unwrap_or(usize::MAX);
+        self.history.extend(lines.into_iter().skip(skip));
+        self.history_end = new_end;
+        self.trim_history();
+    }
+
+    fn trim_history(&mut self) {
+        let cap = self.history_cap.max(1);
+        while self.history.len() > cap {
+            self.history.pop_front();
         }
     }
 
@@ -78,6 +156,7 @@ impl Complete {
         self.parser
             .get_or_insert_with(Parser::default)
             .feed(&mut self.fb, &mut to_host, bytes);
+        self.collect_scrollback();
         to_host
     }
 
@@ -92,6 +171,7 @@ impl Complete {
     pub fn resize(&mut self, width: usize, height: usize) {
         self.generation += 1;
         self.fb.resize(width, height);
+        self.collect_scrollback();
     }
 
     pub fn register_input_frame(&mut self, n: u64, now: u64) {
@@ -135,6 +215,24 @@ impl SyncState for Complete {
         if existing.echo_ack != self.echo_ack {
             w.u8(TAG_ECHO_ACK).varint(self.echo_ack);
         }
+        if self.history_end > existing.history_end {
+            let (mut first, mut lines) = self.history_since(existing.history_end);
+            let mut bytes = 0;
+            let keep = lines
+                .iter()
+                .rev()
+                .take_while(|l| {
+                    bytes += l.len() + 2;
+                    bytes <= HISTORY_BYTES_PER_DIFF
+                })
+                .count();
+            first += (lines.len() - keep) as u64;
+            lines.drain(..lines.len() - keep);
+            w.u8(TAG_HISTORY).varint(first).varint(lines.len() as u64);
+            for l in &lines {
+                w.bytes(l.as_bytes());
+            }
+        }
         if existing.generation != self.generation && existing.fb != self.fb {
             if existing.fb.width() != self.fb.width() || existing.fb.height() != self.fb.height() {
                 w.u8(TAG_RESIZE)
@@ -168,6 +266,18 @@ impl SyncState for Complete {
                     let n = r.varint()?;
                     self.echo_ack = self.echo_ack.max(n);
                 }
+                TAG_HISTORY => {
+                    let first = r.varint()?;
+                    let n = r.varint()?;
+                    let mut lines = Vec::new();
+                    for _ in 0..n {
+                        lines.push(Arc::from(String::from_utf8_lossy(r.bytes()?).as_ref()));
+                    }
+                    if self.history_cap == 0 {
+                        self.history_cap = 4096;
+                    }
+                    self.push_history(first, lines);
+                }
                 _ => return Err(WireError::Invalid("unknown host instruction")),
             }
         }
@@ -175,7 +285,8 @@ impl SyncState for Complete {
     }
 
     fn same_as(&self, other: &Self) -> bool {
-        self.generation == other.generation || (self.echo_ack == other.echo_ack && self.fb == other.fb)
+        self.generation == other.generation
+            || (self.echo_ack == other.echo_ack && self.history_end == other.history_end && self.fb == other.fb)
     }
 }
 
@@ -196,6 +307,23 @@ mod tests {
         assert_eq!(client.fb().text(), server.fb().text());
         assert_eq!(client.echo_ack(), 3);
         assert!(server.diff_from(&server.clone()).is_empty());
+
+        let old = server.clone();
+        server.set_scrollback(100);
+        let before = server.clone();
+        server.act_host(b"\r\n\x1b[1mbold\x1b[0m\r\n3\r\n4\r\n5\r\n6\r\n7");
+        assert_eq!(server.history_end(), 3);
+        let d = server.diff_from(&before);
+        client.apply_diff(&d).expect("apply");
+        assert_eq!(client.history_end(), 3);
+        let (first, lines) = client.history_since(0);
+        assert_eq!(first, 0);
+        assert_eq!(lines[0].as_ref(), "hello");
+        assert_eq!(lines[2].as_ref(), "\x1b[0;1mbold\x1b[0m");
+        // Re-applying an overlapping diff does not duplicate lines.
+        client.apply_diff(&d).expect("apply");
+        assert_eq!(client.history_since(0).1.len(), 3);
+        let _ = old;
 
         let old = server.clone();
         server.resize(30, 3);
