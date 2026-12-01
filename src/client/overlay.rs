@@ -791,6 +791,12 @@ impl NotificationEngine {
         self.escape_key_string = format!(" [To quit: {name} .]");
     }
 
+    /// Show `msg` for `ms` milliseconds.
+    pub fn show_for(&mut self, msg: &str, ms: u64, now: u64) {
+        self.set_notification(msg, false, false, now);
+        self.message_expiration = now + ms;
+    }
+
     pub fn set_notification(
         &mut self,
         msg: &str,

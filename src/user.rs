@@ -31,7 +31,10 @@ pub enum UserEvent {
     /// The client asks the server to send heartbeats this often (ms).
     Keepalive(u32),
     /// The client's terminal reported color `idx` (0 fg, 1 bg, 2 cursor).
-    Color { idx: u8, value: String },
+    Color {
+        idx: u8,
+        value: String,
+    },
 }
 
 #[derive(Debug, Clone, Default)]

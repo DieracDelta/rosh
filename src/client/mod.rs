@@ -51,6 +51,8 @@ pub struct ClientOptions {
     /// Heartbeat interval while idle, in ms (mosh #449: fewer wakeups on
     /// battery). Equal to the normal 3 s interval to disable.
     pub idle_keepalive: u64,
+    /// How long without keystrokes counts as idle (ms).
+    pub idle_after: u64,
 }
 
 impl Default for ClientOptions {
@@ -65,6 +67,7 @@ impl Default for ClientOptions {
             remote_forwards: Vec::new(),
             agent: false,
             idle_keepalive: 10_000,
+            idle_after: IDLE_AFTER,
         }
     }
 }
@@ -672,11 +675,35 @@ impl Client {
         self.net.rationalize_remote();
     }
 
+    /// One line about the connection (`Ctrl-^ i`, the "lag-o-meter" of
+    /// mosh #565).
+    fn connection_info(&self, now: u64) -> String {
+        let conn = self.net.connection();
+        let heard = conn.last_heard().map_or_else(
+            || "never".to_string(),
+            |t| format!("{:.1}s ago", now.saturating_sub(t) as f64 / 1000.0),
+        );
+        let server = conn
+            .remote_addr()
+            .map_or_else(|| "-".to_string(), |a| a.to_string());
+        let mut s = format!(
+            "{server}  rtt {:.0} ms  rto {} ms  heard {heard}  heartbeat {} s",
+            conn.srtt(),
+            conn.rto(),
+            self.net.ack_interval() / 1000
+        );
+        let n = self.mux.channel_count();
+        if n > 0 {
+            s.push_str(&format!("  {n} forwarded"));
+        }
+        s
+    }
+
     /// Slow heartbeats down while idle, and back up on activity; the server
     /// is told to do the same.
     fn adjust_keepalive(&mut self, now: u64) {
         let normal = crate::network::transport::ACK_INTERVAL;
-        let idle = now.saturating_sub(self.last_input) > IDLE_AFTER && self.mux.is_idle();
+        let idle = now.saturating_sub(self.last_input) > self.opts.idle_after && self.mux.is_idle();
         let want = if idle {
             self.opts.idle_keepalive.max(normal)
         } else {
@@ -716,6 +743,15 @@ impl Client {
         if self.net.shutdown_in_progress() {
             return Ok(true);
         }
+        let (keys, replies) = self.colors.filter(&buf[..n], now);
+        for (idx, value) in replies {
+            self.net.current_state_mut().push_color(idx, value);
+        }
+        if keys.is_empty() {
+            return Ok(true);
+        }
+        let n = keys.len();
+        buf[..n].copy_from_slice(&keys);
         self.predictions
             .set_local_frame_sent(self.net.sent_state_last());
         // Don't predict bulk input (pastes).
@@ -755,6 +791,10 @@ impl Client {
                             self.suspend(raw)?;
                         }
                         b'^' => out.push(esc),
+                        b'i' => {
+                            let info = self.connection_info(now);
+                            self.notifications.show_for(&info, 5000, now);
+                        }
                         _ if b == esc => out.push(esc),
                         _ => {
                             out.push(esc);
@@ -768,7 +808,7 @@ impl Client {
                     let name = key_name(esc);
                     self.notifications.set_notification(
                         &format!(
-                            "Commands: Ctrl-Z suspends, \".\" quits, \"^\" or {name} sends {name}"
+                            "Commands: Ctrl-Z suspends, \".\" quits, \"i\" shows the connection, \"^\" or {name} sends {name}"
                         ),
                         true,
                         false,
@@ -781,6 +821,12 @@ impl Client {
                 self.repaint = true;
             }
             out.push(b);
+        }
+        if !out.is_empty() {
+            // Only keystrokes sent to the session count as activity (not
+            // rosh's own escape commands).
+            self.last_input = now;
+            self.adjust_keepalive(now);
         }
         self.net.current_state_mut().push_bytes(&out);
         Ok(true)

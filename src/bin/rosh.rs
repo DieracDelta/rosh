@@ -117,6 +117,10 @@ fn main() -> ExitCode {
         remote_forwards: cli.remote_forward,
         agent: cli.agent,
         idle_keepalive: cli.idle_keepalive.saturating_mul(1000),
+        idle_after: std::env::var("ROSH_IDLE_AFTER_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60_000),
     };
 
     let (key, addrs) = if let Some(addr) = cli.connect {

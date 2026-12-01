@@ -623,11 +623,36 @@ fn color_queries_answered_with_local_terminal_colors() {
         &[
             "/bin/sh",
             "-c",
-            "sleep 1; stty -echo -icanon; printf '\\033]11;?\\033\\\\'; head -c 25 | tr '\\033\\\\' 'EB'; echo; sleep 30",
+            "sleep 1; stty -echo -icanon; printf '\\033]11;?\\007'; head -c 24 | tr '\\033\\007' 'EG'; echo; sleep 30",
         ],
     );
     std::thread::sleep(Duration::from_millis(200));
     t.send("\x1b]11;rgb:1111/2222/3333\x1b\\");
-    t.wait_screen("E]11;rgb:1111/2222/3333EB", 10);
+    // BEL-terminated, like the query: this is the server's answer, not our
+    // reply (ST-terminated) leaking through as keystrokes.
+    t.wait_screen("E]11;rgb:1111/2222/3333G", 10);
+    t.quit();
+}
+
+#[test]
+fn idle_backoff_and_connection_info() {
+    let t = start_client_via(
+        &["--idle-keepalive", "15"],
+        &["/bin/sh", "-i"],
+        None,
+        &[("ROSH_IDLE_AFTER_MS", "1000")],
+    );
+    t.wait_screen("$", 10);
+    // Idle for 1 s; the client notices at its next wakeup (3 s heartbeat).
+    std::thread::sleep(Duration::from_millis(4500));
+    // Ctrl-^ i shows the connection; we have been idle, so 15 s heartbeats.
+    t.send("\x1ei");
+    let (fb, _) = t.wait_screen("heartbeat 15 s", 10);
+    assert!(fb.row(0).text().contains("rtt"), "{}", fb.row(0).text());
+    // Typing makes it active again.
+    t.send("echo x\r");
+    std::thread::sleep(Duration::from_millis(300));
+    t.send("\x1ei");
+    t.wait_screen("heartbeat 3 s", 10);
     t.quit();
 }
