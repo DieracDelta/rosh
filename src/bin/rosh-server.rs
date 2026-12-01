@@ -22,6 +22,16 @@ struct Cli {
 enum Cmd {
     /// Start a new session and print `ROSH CONNECT <port> <key> [ip]`.
     New(NewArgs),
+    /// Take over a running session from its current client and print
+    /// `ROSH CONNECT <port> <key> [ip]` for the new one.
+    Attach {
+        /// Session to attach (see `list`); default: the only session, or
+        /// the only one whose client has gone quiet.
+        #[arg(long)]
+        pid: Option<u32>,
+    },
+    /// List this user's running sessions.
+    List,
 }
 
 #[derive(clap::Args, Clone)]
@@ -81,7 +91,16 @@ fn env_secs(name: &str) -> Option<u64> {
 fn main() -> ExitCode {
     let raw: Vec<OsString> = std::env::args_os().collect();
     let cli = Cli::parse();
-    let Cmd::New(args) = cli.cmd;
+    let args = match cli.cmd {
+        Cmd::New(args) => args,
+        Cmd::Attach { pid } => return attach(pid),
+        Cmd::List => {
+            for (_, i) in rosh::server::control::list_sessions() {
+                println!("{}\tidle {}s\t{}", i.pid, i.idle_ms / 1000, i.command);
+            }
+            return ExitCode::SUCCESS;
+        }
+    };
     let (port_low, port_high) = match parse_ports(args.port.as_deref()) {
         Ok(p) => p,
         Err(e) => {
@@ -121,4 +140,30 @@ fn main() -> ExitCode {
         .position(|a| a == "new")
         .map_or(raw.len(), |p| p + 1);
     run_new(&raw[pos..])
+}
+
+fn attach(pid: Option<u32>) -> ExitCode {
+    use rosh::server::control;
+    let sessions = control::list_sessions();
+    let path = match control::choose(&sessions, pid) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("rosh-server: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match control::attach(&path) {
+        Ok(line) => {
+            let ip = std::env::var("SSH_CONNECTION")
+                .ok()
+                .and_then(|s| s.split_whitespace().nth(2).map(str::to_string))
+                .unwrap_or_default();
+            println!("{line} {ip}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("rosh-server: attach failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }

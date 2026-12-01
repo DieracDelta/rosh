@@ -97,28 +97,36 @@ pub fn parse_escape_key(s: &str) -> Option<Option<u8>> {
 }
 
 /// UDP sockets with source-port hopping.
+/// UDP sockets with source-port hopping and server-address rotation.
 struct Sockets {
     socks: VecDeque<UdpSocket>,
     last_port_choice: u64,
-    v6: bool,
+    /// Server addresses (possibly both IPv4 and IPv6) and the one in use.
+    addrs: Vec<SocketAddr>,
+    current: usize,
 }
 
 impl Sockets {
-    fn new(v6: bool, now: u64) -> io::Result<Self> {
+    fn new(addrs: Vec<SocketAddr>, now: u64) -> io::Result<Self> {
         let mut s = Self {
             socks: VecDeque::new(),
             last_port_choice: now,
-            v6,
+            addrs,
+            current: 0,
         };
         s.open()?;
         Ok(s)
     }
 
+    fn server(&self) -> SocketAddr {
+        self.addrs[self.current]
+    }
+
     fn open(&mut self) -> io::Result<()> {
-        let bind: SocketAddr = if self.v6 {
-            "[::]:0".parse().map_err(io::Error::other)?
+        let bind: SocketAddr = if self.server().is_ipv6() {
+            (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
         } else {
-            "0.0.0.0:0".parse().map_err(io::Error::other)?
+            (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
         };
         let s = UdpSocket::bind(bind)?;
         s.set_nonblocking(true)?;
@@ -133,13 +141,21 @@ impl Sockets {
         &self.socks[self.socks.len() - 1]
     }
 
-    fn maintain(&mut self, now: u64, last_roundtrip_success: u64) {
+    /// Hop to a new source port (and the next server address, if there are
+    /// several) when nothing has round-tripped for a while: the NAT binding
+    /// may have changed, or we moved to a network with only the other
+    /// address family (mosh #855). Returns the new server address.
+    fn maintain(&mut self, now: u64, last_roundtrip_success: u64) -> Option<SocketAddr> {
         if now.saturating_sub(self.last_port_choice) > PORT_HOP_INTERVAL
             && now.saturating_sub(last_roundtrip_success) > PORT_HOP_INTERVAL
         {
+            let previous = self.current;
+            self.current = (self.current + 1) % self.addrs.len();
             if self.open().is_ok() {
                 self.last_port_choice = now;
+                return (self.current != previous).then(|| self.server());
             }
+            self.current = previous;
         } else if self.socks.len() > 1
             && now.saturating_sub(self.last_port_choice) > MAX_OLD_SOCKET_AGE
         {
@@ -147,6 +163,7 @@ impl Sockets {
                 self.socks.pop_front();
             }
         }
+        None
     }
 }
 
@@ -242,7 +259,10 @@ struct Client {
 ///
 /// # Errors
 /// Fails if the terminal or network cannot be set up.
-pub fn run(key: &Key, server: SocketAddr, opts: ClientOptions) -> Result<bool> {
+pub fn run(key: &Key, servers: Vec<SocketAddr>, opts: ClientOptions) -> Result<bool> {
+    let server = *servers
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("no server address"))?;
     use signal_hook::consts::{SIGCONT, SIGHUP, SIGINT, SIGTERM, SIGWINCH};
     let signals = sys::Signals::new(&[SIGWINCH, SIGTERM, SIGINT, SIGHUP, SIGCONT])?;
     let raw = RawMode::enter().context("stdin must be a terminal")?;
@@ -290,7 +310,7 @@ pub fn run(key: &Key, server: SocketAddr, opts: ClientOptions) -> Result<bool> {
     predictions.predict_overwrite = opts.predict_overwrite;
 
     let mut c = Client {
-        sockets: Sockets::new(server.is_ipv6(), now)?,
+        sockets: Sockets::new(servers, now)?,
         opts,
         net,
         display: Display::for_term(&term),
@@ -426,7 +446,9 @@ pub fn run(key: &Key, server: SocketAddr, opts: ClientOptions) -> Result<bool> {
             c.connecting_shown = false;
         }
 
-        c.sockets.maintain(now, c.net.sent_state_acked_timestamp());
+        if let Some(addr) = c.sockets.maintain(now, c.net.sent_state_acked_timestamp()) {
+            c.net.connection_mut().set_remote(addr);
+        }
         c.send(now);
     }
 

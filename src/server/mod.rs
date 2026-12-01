@@ -1,5 +1,6 @@
 //! `rosh-server`: owns the pty and the authoritative terminal state.
 
+pub mod control;
 pub mod pty;
 
 use std::collections::VecDeque;
@@ -172,6 +173,8 @@ struct Server<'a> {
     last_remote_num: u64,
     last_remote_time: u64,
     mux: Mux,
+    /// A client has connected at least once.
+    ever_connected: bool,
 }
 
 fn serve(opts: &ServerOptions, socket: &UdpSocket, key: &Key) -> Result<()> {
@@ -196,7 +199,24 @@ fn serve(opts: &ServerOptions, socket: &UdpSocket, key: &Key) -> Result<()> {
         last_remote_num: 0,
         last_remote_time: start,
         mux: Mux::new(Side::Server)?,
+        ever_connected: false,
     };
+    let control = match control::Control::bind() {
+        Ok(c) => Some(c),
+        Err(e) => {
+            eprintln!("rosh-server: no control socket (attach disabled): {e}");
+            None
+        }
+    };
+    let command_name = opts.command.as_ref().map_or_else(
+        || std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()),
+        |c| {
+            c.iter()
+                .map(|a| a.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ")
+        },
+    );
     let network_timeout_ms = opts.network_timeout.map(|s| s * 1000);
     let signal_timeout_ms = opts.signal_timeout.map(|s| s * 1000);
 
@@ -231,6 +251,10 @@ fn serve(opts: &ServerOptions, socket: &UdpSocket, key: &Key) -> Result<()> {
                 fds.push((signals.wake.as_fd(), false, false));
             }
             let _ = has_pty;
+            match &control {
+                Some(c) => fds.push((c.listener.as_fd(), true, false)),
+                None => fds.push((signals.wake.as_fd(), false, false)),
+            }
             for &(k, r, w) in &mux_keys {
                 if let Some(fd) = s.mux.fd(k) {
                     fds.push((fd, r, w));
@@ -254,7 +278,17 @@ fn serve(opts: &ServerOptions, socket: &UdpSocket, key: &Key) -> Result<()> {
         if ready[2].1 {
             s.write_pty();
         }
-        for (&(k, _, _), &(r, w)) in mux_keys.iter().zip(&ready[3..]) {
+        if ready[3].0
+            && let Some(c) = &control
+        {
+            let info = control::SessionInfo {
+                pid: std::process::id(),
+                idle_ms: now.saturating_sub(s.last_remote_time),
+                command: command_name.clone(),
+            };
+            c.handle(&info, &mut || s.takeover(now));
+        }
+        for (&(k, _, _), &(r, w)) in mux_keys.iter().zip(&ready[4..]) {
             if r || w {
                 s.mux.ready(k, r, w);
             }
@@ -289,7 +323,7 @@ fn serve(opts: &ServerOptions, socket: &UdpSocket, key: &Key) -> Result<()> {
         if s.net.counterparty_shutdown_ack_sent() {
             break;
         }
-        if s.net.remote_state_num() == 0 && now - start >= TIMEOUT_IF_NO_CLIENT {
+        if !s.ever_connected && now - start >= TIMEOUT_IF_NO_CLIENT {
             eprintln!(
                 "rosh-server: no connection within {}s",
                 TIMEOUT_IF_NO_CLIENT / 1000
@@ -324,6 +358,7 @@ impl Server<'_> {
         }
         self.last_remote_num = self.net.remote_state_num();
         self.last_remote_time = now;
+        self.ever_connected = true;
         let diff = self.net.take_remote_diff();
         let events = match UserStream::parse_diff(&diff) {
             Ok(e) => e,
@@ -386,6 +421,32 @@ impl Server<'_> {
         if !self.net.shutdown_in_progress() {
             self.net.set_current_state(self.terminal.clone());
         }
+    }
+
+    /// Hand the session to a new client: fresh key, fresh protocol state;
+    /// the old client can no longer authenticate. Returns the connect line.
+    fn takeover(&mut self, now: u64) -> Option<String> {
+        if self.net.shutdown_in_progress() {
+            return None;
+        }
+        let key = Key::generate().ok()?;
+        let port = self.socket.local_addr().ok()?.port();
+        self.terminal.reset_for_new_client();
+        self.mux.reset_for_new_client();
+        // The new client starts from a blank state; the first update is a
+        // full redraw (plus recent scrollback).
+        let mut net = Transport::new(
+            Connection::new_server(&key),
+            Complete::new(1, 1),
+            UserStream::new(),
+            now,
+        );
+        net.set_current_state(self.terminal.clone());
+        self.net = net;
+        self.last_remote_num = 0;
+        self.last_remote_time = now;
+        eprintln!("rosh-server: session handed to a new client");
+        Some(format!("ROSH CONNECT {port} {}", key.to_base64()))
     }
 
     /// Queue channel events produced by the mux for the client, and forget

@@ -347,6 +347,17 @@ impl Mux {
         self.next_id * 2 + u64::from(self.side == Side::Server)
     }
 
+    /// A new client took over: drop its predecessor's channels and remote
+    /// listeners (keep the agent socket; the session's environment points
+    /// at it).
+    pub fn reset_for_new_client(&mut self) {
+        self.chans.clear();
+        self.out.clear();
+        self.remote_targets.clear();
+        self.listeners
+            .retain(|l| matches!(l.kind, AcceptKind::Agent));
+    }
+
     /// Events to transmit to the peer.
     pub fn take_outgoing(&mut self) -> Vec<ChanEvent> {
         if TRACING {

@@ -46,6 +46,9 @@ pub struct BootstrapOptions {
     pub family: Option<Family>,
     /// Ask the server to keep scrollback for us.
     pub scrollback: bool,
+    /// Take over a running session instead of starting one
+    /// (`Some(None)`: let the server pick).
+    pub attach: Option<Option<u32>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -55,8 +58,57 @@ pub enum Family {
 }
 
 pub struct Connect {
-    pub addr: SocketAddr,
+    /// Server addresses to try, preferred first (both address families when
+    /// available, so the client can roam between IPv4 and IPv6 networks).
+    pub addrs: Vec<SocketAddr>,
     pub key: Key,
+    /// Forwarding settings from `~/.ssh/config` for this host.
+    pub ssh_forwards: SshForwards,
+}
+
+/// `ForwardAgent`, `LocalForward` and `RemoteForward` from ssh's
+/// configuration, which rosh applies itself (the bootstrap ssh connection
+/// runs with all forwarding off).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SshForwards {
+    pub agent: bool,
+    pub local: Vec<crate::channel::Forward>,
+    pub remote: Vec<crate::channel::Forward>,
+    /// Settings rosh cannot honor (unix sockets, dynamic forwarding).
+    pub ignored: Vec<String>,
+}
+
+impl SshForwards {
+    /// Parse `ssh -G` output.
+    #[must_use]
+    pub fn parse(ssh_g: &str) -> Self {
+        let mut f = Self::default();
+        for line in ssh_g.lines() {
+            let Some((key, value)) = line.split_once(' ') else {
+                continue;
+            };
+            match key {
+                "forwardagent" => f.agent = value != "no",
+                "localforward" | "remoteforward" => {
+                    let Some((listen, target)) = value.split_once(' ') else {
+                        continue;
+                    };
+                    if listen.contains('/') || target.contains('/') {
+                        f.ignored.push(line.to_string());
+                        continue;
+                    }
+                    match crate::channel::Forward::parse(&format!("{listen}:{target}")) {
+                        Ok(fw) if key == "localforward" => f.local.push(fw),
+                        Ok(fw) => f.remote.push(fw),
+                        Err(_) => f.ignored.push(line.to_string()),
+                    }
+                }
+                "dynamicforward" => f.ignored.push(line.to_string()),
+                _ => {}
+            }
+        }
+        f
+    }
 }
 
 /// Quote a word for a POSIX shell.
@@ -84,6 +136,13 @@ fn forwarded_env() -> Vec<String> {
 }
 
 fn remote_command(o: &BootstrapOptions) -> String {
+    if let Some(pid) = o.attach {
+        let mut s = format!("{} attach", o.server);
+        if let Some(p) = pid {
+            s.push_str(&format!(" --pid {p}"));
+        }
+        return s;
+    }
     let mut words = vec![o.server.clone(), "new".into()];
     for kv in forwarded_env() {
         words.push("-l".into());
@@ -122,8 +181,8 @@ fn parse_connect(line: &str) -> Option<(u16, Key, Option<IpAddr>)> {
     Some((port, key, ip))
 }
 
-/// Ask ssh how it would resolve `host` (applies `~/.ssh/config`).
-fn ssh_hostname(o: &BootstrapOptions) -> Option<String> {
+/// `ssh -G host`: ssh's effective configuration for the host.
+fn ssh_g(o: &BootstrapOptions) -> Option<String> {
     let (prog, args) = o.ssh.split_first()?;
     let out = Command::new(prog)
         .args(args)
@@ -136,20 +195,21 @@ fn ssh_hostname(o: &BootstrapOptions) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .find_map(|l| l.strip_prefix("hostname ").map(str::to_string))
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn resolve(host: &str, port: u16, family: Option<Family>) -> Option<SocketAddr> {
+fn resolve_all(host: &str, port: u16, family: Option<Family>) -> Vec<SocketAddr> {
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs().ok()?.collect();
-    let pick = |v6: bool| addrs.iter().copied().find(|a| a.is_ipv6() == v6);
+    let mut addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map(Iterator::collect)
+        .unwrap_or_default();
     match family {
-        Some(Family::Inet) => pick(false),
-        Some(Family::Inet6) => pick(true),
-        None => addrs.first().copied(),
+        Some(Family::Inet) => addrs.retain(SocketAddr::is_ipv4),
+        Some(Family::Inet6) => addrs.retain(SocketAddr::is_ipv6),
+        None => {}
     }
+    addrs
 }
 
 /// Start the server over ssh and return where and how to connect.
@@ -165,6 +225,16 @@ pub fn start(o: &BootstrapOptions) -> Result<Connect> {
     let mut child = Command::new(prog)
         .args(args)
         .arg("-T")
+        // rosh does the forwarding itself; the bootstrap connection is
+        // short-lived and must not grab ports or agent sockets.
+        .args([
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "ForwardAgent=no",
+            "-o",
+            "ForwardX11=no",
+        ])
         .arg(&o.host)
         .arg("--")
         .arg(remote_command(o))
@@ -196,22 +266,43 @@ pub fn start(o: &BootstrapOptions) -> Result<Connect> {
         );
     };
 
-    let addr = if let Some(ip) = o.addr {
-        SocketAddr::new(ip, port)
+    let config = ssh_g(o);
+    let ssh_forwards = config
+        .as_deref()
+        .map(SshForwards::parse)
+        .unwrap_or_default();
+    let mut addrs = Vec::new();
+    if let Some(ip) = o.addr {
+        addrs.push(SocketAddr::new(ip, port));
     } else {
-        let from_ssh = || {
-            ssh_hostname(o)
-                .or_else(|| Some(o.host.rsplit('@').next().unwrap_or(&o.host).to_string()))
-                .and_then(|h| resolve(&h, port, o.family))
+        let host = config
+            .as_deref()
+            .and_then(|c| c.lines().find_map(|l| l.strip_prefix("hostname ")))
+            .unwrap_or_else(|| o.host.rsplit('@').next().unwrap_or(&o.host))
+            .to_string();
+        let from_ssh = resolve_all(&host, port, o.family);
+        let from_remote: Vec<SocketAddr> = hint
+            .map(|ip| SocketAddr::new(ip, port))
+            .into_iter()
+            .collect();
+        let (first, second) = match o.remote_ip {
+            RemoteIp::Ssh => (from_ssh, from_remote),
+            RemoteIp::Remote => (from_remote, from_ssh),
         };
-        let from_remote = || hint.map(|ip| SocketAddr::new(ip, port));
-        match o.remote_ip {
-            RemoteIp::Ssh => from_ssh().or_else(from_remote),
-            RemoteIp::Remote => from_remote().or_else(from_ssh),
+        for a in first.into_iter().chain(second) {
+            if !addrs.contains(&a) {
+                addrs.push(a);
+            }
         }
-        .ok_or_else(|| anyhow!("cannot determine the server's address; use --addr"))?
-    };
-    Ok(Connect { addr, key })
+    }
+    if addrs.is_empty() {
+        bail!("cannot determine the server's address; use --addr");
+    }
+    Ok(Connect {
+        addrs,
+        key,
+        ssh_forwards,
+    })
 }
 
 #[cfg(test)]
@@ -235,5 +326,38 @@ mod tests {
         assert_eq!(key, k);
         assert_eq!(ip, Some("10.1.2.3".parse().expect("ip")));
         assert!(parse_connect("MOSH CONNECT 1 x").is_none());
+    }
+
+    #[test]
+    fn ssh_config_forwards() {
+        let g = "hostname h\nforwardagent yes\nlocalforward [127.0.0.1]:8080 [localhost]:80\n\
+                 localforward 9090 [::1]:90\nremoteforward 7000 [localhost]:7000\n\
+                 remoteforward /tmp/a.sock /tmp/b.sock\ndynamicforward 1080\n";
+        let f = SshForwards::parse(g);
+        assert!(f.agent);
+        assert_eq!(f.local.len(), 2);
+        assert_eq!(f.local[0].bind, "127.0.0.1:8080");
+        assert_eq!(f.local[0].target, "localhost:80");
+        assert_eq!(f.local[1].target, "[::1]:90");
+        assert_eq!(f.remote.len(), 1);
+        assert_eq!(f.ignored.len(), 2);
+        assert!(!SshForwards::parse("forwardagent no").agent);
+    }
+
+    #[test]
+    fn attach_command() {
+        let o = BootstrapOptions {
+            ssh: vec!["ssh".into()],
+            server: "rosh-server".into(),
+            host: "h".into(),
+            port: None,
+            command: vec![],
+            remote_ip: RemoteIp::Ssh,
+            addr: None,
+            family: None,
+            scrollback: true,
+            attach: Some(Some(42)),
+        };
+        assert_eq!(remote_command(&o), "rosh-server attach --pid 42");
     }
 }

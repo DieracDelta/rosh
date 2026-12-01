@@ -84,6 +84,19 @@ fn start_client_via(
         port = delay_proxy(port.parse().expect("port"), d).to_string();
     }
 
+    let mut args: Vec<String> = extra.iter().map(|s| (*s).to_string()).collect();
+    args.push("--connect".into());
+    args.push(format!("127.0.0.1:{port}"));
+    let mut envs: Vec<(String, String)> = env
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    envs.push(("ROSH_KEY".into(), key));
+    spawn_in_pty(&args, &envs)
+}
+
+/// Run `rosh args...` in an 80x24 pty and capture everything it writes.
+fn spawn_in_pty(args: &[String], env: &[(String, String)]) -> Term {
     let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("openpt");
     grantpt(&master).expect("grantpt");
     unlockpt(&master).expect("unlockpt");
@@ -105,12 +118,9 @@ fn start_client_via(
     )
     .expect("winsize");
     let child = Command::new(env!("CARGO_BIN_EXE_rosh"))
-        .args(extra)
-        .arg("--connect")
-        .arg(format!("127.0.0.1:{port}"))
-        .env("ROSH_KEY", key)
+        .args(args)
         .env("TERM", "xterm-256color")
-        .envs(env.iter().copied())
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdin(Stdio::from(slave.try_clone().expect("dup")))
         .stdout(Stdio::from(slave.try_clone().expect("dup")))
         .stderr(Stdio::from(slave))
@@ -470,4 +480,87 @@ fn forwarding_throughput() {
         );
         t.quit();
     }
+}
+
+/// A stand-in for ssh: `fakessh [-G] [-T] [-o opt]... host [--] command`.
+fn fake_ssh(dir: &std::path::Path, extra_config: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("fakessh");
+    let script = format!(
+        r#"#!/bin/sh
+G=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -G) G=1; shift;;
+    -T|-n) shift;;
+    -o) shift 2;;
+    *) break;;
+  esac
+done
+shift
+if [ "$G" = 1 ]; then printf 'hostname 127.0.0.1\n{extra_config}'; exit 0; fi
+[ "$1" = "--" ] && shift
+export SSH_CONNECTION="127.0.0.1 5555 127.0.0.1 22"
+exec /bin/sh -c "$*"
+"#
+    );
+    std::fs::write(&path, script).expect("write fakessh");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn ssh_bootstrap_config_forwards_and_attach() {
+    let dir = std::env::temp_dir().join(format!("rosh-boot-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let echo = echo_server();
+    let port = free_port();
+    let ssh = fake_ssh(
+        &dir,
+        &format!("localforward [127.0.0.1]:{port} [127.0.0.1]:{echo}\\n"),
+    );
+    let server = env!("CARGO_BIN_EXE_rosh-server").to_string();
+    let args = |more: &[&str]| -> Vec<String> {
+        let mut v = vec![
+            "--ssh".to_string(),
+            ssh.clone(),
+            "--server".into(),
+            server.clone(),
+        ];
+        v.extend(more.iter().map(|s| (*s).to_string()));
+        v
+    };
+    // A new session; LocalForward from the ssh config is applied.
+    // A marker so that we attach to this session and not another test's.
+    let mark = format!("ROSH_TEST_MARK={}", std::process::id());
+    let mut a = spawn_in_pty(&args(&["somehost", "--", "env", &mark, "/bin/sh", "-i"]), &[]);
+    a.wait_screen("$", 15);
+    a.send("echo first-$((5*5))\r");
+    a.wait_screen("first-25", 10);
+    assert_eq!(roundtrip_tcp(port, b"via ssh config"), b"via ssh config");
+
+    // Another client takes the session over through ssh.
+    let list = Command::new(&server)
+        .arg("list")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let pid = list
+        .lines()
+        .find(|l| l.contains(&mark))
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap_or_else(|| panic!("session not listed: {list}"))
+        .to_string();
+    let b = spawn_in_pty(
+        &args(&["--no-ssh-config-forwards", "--attach-pid", &pid, "somehost"]),
+        &[],
+    );
+    b.wait_screen("first-25", 15);
+    b.send("echo second-$((6*6))\r");
+    b.wait_screen("second-36", 10);
+    b.quit();
+    let _ = std::fs::remove_dir_all(&dir);
+    // The displaced client is locked out; get rid of it.
+    let _ = a.child.kill();
+    let _ = a.child.wait();
 }

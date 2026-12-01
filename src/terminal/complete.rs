@@ -100,6 +100,17 @@ impl Complete {
         }
     }
 
+    /// Forget per-client protocol state when a new client takes over the
+    /// session (state numbers and channels start over; the screen and
+    /// scrollback stay).
+    pub fn reset_for_new_client(&mut self) {
+        self.generation += 1;
+        self.echo_ack = 0;
+        self.input_history.clear();
+        self.channel.clear();
+        self.channel_base = 0;
+    }
+
     /// Append a channel event for the client.
     pub fn push_channel(&mut self, ev: ChanEvent) {
         self.generation += 1;

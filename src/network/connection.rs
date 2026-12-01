@@ -129,6 +129,11 @@ impl Connection {
         self.remote_addr
     }
 
+    /// Client: send to a different server address from now on.
+    pub fn set_remote(&mut self, addr: SocketAddr) {
+        self.remote_addr = Some(addr);
+    }
+
     pub fn forget_remote(&mut self) {
         self.remote_addr = None;
     }

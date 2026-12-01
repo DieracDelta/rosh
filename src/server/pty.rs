@@ -86,7 +86,11 @@ pub fn spawn(cmd: &SessionCommand, width: u16, height: u16) -> io::Result<Pty> {
         .stdout(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::from(slave))
         .env("TERM", "xterm-256color")
-        .env_remove("ROSH_KEY");
+        .env_remove("ROSH_KEY")
+        // The bootstrap ssh session (and its agent socket) is gone; an
+        // agent is only available through rosh's own forwarding (-A).
+        .env_remove("SSH_AUTH_SOCK")
+        .env_remove("SSH_TTY");
     for (k, v) in &cmd.env {
         command.env(k, v);
     }

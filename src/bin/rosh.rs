@@ -68,6 +68,17 @@ struct Cli {
     /// Forward the ssh agent ($SSH_AUTH_SOCK) to the session.
     #[arg(short = 'A', long = "forward-agent")]
     agent: bool,
+    /// Take over a running session on the host (after the original client
+    /// went away) instead of starting a new one.
+    #[arg(long)]
+    attach: bool,
+    /// Like --attach, choosing the session by server pid
+    /// (`rosh-server list` on the host shows them).
+    #[arg(long, value_name = "PID")]
+    attach_pid: Option<u32>,
+    /// Ignore ForwardAgent/LocalForward/RemoteForward in ~/.ssh/config.
+    #[arg(long)]
+    no_ssh_config_forwards: bool,
     /// Connect directly to a running server (key in $ROSH_KEY).
     #[arg(long, value_name = "IP:PORT", conflicts_with = "host")]
     connect: Option<SocketAddr>,
@@ -83,7 +94,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let opts = ClientOptions {
+    let mut opts = ClientOptions {
         predict: cli.predict,
         predict_overwrite: cli.predict_overwrite,
         escape_key,
@@ -94,7 +105,7 @@ fn main() -> ExitCode {
         agent: cli.agent,
     };
 
-    let (key, addr) = if let Some(addr) = cli.connect {
+    let (key, addrs) = if let Some(addr) = cli.connect {
         let Some(key) = std::env::var("ROSH_KEY")
             .ok()
             .and_then(|k| Key::from_base64(&k).ok())
@@ -102,7 +113,7 @@ fn main() -> ExitCode {
             eprintln!("rosh: --connect needs the session key in $ROSH_KEY");
             return ExitCode::FAILURE;
         };
-        (key, addr)
+        (key, vec![addr])
     } else {
         let Some(host) = cli.host else {
             eprintln!("rosh: missing host (see --help)");
@@ -118,9 +129,21 @@ fn main() -> ExitCode {
             addr: cli.addr,
             family: cli.family,
             scrollback: !cli.no_scrollback,
+            attach: (cli.attach || cli.attach_pid.is_some()).then_some(cli.attach_pid),
         };
         match bootstrap::start(&b) {
-            Ok(c) => (c.key, c.addr),
+            Ok(c) => {
+                if !cli.no_ssh_config_forwards {
+                    let f = c.ssh_forwards;
+                    opts.agent |= f.agent;
+                    opts.local_forwards.extend(f.local);
+                    opts.remote_forwards.extend(f.remote);
+                    for i in f.ignored {
+                        eprintln!("rosh: not supported, ignoring ssh setting: {i}");
+                    }
+                }
+                (c.key, c.addrs)
+            }
             Err(e) => {
                 eprintln!("rosh: {e:#}");
                 return ExitCode::FAILURE;
@@ -128,7 +151,7 @@ fn main() -> ExitCode {
         }
     };
 
-    match run(&key, addr, opts) {
+    match run(&key, addrs, opts) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {

@@ -15,6 +15,7 @@ struct Session {
     net: Transport<UserStream, Complete>,
     sock: UdpSocket,
     start: Instant,
+    pid: u32,
 }
 
 impl Session {
@@ -26,15 +27,24 @@ impl Session {
             .output()
             .expect("run rosh-server");
         let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let pid = stderr
+            .split("pid ")
+            .nth(1)
+            .and_then(|r| r.split(')').next())
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(0);
+        assert!(stdout.contains("ROSH CONNECT"), "{stderr}");
+        let mut s = Self::from_line(&stdout, w, h);
+        s.pid = pid;
+        s
+    }
+
+    fn from_line(stdout: &str, w: u16, h: u16) -> Self {
         let line = stdout
             .lines()
             .find(|l| l.starts_with("ROSH CONNECT"))
-            .unwrap_or_else(|| {
-                panic!(
-                    "no connect line: {stdout} {}",
-                    String::from_utf8_lossy(&out.stderr)
-                )
-            });
+            .unwrap_or_else(|| panic!("no connect line: {stdout}"));
         let mut it = line.split_whitespace().skip(2);
         let port: u16 = it.next().and_then(|p| p.parse().ok()).expect("port");
         let key = Key::from_base64(it.next().expect("key")).expect("key");
@@ -54,6 +64,7 @@ impl Session {
             net,
             sock,
             start: Instant::now(),
+            pid: 0,
         }
     }
 
@@ -156,4 +167,47 @@ fn session_exit_shuts_down() {
         s.net.counterparty_shutdown_ack_sent(),
         "server did not announce shutdown"
     );
+}
+
+#[test]
+fn attach_takes_over_a_session() {
+    let mut a = Session::start(&["/bin/sh", "-i"], 80, 24);
+    a.wait_for("$", 10);
+    a.type_str("echo before-$((3*3))\r");
+    a.wait_for("before-9", 10);
+
+    // The session is listed, and a new client can take it over.
+    let list = Command::new(env!("CARGO_BIN_EXE_rosh-server"))
+        .arg("list")
+        .output()
+        .expect("list");
+    assert!(
+        String::from_utf8_lossy(&list.stdout).contains(&a.pid.to_string()),
+        "list: {}",
+        String::from_utf8_lossy(&list.stdout)
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_rosh-server"))
+        .args(["attach", "--pid", &a.pid.to_string()])
+        .output()
+        .expect("attach");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut b = Session::from_line(&String::from_utf8_lossy(&out.stdout), 100, 30);
+    // The new client gets the whole screen, at its own size.
+    b.wait_for("before-9", 10);
+    b.type_str("stty size; echo after-$((4*4))\r");
+    let screen = b.wait_for("after-16", 10);
+    assert!(screen.contains("30 100"), "{screen}");
+
+    // The old client is locked out: it never sees the new output.
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline {
+        a.pump();
+    }
+    assert!(!a.screen().contains("after-16"));
+    b.shutdown();
+    assert!(b.net.shutdown_acknowledged());
 }
