@@ -1,0 +1,725 @@
+//! Terminal screen state: rows of cells plus cursor/mode state.
+//!
+//! Rows are `Arc`-shared copy-on-write, so snapshotting a framebuffer (done
+//! for every state the transport keeps) costs one pointer copy per row, and
+//! unchanged rows compare by pointer.
+
+use std::sync::Arc;
+
+use super::cell::{Cell, Color, Hyperlink, Renditions, Row};
+
+/// Character sets selectable with SCS (`ESC ( 0` etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Charset {
+    #[default]
+    Ascii,
+    DecSpecialGraphics,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedCursor {
+    pub col: usize,
+    pub row: usize,
+    pub renditions: Renditions,
+    pub auto_wrap_mode: bool,
+    pub origin_mode: bool,
+    pub charsets: [Charset; 2],
+    pub shift_out: bool,
+}
+
+impl Default for SavedCursor {
+    fn default() -> Self {
+        Self {
+            col: 0,
+            row: 0,
+            renditions: Renditions::default(),
+            auto_wrap_mode: true,
+            origin_mode: false,
+            charsets: [Charset::Ascii; 2],
+            shift_out: false,
+        }
+    }
+}
+
+pub const MOUSE_REPORTING_NONE: u16 = 0;
+pub const MOUSE_ENCODING_DEFAULT: u16 = 0;
+
+#[derive(Debug, Clone)]
+pub struct DrawState {
+    width: usize,
+    height: usize,
+    cursor_col: usize,
+    cursor_row: usize,
+    combining: Option<(usize, usize)>,
+    default_tabs: bool,
+    tabs: Vec<bool>,
+    scroll_top: usize,
+    scroll_bottom: usize,
+    pub renditions: Renditions,
+    pub hyperlink: Option<Arc<Hyperlink>>,
+    save: SavedCursor,
+    pub next_print_will_wrap: bool,
+    pub origin_mode: bool,
+    pub auto_wrap_mode: bool,
+    pub insert_mode: bool,
+    pub cursor_visible: bool,
+    pub reverse_video: bool,
+    pub bracketed_paste: bool,
+    /// 0 (none), 9, 1000, 1001, 1002, 1003
+    pub mouse_reporting_mode: u16,
+    pub mouse_focus_event: bool,
+    pub mouse_alternate_scroll: bool,
+    /// 0 (default), 1005, 1006, 1015
+    pub mouse_encoding_mode: u16,
+    pub application_mode_cursor_keys: bool,
+    pub application_keypad: bool,
+    /// DECSCUSR cursor style (0 = terminal default).
+    pub cursor_style: u8,
+    pub charsets: [Charset; 2],
+    pub shift_out: bool,
+}
+
+impl PartialEq for DrawState {
+    /// Only fields that affect what is displayed.
+    fn eq(&self, x: &Self) -> bool {
+        self.width == x.width
+            && self.height == x.height
+            && self.cursor_col == x.cursor_col
+            && self.cursor_row == x.cursor_row
+            && self.cursor_visible == x.cursor_visible
+            && self.reverse_video == x.reverse_video
+            && self.renditions == x.renditions
+            && self.bracketed_paste == x.bracketed_paste
+            && self.mouse_reporting_mode == x.mouse_reporting_mode
+            && self.mouse_focus_event == x.mouse_focus_event
+            && self.mouse_alternate_scroll == x.mouse_alternate_scroll
+            && self.mouse_encoding_mode == x.mouse_encoding_mode
+            && self.hyperlink == x.hyperlink
+            && self.cursor_style == x.cursor_style
+    }
+}
+
+impl DrawState {
+    #[must_use]
+    pub fn new(width: usize, height: usize) -> Self {
+        let mut ds = Self {
+            width,
+            height,
+            cursor_col: 0,
+            cursor_row: 0,
+            combining: None,
+            default_tabs: true,
+            tabs: vec![false; width],
+            scroll_top: 0,
+            scroll_bottom: height.saturating_sub(1),
+            renditions: Renditions::default(),
+            hyperlink: None,
+            save: SavedCursor::default(),
+            next_print_will_wrap: false,
+            origin_mode: false,
+            auto_wrap_mode: true,
+            insert_mode: false,
+            cursor_visible: true,
+            reverse_video: false,
+            bracketed_paste: false,
+            mouse_reporting_mode: MOUSE_REPORTING_NONE,
+            mouse_focus_event: false,
+            mouse_alternate_scroll: false,
+            mouse_encoding_mode: MOUSE_ENCODING_DEFAULT,
+            application_mode_cursor_keys: false,
+            application_keypad: false,
+            cursor_style: 0,
+            charsets: [Charset::Ascii; 2],
+            shift_out: false,
+        };
+        ds.reinitialize_tabs(0);
+        ds
+    }
+
+    fn reinitialize_tabs(&mut self, start: usize) {
+        for (i, t) in self.tabs.iter_mut().enumerate().skip(start) {
+            *t = i % 8 == 0;
+        }
+    }
+
+    #[must_use]
+    pub const fn width(&self) -> usize {
+        self.width
+    }
+    #[must_use]
+    pub const fn height(&self) -> usize {
+        self.height
+    }
+    #[must_use]
+    pub const fn cursor_col(&self) -> usize {
+        self.cursor_col
+    }
+    #[must_use]
+    pub const fn cursor_row(&self) -> usize {
+        self.cursor_row
+    }
+    #[must_use]
+    pub const fn scroll_top(&self) -> usize {
+        self.scroll_top
+    }
+    #[must_use]
+    pub const fn scroll_bottom(&self) -> usize {
+        self.scroll_bottom
+    }
+    #[must_use]
+    pub const fn combining(&self) -> Option<(usize, usize)> {
+        self.combining
+    }
+
+    #[must_use]
+    pub const fn background(&self) -> Color {
+        self.renditions.bg
+    }
+
+    const fn new_grapheme(&mut self) {
+        self.combining = Some((self.cursor_row, self.cursor_col));
+    }
+
+    #[must_use]
+    pub const fn limit_top(&self) -> usize {
+        if self.origin_mode { self.scroll_top } else { 0 }
+    }
+
+    #[must_use]
+    pub const fn limit_bottom(&self) -> usize {
+        if self.origin_mode {
+            self.scroll_bottom
+        } else {
+            self.height - 1
+        }
+    }
+
+    fn snap_cursor(&mut self, row: i64, col: i64) {
+        let top = self.limit_top() as i64;
+        let bottom = self.limit_bottom() as i64;
+        self.cursor_row = row.clamp(top, bottom.max(top)) as usize;
+        self.cursor_col = col.clamp(0, self.width as i64 - 1) as usize;
+    }
+
+    /// Move to an absolute row (relative to the origin) or by an offset.
+    pub fn move_row(&mut self, n: i64, relative: bool) {
+        let row = if relative {
+            self.cursor_row as i64 + n
+        } else {
+            n + self.limit_top() as i64
+        };
+        self.snap_cursor(row, self.cursor_col as i64);
+        self.new_grapheme();
+        self.next_print_will_wrap = false;
+    }
+
+    /// Move to an absolute column or by an offset. `implicit` moves are the
+    /// ones caused by printing, which may set the pending-wrap flag.
+    pub fn move_col(&mut self, n: i64, relative: bool, implicit: bool) {
+        if implicit {
+            self.new_grapheme();
+        }
+        let col = if relative { self.cursor_col as i64 + n } else { n };
+        if implicit {
+            self.next_print_will_wrap = col >= self.width as i64;
+        }
+        self.snap_cursor(self.cursor_row as i64, col);
+        if !implicit {
+            self.new_grapheme();
+            self.next_print_will_wrap = false;
+        }
+    }
+
+    pub fn set_tab(&mut self) {
+        if let Some(t) = self.tabs.get_mut(self.cursor_col) {
+            *t = true;
+        }
+    }
+
+    pub fn clear_tab(&mut self, col: usize) {
+        if let Some(t) = self.tabs.get_mut(col) {
+            *t = false;
+        }
+    }
+
+    pub fn clear_all_tabs(&mut self) {
+        self.tabs.fill(false);
+        self.default_tabs = false;
+    }
+
+    /// Column of the `count`th tab stop forward (`count > 0`) or backward.
+    #[must_use]
+    pub fn next_tab(&self, count: i64) -> usize {
+        if count >= 0 {
+            let mut count = count;
+            for i in self.cursor_col + 1..self.width {
+                if self.tabs[i] {
+                    count -= 1;
+                    if count == 0 {
+                        return i;
+                    }
+                }
+            }
+            self.width - 1
+        } else {
+            let mut count = count;
+            for i in (1..self.cursor_col).rev() {
+                if self.tabs[i] {
+                    count += 1;
+                    if count == 0 {
+                        return i;
+                    }
+                }
+            }
+            0
+        }
+    }
+
+    pub fn set_scrolling_region(&mut self, top: usize, bottom: usize) {
+        let bottom = bottom.min(self.height - 1);
+        self.scroll_top = top.min(bottom);
+        self.scroll_bottom = bottom;
+        if self.origin_mode {
+            self.snap_cursor(self.cursor_row as i64, self.cursor_col as i64);
+            self.new_grapheme();
+        }
+    }
+
+    pub fn save_cursor(&mut self) {
+        self.save = SavedCursor {
+            col: self.cursor_col,
+            row: self.cursor_row,
+            renditions: self.renditions,
+            auto_wrap_mode: self.auto_wrap_mode,
+            origin_mode: self.origin_mode,
+            charsets: self.charsets,
+            shift_out: self.shift_out,
+        };
+    }
+
+    pub fn restore_cursor(&mut self) {
+        let s = self.save.clone();
+        self.renditions = s.renditions;
+        self.auto_wrap_mode = s.auto_wrap_mode;
+        self.origin_mode = s.origin_mode;
+        self.charsets = s.charsets;
+        self.shift_out = s.shift_out;
+        self.snap_cursor(s.row as i64, s.col as i64);
+        self.new_grapheme();
+        self.next_print_will_wrap = false;
+    }
+
+    pub fn clear_saved_cursor(&mut self) {
+        self.save = SavedCursor::default();
+    }
+
+    fn resize(&mut self, width: usize, height: usize) {
+        if self.width != width || self.height != height {
+            // xterm and urxvt reset the scrolling region on any resize.
+            self.scroll_top = 0;
+            self.scroll_bottom = height - 1;
+        }
+        let old_width = self.width;
+        self.tabs.resize(width, false);
+        if self.default_tabs {
+            self.reinitialize_tabs(old_width);
+        }
+        self.width = width;
+        self.height = height;
+        self.snap_cursor(self.cursor_row as i64, self.cursor_col as i64);
+        if let Some((r, c)) = self.combining
+            && (r >= height || c >= width)
+        {
+            self.combining = None;
+        }
+    }
+
+    /// Current active character set for GL.
+    #[must_use]
+    pub fn active_charset(&self) -> Charset {
+        self.charsets[usize::from(self.shift_out)]
+    }
+}
+
+/// Primary-screen contents saved while the alternate screen is active.
+#[derive(Debug, Clone)]
+struct SavedScreen {
+    rows: Vec<Arc<Row>>,
+    cursor: SavedCursor,
+}
+
+#[derive(Debug, Clone)]
+pub struct Framebuffer {
+    rows: Vec<Arc<Row>>,
+    pub ds: DrawState,
+    icon_name: String,
+    window_title: String,
+    title_initialized: bool,
+    clipboard: Option<Arc<str>>,
+    bell_count: u32,
+    alt: Option<Box<SavedScreen>>,
+    /// Record rows that scroll off the top of the primary screen.
+    record_scrollback: bool,
+    scrolled_off: Vec<Arc<Row>>,
+}
+
+impl PartialEq for Framebuffer {
+    fn eq(&self, x: &Self) -> bool {
+        self.ds == x.ds
+            && self.bell_count == x.bell_count
+            && self.window_title == x.window_title
+            && self.icon_name == x.icon_name
+            && self.clipboard == x.clipboard
+            && self.rows.len() == x.rows.len()
+            && self.rows.iter().zip(&x.rows).all(|(a, b)| Arc::ptr_eq(a, b) || a == b)
+    }
+}
+
+/// Distinct blank rows (each with its own lineage id).
+fn blank_rows(width: usize, n: usize, bg: Color) -> Vec<Arc<Row>> {
+    (0..n).map(|_| Arc::new(Row::new(width, bg))).collect()
+}
+
+/// Clamp terminal dimensions to something sane; never zero (mosh #1386).
+#[must_use]
+pub fn sane_size(width: usize, height: usize) -> (usize, usize) {
+    let max = usize::from(crate::user::MAX_DIMENSION);
+    (width.clamp(1, max), height.clamp(1, max))
+}
+
+impl Framebuffer {
+    #[must_use]
+    pub fn new(width: usize, height: usize) -> Self {
+        let (width, height) = sane_size(width, height);
+        Self {
+            rows: blank_rows(width, height, Color::Default),
+            ds: DrawState::new(width, height),
+            icon_name: String::new(),
+            window_title: String::new(),
+            title_initialized: false,
+            clipboard: None,
+            bell_count: 0,
+            alt: None,
+            record_scrollback: false,
+            scrolled_off: Vec::new(),
+        }
+    }
+
+    pub const fn set_record_scrollback(&mut self, on: bool) {
+        self.record_scrollback = on;
+    }
+
+    /// Rows that scrolled off the top of the primary screen since the last
+    /// call.
+    pub fn take_scrolled_off(&mut self) -> Vec<Arc<Row>> {
+        std::mem::take(&mut self.scrolled_off)
+    }
+
+    #[must_use]
+    pub fn width(&self) -> usize {
+        self.ds.width()
+    }
+
+    #[must_use]
+    pub fn height(&self) -> usize {
+        self.ds.height()
+    }
+
+    #[must_use]
+    pub fn rows(&self) -> &[Arc<Row>] {
+        &self.rows
+    }
+
+    #[must_use]
+    pub fn row(&self, row: usize) -> &Row {
+        &self.rows[row.min(self.rows.len() - 1)]
+    }
+
+    #[must_use]
+    pub fn cell(&self, row: usize, col: usize) -> &Cell {
+        let r = self.row(row);
+        &r.cells[col.min(r.cells.len() - 1)]
+    }
+
+    pub fn row_mut(&mut self, row: usize) -> &mut Row {
+        let n = self.rows.len() - 1;
+        Arc::make_mut(&mut self.rows[row.min(n)])
+    }
+
+    pub fn cell_mut(&mut self, row: usize, col: usize) -> &mut Cell {
+        let r = self.row_mut(row);
+        let n = r.cells.len() - 1;
+        &mut r.cells[col.min(n)]
+    }
+
+    pub fn cursor_cell_mut(&mut self) -> &mut Cell {
+        let (r, c) = (self.ds.cursor_row(), self.ds.cursor_col());
+        self.cell_mut(r, c)
+    }
+
+    /// The cell that a combining character should attach to.
+    pub fn combining_cell_mut(&mut self) -> Option<&mut Cell> {
+        let (r, c) = self.ds.combining()?;
+        if r >= self.height() || c >= self.width() {
+            return None;
+        }
+        Some(self.cell_mut(r, c))
+    }
+
+    fn new_rows(&self, n: usize) -> impl Iterator<Item = Arc<Row>> + use<> {
+        blank_rows(self.width(), n, self.ds.background()).into_iter()
+    }
+
+    #[must_use]
+    pub fn in_alt_screen(&self) -> bool {
+        self.alt.is_some()
+    }
+
+    /// Scroll the scrolling region up (`n > 0`) or down (`n < 0`).
+    pub fn scroll(&mut self, n: i64) {
+        let top = self.ds.scroll_top();
+        if n >= 0 {
+            self.delete_line(top, n.unsigned_abs() as usize);
+        } else {
+            self.insert_line(top, n.unsigned_abs() as usize);
+        }
+    }
+
+    /// Move the cursor by `n` rows, scrolling at the region margins.
+    pub fn move_rows_autoscroll(&mut self, n: i64) {
+        let row = self.ds.cursor_row() as i64;
+        let top = self.ds.scroll_top() as i64;
+        let bottom = self.ds.scroll_bottom() as i64;
+        if row < top || row > bottom {
+            self.ds.move_row(n, true);
+            return;
+        }
+        if row + n > bottom {
+            let k = row + n - bottom;
+            self.scroll(k);
+            self.ds.move_row(-k, true);
+        } else if row + n < top {
+            let k = row + n - top;
+            self.scroll(k);
+            self.ds.move_row(-k, true);
+        }
+        self.ds.move_row(n, true);
+    }
+
+    pub fn insert_line(&mut self, before_row: usize, count: usize) {
+        let top = self.ds.scroll_top();
+        let bottom = self.ds.scroll_bottom();
+        if before_row < top || before_row > bottom + 1 {
+            return;
+        }
+        let n = count.min(bottom + 1 - before_row);
+        if n == 0 {
+            return;
+        }
+        let blank = self.new_rows(n);
+        self.rows.drain(bottom + 1 - n..=bottom);
+        self.rows.splice(before_row..before_row, blank);
+    }
+
+    pub fn delete_line(&mut self, row: usize, count: usize) {
+        let top = self.ds.scroll_top();
+        let bottom = self.ds.scroll_bottom();
+        if row < top || row > bottom {
+            return;
+        }
+        let n = count.min(bottom + 1 - row);
+        if n == 0 {
+            return;
+        }
+        let blank = self.new_rows(n);
+        let removed = self.rows.drain(row..row + n);
+        if self.record_scrollback && row == 0 && self.alt.is_none() {
+            self.scrolled_off.extend(removed);
+        } else {
+            drop(removed);
+        }
+        let at = bottom + 1 - n;
+        self.rows.splice(at..at, blank);
+    }
+
+    pub fn insert_cell(&mut self, row: usize, col: usize) {
+        let bg = self.ds.background();
+        self.row_mut(row).insert_cell(col, bg);
+    }
+
+    pub fn delete_cell(&mut self, row: usize, col: usize) {
+        let bg = self.ds.background();
+        self.row_mut(row).delete_cell(col, bg);
+    }
+
+    pub fn reset_cell(&mut self, row: usize, col: usize) {
+        let bg = self.ds.background();
+        self.cell_mut(row, col).reset(bg);
+    }
+
+    pub fn reset_row(&mut self, row: usize) {
+        let bg = self.ds.background();
+        self.row_mut(row).reset(bg);
+    }
+
+    /// RIS: full reset (keeps the bell count and window size).
+    pub fn reset(&mut self) {
+        let (w, h) = (self.width(), self.height());
+        self.alt = None;
+        self.ds = DrawState::new(w, h);
+        self.rows = blank_rows(w, h, Color::Default);
+        self.window_title.clear();
+        self.icon_name.clear();
+        self.clipboard = None;
+    }
+
+    /// DECSTR: soft reset.
+    pub fn soft_reset(&mut self) {
+        let h = self.height();
+        let ds = &mut self.ds;
+        ds.insert_mode = false;
+        ds.origin_mode = false;
+        ds.cursor_visible = true;
+        ds.application_mode_cursor_keys = false;
+        ds.application_keypad = false;
+        ds.set_scrolling_region(0, h - 1);
+        ds.renditions = Renditions::default();
+        ds.hyperlink = None;
+        ds.charsets = [Charset::Ascii; 2];
+        ds.shift_out = false;
+        ds.clear_saved_cursor();
+    }
+
+    /// Resize. Unlike mosh, when the screen gets shorter we drop rows from
+    /// the top (as xterm and VTE do) if that keeps the cursor's line on
+    /// screen, instead of always truncating the bottom (which loses the
+    /// shell prompt).
+    pub fn resize(&mut self, width: usize, height: usize) {
+        let (width, height) = sane_size(width, height);
+        let old_height = self.height();
+        let old_width = self.width();
+        if old_height == height && old_width == width {
+            return;
+        }
+        if height < old_height && self.alt.is_none() {
+            let cursor = self.ds.cursor_row();
+            let excess = (cursor + 1).saturating_sub(height);
+            if excess > 0 {
+                let removed: Vec<_> = self.rows.drain(..excess).collect();
+                if self.record_scrollback {
+                    self.scrolled_off.extend(removed);
+                }
+                self.ds.cursor_row -= excess;
+                if let Some((r, c)) = self.ds.combining {
+                    self.ds.combining = r.checked_sub(excess).map(|r| (r, c));
+                }
+            }
+        }
+        Self::resize_rows(&mut self.rows, width, height, old_width, self.ds.background());
+        if let Some(alt) = &mut self.alt {
+            Self::resize_rows(&mut alt.rows, width, height, old_width, Color::Default);
+        }
+        self.ds.resize(width, height);
+    }
+
+    fn resize_rows(rows: &mut Vec<Arc<Row>>, width: usize, height: usize, old_width: usize, bg: Color) {
+        let kept = rows.len().min(height);
+        rows.truncate(height);
+        rows.extend(blank_rows(width, height - kept, bg));
+        if old_width != width {
+            for r in rows.iter_mut().take(kept) {
+                let row = Arc::make_mut(r);
+                row.wrap = false;
+                row.cells.resize(width, Cell::blank(bg));
+                // A wide character cut in half at the new right edge.
+                if let Some(last) = row.cells.last_mut()
+                    && last.wide
+                {
+                    last.reset(bg);
+                }
+            }
+        }
+    }
+
+    /// Switch to the alternate screen (`clear` it first).
+    pub fn enter_alt_screen(&mut self, save_cursor: bool) {
+        if self.alt.is_some() {
+            return;
+        }
+        if save_cursor {
+            self.ds.save_cursor();
+        }
+        let alt_rows = blank_rows(self.width(), self.height(), self.ds.background());
+        let primary = std::mem::replace(&mut self.rows, alt_rows);
+        self.alt = Some(Box::new(SavedScreen {
+            rows: primary,
+            cursor: self.ds.save.clone(),
+        }));
+    }
+
+    pub fn leave_alt_screen(&mut self, restore_cursor: bool) {
+        if let Some(saved) = self.alt.take() {
+            self.rows = saved.rows;
+            if restore_cursor {
+                self.ds.save = saved.cursor;
+                self.ds.restore_cursor();
+            }
+        }
+    }
+
+    pub fn ring_bell(&mut self) {
+        self.bell_count = self.bell_count.wrapping_add(1);
+    }
+
+    #[must_use]
+    pub const fn bell_count(&self) -> u32 {
+        self.bell_count
+    }
+
+    pub fn set_title_initialized(&mut self) {
+        self.title_initialized = true;
+    }
+
+    #[must_use]
+    pub const fn is_title_initialized(&self) -> bool {
+        self.title_initialized
+    }
+
+    pub fn set_icon_name(&mut self, s: String) {
+        self.icon_name = s;
+    }
+
+    pub fn set_window_title(&mut self, s: String) {
+        self.window_title = s;
+    }
+
+    #[must_use]
+    pub fn icon_name(&self) -> &str {
+        &self.icon_name
+    }
+
+    #[must_use]
+    pub fn window_title(&self) -> &str {
+        &self.window_title
+    }
+
+    pub fn set_clipboard(&mut self, s: &str) {
+        self.clipboard = Some(Arc::from(s));
+    }
+
+    #[must_use]
+    pub fn clipboard(&self) -> Option<&Arc<str>> {
+        self.clipboard.as_ref()
+    }
+
+    /// Plain-text dump of the screen (tests, debugging).
+    #[must_use]
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        for r in &self.rows {
+            out.push_str(&r.text());
+            out.push('\n');
+        }
+        out
+    }
+}

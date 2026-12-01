@@ -1,0 +1,579 @@
+//! State Synchronization Protocol (SSP), after mosh.
+//!
+//! Each side owns one object (`Local`) that the other side mirrors
+//! (`Remote`). The sender always transmits "diff from a state the receiver
+//! has (or is assumed to have) to the newest state", so lost packets are
+//! never retransmitted verbatim and intermediate states may be skipped.
+//!
+//! Compared to mosh's `TransportSender`/`Transport`:
+//!
+//! * sans-IO: time is passed in, datagrams are returned in an outbox;
+//! * acks travel in every packet header instead of inside the fragmented
+//!   instruction, so retransmitted diffs keep their fragment id;
+//! * a multi-fragment diff that times out is resent *verbatim* (same id)
+//!   instead of being replaced by a fresh diff to an even newer state, so a
+//!   large redraw on a slow, lossy link always makes progress (mosh #832);
+//! * nothing in here can abort the process on peer-controlled input.
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+
+use super::connection::{Connection, RecvError};
+use super::fragment::{Assembler, Fragment, Fragmenter, Instruction};
+use crate::crypto::random_bytes;
+use crate::wire::{Reader, WireError, Writer};
+
+pub const SEND_INTERVAL_MIN: u64 = 20;
+pub const SEND_INTERVAL_MAX: u64 = 250;
+pub const ACK_INTERVAL: u64 = 3000;
+pub const ACK_DELAY: u64 = 100;
+pub const SHUTDOWN_RETRIES: u32 = 16;
+pub const ACTIVE_RETRY_TIMEOUT: u64 = 10_000;
+const MAX_SENT_STATES: usize = 32;
+const MAX_RECEIVED_STATES: usize = 1024;
+const SHUTDOWN_NUM: u64 = u64::MAX;
+const CHAFF_MAX: usize = 16;
+
+/// An object that can be synchronized with SSP.
+pub trait SyncState: Clone {
+    /// Encode the changes needed to turn `existing` into `self`.
+    fn diff_from(&self, existing: &Self) -> Vec<u8>;
+    /// Apply a diff produced by [`SyncState::diff_from`].
+    ///
+    /// # Errors
+    /// Fails on malformed diffs.
+    fn apply_diff(&mut self, diff: &[u8]) -> Result<(), WireError>;
+    /// Cheap check for "same contents". May have false negatives only if
+    /// that is merely a performance issue (it is not: an empty diff will be
+    /// treated as equal by the sender).
+    fn same_as(&self, other: &Self) -> bool;
+    /// Drop history shared with `prefix` (used by append-only streams).
+    fn subtract(&mut self, _prefix: &Self) {}
+}
+
+#[derive(Clone, Debug)]
+pub struct Timestamped<S> {
+    pub timestamp: u64,
+    pub num: u64,
+    pub state: S,
+}
+
+/// The last multi-fragment instruction we sent, kept for verbatim resend.
+struct InFlight {
+    new_num: u64,
+    fragments: Vec<Fragment>,
+}
+
+pub struct Sender<S: SyncState> {
+    current: S,
+    sent: VecDeque<Timestamped<S>>,
+    assumed: usize,
+    fragmenter: Fragmenter,
+    in_flight: Option<InFlight>,
+    next_ack_time: u64,
+    next_send_time: Option<u64>,
+    mindelay_clock: Option<u64>,
+    send_mindelay: u64,
+    pending_data_ack: bool,
+    ack_num: u64,
+    last_heard: u64,
+    shutdown_in_progress: bool,
+    shutdown_tries: u32,
+    shutdown_start: u64,
+    /// Last ack number we put on the wire.
+    last_ack_sent: u64,
+}
+
+impl<S: SyncState> Sender<S> {
+    fn new(initial: S, now: u64) -> Self {
+        let mut sent = VecDeque::new();
+        sent.push_back(Timestamped {
+            timestamp: now,
+            num: 0,
+            state: initial.clone(),
+        });
+        Self {
+            current: initial,
+            sent,
+            assumed: 0,
+            fragmenter: Fragmenter::default(),
+            in_flight: None,
+            next_ack_time: now,
+            next_send_time: Some(now),
+            mindelay_clock: None,
+            send_mindelay: 8,
+            pending_data_ack: false,
+            ack_num: 0,
+            last_heard: 0,
+            shutdown_in_progress: false,
+            shutdown_tries: 0,
+            shutdown_start: 0,
+            last_ack_sent: 0,
+        }
+    }
+
+    fn back(&self) -> &Timestamped<S> {
+        // `sent` is never empty: it always holds the acknowledged state.
+        &self.sent[self.sent.len() - 1]
+    }
+
+    fn send_interval(conn: &Connection) -> u64 {
+        // SRTT is a small positive number; truncation is fine.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let i = (conn.srtt() / 2.0).ceil() as u64;
+        i.clamp(SEND_INTERVAL_MIN, SEND_INTERVAL_MAX)
+    }
+
+    fn update_assumed_receiver_state(&mut self, now: u64, conn: &Connection) {
+        // Start from what is known, and give the benefit of the doubt to
+        // unacknowledged states sent recently enough.
+        self.assumed = 0;
+        for (i, s) in self.sent.iter().enumerate().skip(1) {
+            if now.saturating_sub(s.timestamp) < conn.rto() + ACK_DELAY {
+                self.assumed = i;
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn rationalize_states(&mut self) {
+        let known = self.sent[0].state.clone();
+        self.current.subtract(&known);
+        for s in &mut self.sent {
+            s.state.subtract(&known);
+        }
+    }
+
+    fn calculate_timers(&mut self, now: u64, conn: &Connection) {
+        self.update_assumed_receiver_state(now, conn);
+        self.rationalize_states();
+
+        if self.pending_data_ack && self.next_ack_time > now + ACK_DELAY {
+            self.next_ack_time = now + ACK_DELAY;
+        }
+
+        let heard_recently = self.last_heard + ACTIVE_RETRY_TIMEOUT > now;
+        let interval = Self::send_interval(conn);
+        if !self.current.same_as(&self.back().state) {
+            let clock = *self.mindelay_clock.get_or_insert(now);
+            self.next_send_time = Some((clock + self.send_mindelay).max(self.back().timestamp + interval));
+        } else if !self.current.same_as(&self.sent[self.assumed].state) && heard_recently {
+            let mut t = self.back().timestamp + interval;
+            if let Some(clock) = self.mindelay_clock {
+                t = t.max(clock + self.send_mindelay);
+            }
+            self.next_send_time = Some(t);
+        } else if !self.current.same_as(&self.sent[0].state) && heard_recently {
+            self.next_send_time = Some(self.back().timestamp + conn.rto() + ACK_DELAY);
+        } else {
+            self.next_send_time = None;
+        }
+
+        if self.shutdown_in_progress || self.ack_num == SHUTDOWN_NUM {
+            self.next_ack_time = self.back().timestamp + interval;
+        }
+    }
+
+    fn wait_time(&mut self, now: u64, conn: &Connection) -> Option<u64> {
+        self.calculate_timers(now, conn);
+        conn.remote_addr()?;
+        let wake = self
+            .next_send_time
+            .map_or(self.next_ack_time, |s| s.min(self.next_ack_time));
+        Some(wake.saturating_sub(now))
+    }
+
+    fn add_sent_state(&mut self, timestamp: u64, num: u64) {
+        self.sent.push_back(Timestamped {
+            timestamp,
+            num,
+            state: self.current.clone(),
+        });
+        if self.sent.len() > MAX_SENT_STATES {
+            // Erase from the middle of the queue, keeping the acked state
+            // and the most recent ones.
+            let idx = self.sent.len() - 16;
+            self.sent.remove(idx);
+        }
+    }
+
+    fn tick(&mut self, now: u64, conn: &mut Connection, out: &mut Vec<Vec<u8>>) {
+        self.calculate_timers(now, conn);
+        if conn.remote_addr().is_none() {
+            return;
+        }
+        let send_due = self.next_send_time.is_some_and(|t| now >= t);
+        let ack_due = now >= self.next_ack_time;
+        if !send_due && !ack_due {
+            return;
+        }
+
+        // Finish a large in-flight diff before starting a newer one: if a
+        // multi-fragment state has not been acknowledged and has timed out,
+        // resend it verbatim so the receiver can combine fragments.
+        if let Some(inf) = &self.in_flight {
+            let still_unacked = self.sent[0].num < inf.new_num && self.sent.iter().any(|s| s.num == inf.new_num);
+            let timed_out = self.sent[self.assumed].num < inf.new_num;
+            if still_unacked && timed_out && !self.shutdown_in_progress {
+                let frags = inf.fragments.clone();
+                let n = inf.new_num;
+                if let Some(s) = self.sent.iter_mut().find(|s| s.num == n) {
+                    s.timestamp = now;
+                }
+                self.emit(&frags, now, conn, out);
+                self.next_ack_time = now + ACK_INTERVAL;
+                self.next_send_time = None;
+                self.mindelay_clock = None;
+                return;
+            }
+            if !still_unacked {
+                self.in_flight = None;
+            }
+        }
+
+        let mut diff = self.current.diff_from(&self.sent[self.assumed].state);
+        self.attempt_prospective_resend_optimization(&mut diff);
+
+        if diff.is_empty() {
+            if ack_due {
+                self.send_empty_ack(now, conn, out);
+                self.mindelay_clock = None;
+            }
+            if send_due {
+                self.next_send_time = None;
+                self.mindelay_clock = None;
+                // Contents are identical even if `same_as` could not tell;
+                // adopt the current state so timers settle.
+                if let Some(b) = self.sent.back_mut() {
+                    b.state = self.current.clone();
+                }
+            }
+        } else {
+            self.send_to_receiver(diff, now, conn, out);
+            self.mindelay_clock = None;
+        }
+    }
+
+    fn attempt_prospective_resend_optimization(&mut self, proposed: &mut Vec<u8>) {
+        if self.assumed == 0 {
+            return;
+        }
+        let resend = self.current.diff_from(&self.sent[0].state);
+        // Resend from the known state if that is no bigger, or bigger by at
+        // most 100 bytes while still under 1000 bytes.
+        if resend.len() <= proposed.len() || (resend.len() < 1000 && resend.len() - proposed.len() < 100) {
+            self.assumed = 0;
+            *proposed = resend;
+        }
+    }
+
+    fn send_empty_ack(&mut self, now: u64, conn: &mut Connection, out: &mut Vec<Vec<u8>>) {
+        let new_num = if self.shutdown_in_progress {
+            SHUTDOWN_NUM
+        } else {
+            self.back().num + 1
+        };
+        let old_num = self.sent[self.assumed].num;
+        self.add_sent_state(now, new_num);
+        self.send_in_fragments(Vec::new(), old_num, new_num, now, conn, out);
+        self.next_ack_time = now + ACK_INTERVAL;
+        self.next_send_time = None;
+    }
+
+    fn send_to_receiver(&mut self, diff: Vec<u8>, now: u64, conn: &mut Connection, out: &mut Vec<Vec<u8>>) {
+        let mut new_num = if self.current.same_as(&self.back().state) {
+            self.back().num
+        } else {
+            self.back().num + 1
+        };
+        if self.shutdown_in_progress {
+            new_num = SHUTDOWN_NUM;
+        }
+        let old_num = self.sent[self.assumed].num;
+        if new_num == self.back().num {
+            if let Some(b) = self.sent.back_mut() {
+                b.timestamp = now;
+            }
+        } else {
+            self.add_sent_state(now, new_num);
+        }
+        self.send_in_fragments(diff, old_num, new_num, now, conn, out);
+        self.assumed = self.sent.len() - 1;
+        self.next_ack_time = now + ACK_INTERVAL;
+        self.next_send_time = None;
+    }
+
+    fn send_in_fragments(
+        &mut self,
+        diff: Vec<u8>,
+        old_num: u64,
+        new_num: u64,
+        now: u64,
+        conn: &mut Connection,
+        out: &mut Vec<Vec<u8>>,
+    ) {
+        let inst = Instruction {
+            old_num,
+            new_num,
+            throwaway_num: self.sent[0].num,
+            diff,
+        };
+        if new_num == SHUTDOWN_NUM {
+            self.shutdown_tries += 1;
+        }
+        let max_data = conn.payload_budget().saturating_sub(Fragment::MAX_HEADER + 10 + 1 + CHAFF_MAX);
+        let frags = self.fragmenter.fragment(&inst, max_data);
+        if frags.len() > 1 && new_num != SHUTDOWN_NUM {
+            self.in_flight = Some(InFlight {
+                new_num,
+                fragments: frags.clone(),
+            });
+        }
+        self.emit(&frags, now, conn, out);
+        self.pending_data_ack = false;
+    }
+
+    fn emit(&mut self, frags: &[Fragment], now: u64, conn: &mut Connection, out: &mut Vec<Vec<u8>>) {
+        for f in frags {
+            let mut w = Writer::with_capacity(f.data.len() + 32);
+            w.varint(self.ack_num);
+            f.write(&mut w);
+            // Chaff: random-length padding so packet sizes leak less about
+            // what was typed.
+            let mut chaff = [0u8; CHAFF_MAX];
+            random_bytes(&mut chaff[..1]);
+            let n = usize::from(chaff[0]) % (CHAFF_MAX + 1);
+            random_bytes(&mut chaff[..n]);
+            w.raw(&chaff[..n]);
+            out.push(conn.seal(&w.finish(), now));
+        }
+        self.last_ack_sent = self.ack_num;
+        self.pending_data_ack = false;
+    }
+
+    fn process_acknowledgment_through(&mut self, ack_num: u64) {
+        // Ignore acks for states we have already culled.
+        if self.sent.iter().any(|s| s.num == ack_num) {
+            while self.sent.len() > 1 && self.sent[0].num < ack_num {
+                self.sent.pop_front();
+            }
+            self.assumed = 0;
+        }
+    }
+}
+
+/// Events surfaced by [`Transport::recv`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RecvOutcome {
+    /// A new remote state became available.
+    pub new_state: bool,
+    /// The server-side peer address changed.
+    pub roamed: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TransportError {
+    #[error(transparent)]
+    Recv(#[from] RecvError),
+    #[error("malformed packet: {0}")]
+    Wire(#[from] WireError),
+}
+
+/// One end of an SSP session.
+pub struct Transport<L: SyncState, R: SyncState> {
+    conn: Connection,
+    sender: Sender<L>,
+    received: VecDeque<Timestamped<R>>,
+    assembler: Assembler,
+    receiver_quench_timer: u64,
+    last_receiver_state: R,
+}
+
+impl<L: SyncState, R: SyncState> Transport<L, R> {
+    pub fn new(conn: Connection, local: L, remote: R, now: u64) -> Self {
+        let mut received = VecDeque::new();
+        received.push_back(Timestamped {
+            timestamp: now,
+            num: 0,
+            state: remote.clone(),
+        });
+        Self {
+            conn,
+            sender: Sender::new(local, now),
+            received,
+            assembler: Assembler::default(),
+            receiver_quench_timer: 0,
+            last_receiver_state: remote,
+        }
+    }
+
+    /// Minimum delay between a local change and sending it (ms).
+    pub const fn set_send_delay(&mut self, ms: u64) {
+        self.sender.send_mindelay = ms;
+    }
+
+    pub const fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub const fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
+    pub const fn current_state(&self) -> &L {
+        &self.sender.current
+    }
+
+    pub const fn current_state_mut(&mut self) -> &mut L {
+        &mut self.sender.current
+    }
+
+    pub fn set_current_state(&mut self, s: L) {
+        self.sender.current = s;
+    }
+
+    /// The newest remote state received.
+    pub fn latest_remote(&self) -> &Timestamped<R> {
+        &self.received[self.received.len() - 1]
+    }
+
+    pub fn remote_state_num(&self) -> u64 {
+        self.latest_remote().num
+    }
+
+    /// Diff between the state last fetched with this method and the newest
+    /// remote state; used by the server to feed new keystrokes to the pty.
+    pub fn take_remote_diff(&mut self) -> Vec<u8> {
+        let newest = &self.received[self.received.len() - 1].state;
+        let diff = newest.diff_from(&self.last_receiver_state);
+        let oldest = self.received[0].state.clone();
+        for s in &mut self.received {
+            s.state.subtract(&oldest);
+        }
+        self.last_receiver_state = self.received[self.received.len() - 1].state.clone();
+        diff
+    }
+
+    /// Milliseconds until [`Transport::tick`] has work to do, or `None` if
+    /// there is no peer yet.
+    pub fn wait_time(&mut self, now: u64) -> Option<u64> {
+        self.sender.wait_time(now, &self.conn)
+    }
+
+    /// Run timers; returns datagrams to send to [`Connection::remote_addr`].
+    pub fn tick(&mut self, now: u64) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        self.sender.tick(now, &mut self.conn, &mut out);
+        out
+    }
+
+    /// Process one incoming datagram.
+    ///
+    /// # Errors
+    /// Returns an error for forged or malformed datagrams; callers should
+    /// log and otherwise ignore these.
+    pub fn recv(&mut self, datagram: &[u8], from: SocketAddr, now: u64) -> Result<RecvOutcome, TransportError> {
+        let rx = self.conn.open(datagram, from, now)?;
+        let mut outcome = RecvOutcome {
+            new_state: false,
+            roamed: rx.roamed,
+        };
+        let mut r = Reader::new(&rx.payload);
+        let ack_num = r.varint()?;
+        let frag = Fragment::read(&mut r)?;
+        self.sender.process_acknowledgment_through(ack_num);
+
+        let Some(inst) = self.assembler.add(frag)? else {
+            return Ok(outcome);
+        };
+
+        // Already have it?
+        if self.received.iter().any(|s| s.num == inst.new_num) {
+            return Ok(outcome);
+        }
+        // Need the reference state (security-sensitive: this is how
+        // idempotency is enforced).
+        let Some(reference) = self.received.iter().find(|s| s.num == inst.old_num) else {
+            return Ok(outcome);
+        };
+        let mut new_state = reference.state.clone();
+        if !inst.diff.is_empty() {
+            new_state.apply_diff(&inst.diff)?;
+        }
+
+        // Throw away states the sender will never reference again, keeping
+        // at least one.
+        while self.received.len() > 1 && self.received[0].num < inst.throwaway_num {
+            self.received.pop_front();
+        }
+        if self.received.len() > MAX_RECEIVED_STATES {
+            if now < self.receiver_quench_timer {
+                return Ok(outcome);
+            }
+            self.receiver_quench_timer = now + 15_000;
+        }
+
+        let ts = Timestamped {
+            timestamp: now,
+            num: inst.new_num,
+            state: new_state,
+        };
+        if let Some(pos) = self.received.iter().position(|s| s.num > ts.num) {
+            // Out-of-order arrival: insert, but do not ack or announce.
+            self.received.insert(pos, ts);
+            return Ok(outcome);
+        }
+        self.received.push_back(ts);
+        self.sender.ack_num = inst.new_num;
+        self.sender.last_heard = now;
+        if !inst.diff.is_empty() {
+            self.sender.pending_data_ack = true;
+        }
+        outcome.new_state = true;
+        Ok(outcome)
+    }
+
+    pub const fn start_shutdown(&mut self, now: u64) {
+        if !self.sender.shutdown_in_progress {
+            self.sender.shutdown_in_progress = true;
+            self.sender.shutdown_start = now;
+        }
+    }
+
+    pub const fn shutdown_in_progress(&self) -> bool {
+        self.sender.shutdown_in_progress
+    }
+
+    pub fn shutdown_acknowledged(&self) -> bool {
+        self.sender.sent[0].num == SHUTDOWN_NUM
+    }
+
+    pub const fn shutdown_ack_timed_out(&self, now: u64) -> bool {
+        self.sender.shutdown_in_progress
+            && (self.sender.shutdown_tries >= SHUTDOWN_RETRIES
+                || now.saturating_sub(self.sender.shutdown_start) >= ACTIVE_RETRY_TIMEOUT)
+    }
+
+    /// The peer asked to shut down and we have acknowledged it.
+    pub const fn counterparty_shutdown_ack_sent(&self) -> bool {
+        self.sender.last_ack_sent == SHUTDOWN_NUM
+    }
+
+    /// Timestamp at which our newest acknowledged state was sent.
+    pub fn sent_state_acked_timestamp(&self) -> u64 {
+        self.sender.sent[0].timestamp
+    }
+
+    pub fn sent_state_acked(&self) -> u64 {
+        self.sender.sent[0].num
+    }
+
+    pub fn sent_state_last(&self) -> u64 {
+        self.sender.back().num
+    }
+
+    pub fn send_interval(&self) -> u64 {
+        Sender::<L>::send_interval(&self.conn)
+    }
+}

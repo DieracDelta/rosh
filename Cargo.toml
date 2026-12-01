@@ -1,0 +1,46 @@
+[package]
+name = "rosh"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Mobile shell: roaming, loss-tolerant remote terminal with local echo prediction (mosh rewrite)"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "rosh"
+path = "src/bin/rosh.rs"
+
+[[bin]]
+name = "rosh-server"
+path = "src/bin/rosh-server.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+clap = { version = "4.5", features = ["derive"] }
+getrandom = "0.3"
+miniz_oxide = "0.8"
+rustix = { version = "1", features = ["event", "fs", "net", "process", "pty", "stdio", "termios"] }
+signal-hook = "0.3"
+thiserror = "2"
+unicode-width = "0.2"
+vte = { version = "0.15", default-features = false }
+
+[dev-dependencies]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[lints.rust]
+unsafe_code = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
+unused_lifetimes = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+todo = "deny"
+dbg_macro = "deny"

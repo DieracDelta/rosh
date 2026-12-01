@@ -1,0 +1,284 @@
+//! Datagram layer: encryption, sequence numbers, RTT estimation and roaming.
+//!
+//! This is "sans-IO": it turns payloads into datagrams and back, but never
+//! touches a socket or reads the clock. The event loops own the sockets and
+//! pass the current time in. That makes the whole protocol stack testable
+//! with a simulated, lossy network and a fake clock (see `tests/`), which
+//! mosh's design (timestamps read from a global, sockets owned deep inside
+//! `Connection`) does not allow.
+
+use std::net::SocketAddr;
+
+use crate::crypto::{Direction, Key, OVERHEAD, Opened, Session};
+use crate::wire::{Reader, Writer};
+
+/// Datagram payload ceiling. 1200 bytes fits every path with an IPv6
+/// minimum MTU of 1280 (and the QUIC-style conservative default), including
+/// most VPN and tunnel encapsulations, without relying on PMTU discovery.
+/// See mosh #299 where 1280-byte IP packets silently failed over IPsec.
+pub const DEFAULT_DATAGRAM_SIZE: usize = 1200;
+/// Fallback when the kernel reports `EMSGSIZE`.
+pub const FALLBACK_DATAGRAM_SIZE: usize = 500;
+/// Receive buffer size; anything larger is not ours.
+pub const RECEIVE_MTU: usize = 2048;
+/// Timestamps (4 bytes) added by this layer.
+const TIMESTAMP_BYTES: usize = 4;
+
+pub const MIN_RTO: u64 = 50;
+pub const MAX_RTO: u64 = 1000;
+/// Penalty applied to echoed timestamps when ECN reports congestion.
+const NO_TIMESTAMP: u16 = u16::MAX;
+
+#[must_use]
+pub fn timestamp16(now: u64) -> u16 {
+    let ts = (now % 65536) as u16;
+    if ts == NO_TIMESTAMP { 0 } else { ts }
+}
+
+#[must_use]
+pub const fn timestamp_diff(new: u16, old: u16) -> u16 {
+    new.wrapping_sub(old)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RecvError {
+    #[error(transparent)]
+    Crypto(#[from] crate::crypto::CryptoError),
+    #[error("packet direction mismatch (reflected packet?)")]
+    WrongDirection,
+    #[error("malformed packet")]
+    Malformed,
+}
+
+/// Outcome of a successfully authenticated datagram.
+#[derive(Debug)]
+pub struct Received {
+    pub payload: Vec<u8>,
+    /// The packet was older than one already seen. Its payload is still
+    /// usable (state sync is idempotent) but it did not update timing or
+    /// the peer address.
+    pub out_of_order: bool,
+    /// The remote address changed (server side roaming).
+    pub roamed: bool,
+}
+
+pub struct Connection {
+    session: Session,
+    direction: Direction,
+    next_seq: u64,
+    expected_receiver_seq: u64,
+    saved_timestamp: Option<(u16, u64)>,
+    srtt: f64,
+    rttvar: f64,
+    rtt_hit: bool,
+    last_heard: Option<u64>,
+    remote_addr: Option<SocketAddr>,
+    is_server: bool,
+    datagram_size: usize,
+}
+
+impl Connection {
+    #[must_use]
+    pub fn new_server(key: &Key) -> Self {
+        Self::new(key, true, None)
+    }
+
+    #[must_use]
+    pub fn new_client(key: &Key, remote: SocketAddr) -> Self {
+        Self::new(key, false, Some(remote))
+    }
+
+    fn new(key: &Key, is_server: bool, remote_addr: Option<SocketAddr>) -> Self {
+        Self {
+            session: Session::new(key),
+            direction: if is_server {
+                Direction::ToClient
+            } else {
+                Direction::ToServer
+            },
+            next_seq: 0,
+            expected_receiver_seq: 0,
+            saved_timestamp: None,
+            srtt: 1000.0,
+            rttvar: 500.0,
+            rtt_hit: false,
+            last_heard: None,
+            remote_addr,
+            is_server,
+            datagram_size: DEFAULT_DATAGRAM_SIZE,
+        }
+    }
+
+    /// Bytes available to the layer above for one datagram.
+    #[must_use]
+    pub const fn payload_budget(&self) -> usize {
+        self.datagram_size - OVERHEAD - TIMESTAMP_BYTES
+    }
+
+    pub fn set_datagram_size(&mut self, size: usize) {
+        self.datagram_size = size.clamp(256, 65000);
+    }
+
+    /// Called when the kernel rejected a datagram as too large.
+    pub fn shrink_datagram_size(&mut self) {
+        self.datagram_size = self.datagram_size.min(FALLBACK_DATAGRAM_SIZE);
+    }
+
+    #[must_use]
+    pub const fn remote_addr(&self) -> Option<SocketAddr> {
+        self.remote_addr
+    }
+
+    pub fn forget_remote(&mut self) {
+        self.remote_addr = None;
+    }
+
+    #[must_use]
+    pub const fn last_heard(&self) -> Option<u64> {
+        self.last_heard
+    }
+
+    #[must_use]
+    pub const fn srtt(&self) -> f64 {
+        self.srtt
+    }
+
+    /// Retransmission timeout (RFC 6298 style).
+    #[must_use]
+    pub fn rto(&self) -> u64 {
+        // Both terms are non-negative and small; truncation is intended.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let rto = (self.srtt + 4.0 * self.rttvar).ceil() as u64;
+        rto.clamp(MIN_RTO, MAX_RTO)
+    }
+
+    /// Wrap a payload into an encrypted datagram.
+    pub fn seal(&mut self, payload: &[u8], now: u64) -> Vec<u8> {
+        let mut reply = NO_TIMESTAMP;
+        if let Some((ts, at)) = self.saved_timestamp
+            && now.saturating_sub(at) < 1000
+        {
+            // Echo the peer's timestamp, corrected for how long we held it.
+            reply = ts.wrapping_add((now - at) as u16);
+            if reply == NO_TIMESTAMP {
+                reply = 0;
+            }
+            self.saved_timestamp = None;
+        }
+        let mut w = Writer::with_capacity(payload.len() + TIMESTAMP_BYTES);
+        w.u16(timestamp16(now)).u16(reply).raw(payload);
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.session.seal(self.direction, seq, &w.finish())
+    }
+
+    /// Authenticate and unwrap a datagram from `from`.
+    ///
+    /// # Errors
+    /// Fails for forged, reflected, or malformed datagrams. Such errors
+    /// should be ignored by the caller: they are noise, not fatal.
+    pub fn open(&mut self, datagram: &[u8], from: SocketAddr, now: u64) -> Result<Received, RecvError> {
+        let Opened {
+            direction,
+            seq,
+            plaintext,
+        } = self.session.open(datagram)?;
+        if direction != self.direction.opposite() {
+            return Err(RecvError::WrongDirection);
+        }
+        let mut r = Reader::new(&plaintext);
+        let ts = r.u16().map_err(|_| RecvError::Malformed)?;
+        let ts_reply = r.u16().map_err(|_| RecvError::Malformed)?;
+        let payload = r.rest().to_vec();
+
+        if seq < self.expected_receiver_seq {
+            // Replayed or reordered: usable payload, but must not drive
+            // timing or roaming (that would let an attacker redirect us).
+            return Ok(Received {
+                payload,
+                out_of_order: true,
+                roamed: false,
+            });
+        }
+        self.expected_receiver_seq = seq + 1;
+
+        if ts != NO_TIMESTAMP {
+            self.saved_timestamp = Some((ts, now));
+        }
+        if ts_reply != NO_TIMESTAMP {
+            let r = f64::from(timestamp_diff(timestamp16(now), ts_reply));
+            if r < 5000.0 {
+                if self.rtt_hit {
+                    const ALPHA: f64 = 1.0 / 8.0;
+                    const BETA: f64 = 1.0 / 4.0;
+                    self.rttvar = (1.0 - BETA) * self.rttvar + BETA * (self.srtt - r).abs();
+                    self.srtt = (1.0 - ALPHA) * self.srtt + ALPHA * r;
+                } else {
+                    self.srtt = r;
+                    self.rttvar = r / 2.0;
+                    self.rtt_hit = true;
+                }
+            }
+        }
+        self.last_heard = Some(now);
+
+        let mut roamed = false;
+        if self.is_server && self.remote_addr != Some(from) {
+            self.remote_addr = Some(from);
+            roamed = true;
+        }
+        Ok(Received {
+            payload,
+            out_of_order: false,
+            roamed,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(p: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], p))
+    }
+
+    #[test]
+    fn roundtrip_rtt_and_roaming() {
+        let key = Key::generate().expect("rng");
+        let mut server = Connection::new_server(&key);
+        let mut client = Connection::new_client(&key, addr(1));
+
+        let d = client.seal(b"hi", 1000);
+        let r = server.open(&d, addr(5000), 1010).expect("open");
+        assert_eq!(r.payload, b"hi");
+        assert!(r.roamed);
+        assert_eq!(server.remote_addr(), Some(addr(5000)));
+
+        let d = server.seal(b"yo", 1020);
+        let r = client.open(&d, addr(1), 1100).expect("open");
+        assert_eq!(r.payload, b"yo");
+        // 1100 - 1000 = 100ms measured, minus the 10ms the server held it.
+        assert!((client.srtt() - 90.0).abs() < 1.0, "srtt {}", client.srtt());
+
+        // Client roams: new source address is picked up.
+        let d = client.seal(b"moved", 1200);
+        let r = server.open(&d, addr(6000), 1210).expect("open");
+        assert!(r.roamed);
+        // Replayed old packet from another address must not redirect.
+        let old = client.seal(b"x", 1300);
+        let newer = client.seal(b"y", 1301);
+        server.open(&newer, addr(6000), 1310).expect("open");
+        let r = server.open(&old, addr(7777), 1311).expect("open");
+        assert!(r.out_of_order);
+        assert_eq!(server.remote_addr(), Some(addr(6000)));
+    }
+
+    #[test]
+    fn reflected_packets_rejected() {
+        let key = Key::generate().expect("rng");
+        let mut client = Connection::new_client(&key, addr(1));
+        let d = client.seal(b"hi", 0);
+        assert!(matches!(client.open(&d, addr(1), 0), Err(RecvError::WrongDirection)));
+    }
+}

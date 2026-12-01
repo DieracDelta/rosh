@@ -1,0 +1,775 @@
+//! VT/xterm emulation on top of a [`Framebuffer`].
+//!
+//! Escape sequence parsing is done by the `vte` crate (Alacritty's
+//! implementation of Paul Williams' DEC parser state machine), which is
+//! fuzzed and used by several terminals. mosh carries its own parser and
+//! action classes (~1k lines with a heap-allocated, virtually dispatched
+//! `Action` per byte).
+
+use super::cell::{Color, Hyperlink, char_width};
+use super::framebuffer::{Charset, Framebuffer};
+use std::sync::Arc;
+
+/// Largest OSC string accepted (OSC 52 clipboard payloads can be big).
+pub const OSC_MAX: usize = 1 << 16;
+const TITLE_MAX: usize = 1024;
+
+/// Escape-sequence parser state. Boxed: the OSC buffer is inline.
+pub struct Parser(Box<vte::Parser<OSC_MAX>>);
+
+impl Default for Parser {
+    fn default() -> Self {
+        Self(Box::new(vte::Parser::new_with_size()))
+    }
+}
+
+impl std::fmt::Debug for Parser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Parser")
+    }
+}
+
+impl Parser {
+    /// Feed terminal output into the framebuffer. Replies the terminal
+    /// would send to the application (e.g. cursor position reports) are
+    /// appended to `to_host`.
+    pub fn feed(&mut self, fb: &mut Framebuffer, to_host: &mut Vec<u8>, bytes: &[u8]) {
+        let mut p = Performer { fb, to_host };
+        self.0.advance(&mut p, bytes);
+    }
+}
+
+struct Performer<'a> {
+    fb: &'a mut Framebuffer,
+    to_host: &'a mut Vec<u8>,
+}
+
+fn dec_special_graphics(c: char) -> char {
+    match c {
+        '`' => '◆',
+        'a' => '▒',
+        'b' => '␉',
+        'c' => '␌',
+        'd' => '␍',
+        'e' => '␊',
+        'f' => '°',
+        'g' => '±',
+        'h' => '␤',
+        'i' => '␋',
+        'j' => '┘',
+        'k' => '┐',
+        'l' => '┌',
+        'm' => '└',
+        'n' => '┼',
+        'o' => '⎺',
+        'p' => '⎻',
+        'q' => '─',
+        'r' => '⎼',
+        's' => '⎽',
+        't' => '├',
+        'u' => '┤',
+        'v' => '┴',
+        'w' => '┬',
+        'x' => '│',
+        'y' => '≤',
+        'z' => '≥',
+        '{' => 'π',
+        '|' => '≠',
+        '}' => '£',
+        '~' => '·',
+        _ => c,
+    }
+}
+
+/// CSI parameters with mosh/xterm defaulting (0 or missing => default).
+struct Params {
+    v: Vec<Vec<u16>>,
+}
+
+impl Params {
+    fn get(&self, n: usize, default: i64) -> i64 {
+        match self.v.get(n).and_then(|p| p.first()) {
+            Some(&x) if x >= 1 => i64::from(x),
+            _ => default,
+        }
+    }
+
+    /// Raw value, 0 if missing.
+    fn raw(&self, n: usize) -> u16 {
+        self.v.get(n).and_then(|p| p.first()).copied().unwrap_or(0)
+    }
+
+    fn len(&self) -> usize {
+        self.v.len()
+    }
+}
+
+impl Performer<'_> {
+    fn ds(&mut self) -> &mut super::framebuffer::DrawState {
+        &mut self.fb.ds
+    }
+
+    fn clear_line(&mut self, row: usize, start: usize, end_inclusive: usize) {
+        let w = self.fb.width();
+        let end = end_inclusive.min(w - 1);
+        if start > end {
+            return;
+        }
+        let bg = self.fb.ds.background();
+        let r = self.fb.row_mut(row);
+        r.clear_wide_overlap(start, bg);
+        for c in &mut r.cells[start..=end] {
+            c.reset(bg);
+        }
+        if end == w - 1 {
+            r.wrap = false;
+        }
+    }
+
+    fn ht_n(&mut self, count: i64) {
+        let col = self.fb.ds.next_tab(count);
+        // HT is the only operation that preserves, but does not set, the
+        // pending-wrap state. It also starts a new grapheme.
+        let saved = self.fb.ds.next_print_will_wrap;
+        self.ds().move_col(col as i64, false, false);
+        self.fb.ds.next_print_will_wrap = saved;
+    }
+
+    fn linefeed(&mut self) {
+        self.fb.move_rows_autoscroll(1);
+    }
+
+    fn reverse_index(&mut self) {
+        self.fb.move_rows_autoscroll(-1);
+    }
+
+    fn set_dec_mode(&mut self, p: u16, on: bool) {
+        let ds = &mut self.fb.ds;
+        match p {
+            1 => ds.application_mode_cursor_keys = on,
+            3 => {
+                // 80/132 column switch: ignore, but clear the screen.
+                ds.move_row(0, false);
+                ds.move_col(0, false, false);
+                for y in 0..self.fb.height() {
+                    self.fb.reset_row(y);
+                }
+            }
+            5 => ds.reverse_video = on,
+            6 => {
+                ds.origin_mode = on;
+                ds.move_row(0, false);
+                ds.move_col(0, false, false);
+            }
+            7 => ds.auto_wrap_mode = on,
+            25 => ds.cursor_visible = on,
+            9 | 1000..=1003 => ds.mouse_reporting_mode = if on { p } else { 0 },
+            1004 => ds.mouse_focus_event = on,
+            1005 | 1006 | 1015 => ds.mouse_encoding_mode = if on { p } else { 0 },
+            1007 => ds.mouse_alternate_scroll = on,
+            2004 => ds.bracketed_paste = on,
+            47 => {
+                if on {
+                    self.fb.enter_alt_screen(false);
+                } else {
+                    self.fb.leave_alt_screen(false);
+                }
+            }
+            1047 => {
+                if on {
+                    self.fb.enter_alt_screen(false);
+                } else {
+                    self.fb.leave_alt_screen(false);
+                }
+            }
+            1048 => {
+                if on {
+                    ds.save_cursor();
+                } else {
+                    ds.restore_cursor();
+                }
+            }
+            1049 => {
+                if on {
+                    self.fb.enter_alt_screen(true);
+                } else {
+                    self.fb.leave_alt_screen(true);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn sgr(&mut self, params: &Params) {
+        let r = &mut self.fb.ds.renditions;
+        if params.len() == 0 {
+            r.apply_sgr(0);
+            return;
+        }
+        let mut i = 0;
+        while i < params.len() {
+            let sub = &params.v[i];
+            let p = sub.first().copied().unwrap_or(0);
+            if p == 38 || p == 48 || p == 58 {
+                // Extended colors, either colon sub-parameters (38:2::r:g:b,
+                // 38:5:n) or semicolon-separated (38;2;r;g;b, 38;5;n).
+                let (color, consumed) = if sub.len() > 1 {
+                    (parse_ext_color(&sub[1..], true), 1)
+                } else {
+                    let rest: Vec<u16> = params.v[i + 1..].iter().map(|s| s.first().copied().unwrap_or(0)).collect();
+                    let n = match rest.first() {
+                        Some(5) => 2,
+                        Some(2) => 4,
+                        _ => 0,
+                    };
+                    (parse_ext_color(&rest, false), 1 + n)
+                };
+                if let Some(c) = color {
+                    match p {
+                        38 => r.fg = c,
+                        48 => r.bg = c,
+                        _ => {} // underline color: not tracked
+                    }
+                }
+                i += consumed;
+                continue;
+            }
+            r.apply_sgr(p);
+            i += 1;
+        }
+    }
+
+    fn osc(&mut self, params: &[&[u8]]) {
+        let Some(cmd) = params.first() else { return };
+        let join_from = |n: usize| -> String {
+            let parts: Vec<String> = params
+                .iter()
+                .skip(n)
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+                .collect();
+            parts.join(";")
+        };
+        match *cmd {
+            b"0" | b"1" | b"2" | b"" => {
+                let mut title = join_from(1);
+                if title.len() > TITLE_MAX {
+                    let mut end = TITLE_MAX;
+                    while !title.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    title.truncate(end);
+                }
+                self.fb.set_title_initialized();
+                if *cmd != b"2" {
+                    self.fb.set_icon_name(title.clone());
+                }
+                if *cmd != b"1" {
+                    self.fb.set_window_title(title);
+                }
+            }
+            b"52" => {
+                // OSC 52 ; selection ; base64-data. Queries ("?") are not
+                // forwarded: a remote program must not read the local
+                // clipboard.
+                if params.len() >= 3 && params[2] != b"?" {
+                    let data = String::from_utf8_lossy(params[2]);
+                    if data.len() < OSC_MAX - 16 {
+                        self.fb.set_clipboard(&data);
+                    }
+                }
+            }
+            b"8" => {
+                if params.len() >= 3 {
+                    let url = join_from(2);
+                    let printable = |s: &str| s.bytes().all(|b| (32..=126).contains(&b));
+                    let link_params = String::from_utf8_lossy(params[1]).into_owned();
+                    if url.is_empty() {
+                        self.fb.ds.hyperlink = None;
+                    } else if printable(&url) && printable(&link_params) {
+                        self.fb.ds.hyperlink = Some(Arc::new(Hyperlink {
+                            params: link_params,
+                            url,
+                        }));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_ext_color(v: &[u16], colon: bool) -> Option<Color> {
+    match v.first()? {
+        5 => v.get(1).map(|&n| Color::Indexed(u8::try_from(n).unwrap_or(255))),
+        2 => {
+            // Colon form may include a color-space id: 38:2:<cs>:r:g:b.
+            let rgb = if colon && v.len() >= 5 { &v[2..5] } else { v.get(1..4)? };
+            let c = |x: u16| u8::try_from(x).unwrap_or(255);
+            Some(Color::Rgb(c(rgb[0]), c(rgb[1]), c(rgb[2])))
+        }
+        _ => None,
+    }
+}
+
+impl vte::Perform for Performer<'_> {
+    fn print(&mut self, c: char) {
+        let c = if self.fb.ds.active_charset() == Charset::DecSpecialGraphics {
+            dec_special_graphics(c)
+        } else {
+            c
+        };
+        let Some(width) = char_width(c) else {
+            return; // unprintable
+        };
+        let fb = &mut *self.fb;
+        match width {
+            0 => {
+                let Some(cell) = fb.combining_cell_mut() else {
+                    return;
+                };
+                if cell.is_empty() {
+                    // A combining character with nothing to combine with is
+                    // drawn on a no-break space, printed like any other
+                    // character so wrapping and wide-char rules apply.
+                    vte::Perform::print(self, '\u{a0}');
+                    if let Some(cell) = self.fb.combining_cell_mut() {
+                        cell.append(c);
+                    }
+                } else {
+                    cell.append(c);
+                }
+            }
+            1 | 2 => {
+                let w = fb.width();
+                if fb.ds.auto_wrap_mode && fb.ds.next_print_will_wrap {
+                    let r = fb.ds.cursor_row();
+                    fb.row_mut(r).wrap = true;
+                    fb.ds.move_col(0, false, false);
+                    fb.move_rows_autoscroll(1);
+                } else if fb.ds.auto_wrap_mode && width == 2 && fb.ds.cursor_col() == w - 1 {
+                    // Wrap a wide char if it does not fit, even without the
+                    // pending-wrap flag.
+                    let r = fb.ds.cursor_row();
+                    fb.reset_cell(r, w - 1);
+                    fb.row_mut(r).wrap = false;
+                    fb.ds.move_col(0, false, false);
+                    fb.move_rows_autoscroll(1);
+                }
+                let (row, col) = (fb.ds.cursor_row(), fb.ds.cursor_col());
+                if width == 2 && col == w - 1 {
+                    // No room and no autowrap: cannot display.
+                    return;
+                }
+                if fb.ds.insert_mode {
+                    for _ in 0..width {
+                        fb.insert_cell(row, col);
+                    }
+                }
+                let rend = fb.ds.renditions;
+                let link = fb.ds.hyperlink.clone();
+                let bg = fb.ds.background();
+                fb.row_mut(row).clear_wide_overlap(col, bg);
+                if width == 1 && fb.cell(row, col).wide && col + 1 < w {
+                    // Overwriting the left half of a wide character erases
+                    // its right half.
+                    fb.reset_cell(row, col + 1);
+                }
+                {
+                    let cell = fb.cell_mut(row, col);
+                    cell.reset(bg);
+                    cell.set_char(c);
+                    cell.wide = width == 2;
+                    cell.renditions = rend;
+                    cell.hyperlink = link;
+                }
+                if width == 2 && col + 1 < w {
+                    // The right half of a wide character is a canonical
+                    // blank placeholder; it is never drawn.
+                    *fb.cell_mut(row, col + 1) = super::cell::Cell::default();
+                }
+                fb.ds.move_col(width as i64, true, true);
+            }
+            _ => {}
+        }
+    }
+
+    fn execute(&mut self, byte: u8) {
+        if byte != 0x09 {
+            self.fb.ds.next_print_will_wrap = false;
+        }
+        match byte {
+            0x07 => self.fb.ring_bell(),
+            0x08 => self.ds().move_col(-1, true, false),
+            0x09 => self.ht_n(1),
+            0x0a..=0x0c => self.linefeed(),
+            0x0d => self.ds().move_col(0, false, false),
+            0x0e => self.fb.ds.shift_out = true,
+            0x0f => self.fb.ds.shift_out = false,
+            _ => {}
+        }
+    }
+
+    fn csi_dispatch(&mut self, params: &vte::Params, intermediates: &[u8], ignore: bool, action: char) {
+        if ignore {
+            return;
+        }
+        let p = Params {
+            v: params.iter().map(<[u16]>::to_vec).collect(),
+        };
+        let keeps_wrap = matches!(
+            (intermediates, action),
+            ([], 'I' | 'Z' | 'g' | 'm') | ([b'?'], 'h' | 'l')
+        );
+        if !keeps_wrap {
+            self.fb.ds.next_print_will_wrap = false;
+        }
+        let fb = &mut *self.fb;
+        match (intermediates, action) {
+            ([], 'A') => fb.ds.move_row(-p.get(0, 1), true),
+            ([], 'B' | 'e') => fb.ds.move_row(p.get(0, 1), true),
+            ([], 'C' | 'a') => fb.ds.move_col(p.get(0, 1), true, false),
+            ([], 'D') => fb.ds.move_col(-p.get(0, 1), true, false),
+            ([], 'E') => {
+                fb.ds.move_row(p.get(0, 1), true);
+                fb.ds.move_col(0, false, false);
+            }
+            ([], 'F') => {
+                fb.ds.move_row(-p.get(0, 1), true);
+                fb.ds.move_col(0, false, false);
+            }
+            ([], 'H' | 'f') => {
+                fb.ds.move_row(p.get(0, 1) - 1, false);
+                fb.ds.move_col(p.get(1, 1) - 1, false, false);
+            }
+            ([], 'G' | '`') => fb.ds.move_col(p.get(0, 1) - 1, false, false),
+            ([], 'd') => fb.ds.move_row(p.get(0, 1) - 1, false),
+            ([], 'J') => {
+                let (row, col, h) = (fb.ds.cursor_row(), fb.ds.cursor_col(), fb.height());
+                match p.raw(0) {
+                    0 => {
+                        self.clear_line(row, col, usize::MAX);
+                        for y in row + 1..h {
+                            self.fb.reset_row(y);
+                        }
+                    }
+                    1 => {
+                        for y in 0..row {
+                            self.fb.reset_row(y);
+                        }
+                        self.clear_line(row, 0, col);
+                    }
+                    2 | 3 => {
+                        for y in 0..h {
+                            self.fb.reset_row(y);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ([], 'K') => {
+                let (row, col) = (fb.ds.cursor_row(), fb.ds.cursor_col());
+                match p.raw(0) {
+                    0 => self.clear_line(row, col, usize::MAX),
+                    1 => self.clear_line(row, 0, col),
+                    2 => self.fb.reset_row(row),
+                    _ => {}
+                }
+            }
+            ([], 'X') => {
+                let (row, col) = (fb.ds.cursor_row(), fb.ds.cursor_col());
+                let n = p.get(0, 1) as usize;
+                self.clear_line(row, col, col.saturating_add(n - 1));
+            }
+            ([], 'L') => {
+                let row = fb.ds.cursor_row();
+                fb.insert_line(row, p.get(0, 1) as usize);
+                fb.ds.move_col(0, false, false);
+            }
+            ([], 'M') => {
+                let row = fb.ds.cursor_row();
+                fb.delete_line(row, p.get(0, 1) as usize);
+                fb.ds.move_col(0, false, false);
+            }
+            ([], '@') => {
+                let (row, col) = (fb.ds.cursor_row(), fb.ds.cursor_col());
+                let n = (p.get(0, 1) as usize).min(fb.width());
+                for _ in 0..n {
+                    fb.insert_cell(row, col);
+                }
+            }
+            ([], 'P') => {
+                let (row, col) = (fb.ds.cursor_row(), fb.ds.cursor_col());
+                let n = (p.get(0, 1) as usize).min(fb.width());
+                for _ in 0..n {
+                    fb.delete_cell(row, col);
+                }
+            }
+            ([], 'S') => fb.scroll(p.get(0, 1).min(fb.height() as i64)),
+            ([], 'T') => fb.scroll(-p.get(0, 1).min(fb.height() as i64)),
+            ([], 'b') => {
+                // REP: repeat the preceding graphic character.
+                let (row, col) = (fb.ds.cursor_row(), fb.ds.cursor_col());
+                if col > 0 {
+                    let prev = fb.cell(row, col - 1).clone();
+                    if let super::cell::Contents::Char(c) = prev.contents {
+                        let n = (p.get(0, 1) as usize).min(fb.width() * fb.height());
+                        for _ in 0..n {
+                            vte::Perform::print(self, c);
+                        }
+                    }
+                }
+            }
+            ([], 'I') => self.ht_n(p.get(0, 1)),
+            ([], 'Z') => self.ht_n(-p.get(0, 1)),
+            ([], 'g') => match p.raw(0) {
+                0 => {
+                    let c = fb.ds.cursor_col();
+                    fb.ds.clear_tab(c);
+                }
+                3 => fb.ds.clear_all_tabs(),
+                _ => {}
+            },
+            ([], 'm') => self.sgr(&p),
+            ([], 'h' | 'l') => {
+                for i in 0..p.len() {
+                    if p.raw(i) == 4 {
+                        fb.ds.insert_mode = action == 'h';
+                    }
+                }
+            }
+            ([b'?'], 'h' | 'l') => {
+                for i in 0..p.len() {
+                    self.set_dec_mode(p.raw(i), action == 'h');
+                }
+            }
+            ([], 'r') => {
+                let h = fb.height() as i64;
+                let top = p.get(0, 1);
+                let bottom = p.get(1, h).min(h);
+                if bottom <= top || top > h {
+                    return; // invalid; xterm ignores
+                }
+                fb.ds.set_scrolling_region((top - 1) as usize, (bottom - 1) as usize);
+                fb.ds.move_row(0, false);
+                fb.ds.move_col(0, false, false);
+            }
+            ([], 's') if p.len() == 0 => fb.ds.save_cursor(),
+            ([], 'u') => fb.ds.restore_cursor(),
+            ([], 'n') => match p.raw(0) {
+                5 => self.to_host.extend_from_slice(b"\x1b[0n"),
+                6 => {
+                    let row = fb.ds.cursor_row() - fb.ds.limit_top() + 1;
+                    let col = fb.ds.cursor_col() + 1;
+                    self.to_host.extend_from_slice(format!("\x1b[{row};{col}R").as_bytes());
+                }
+                _ => {}
+            },
+            ([], 'c') => self.to_host.extend_from_slice(b"\x1b[?62c"),
+            ([b'>'], 'c') => self.to_host.extend_from_slice(b"\x1b[>1;10;0c"),
+            ([b'!'], 'p') => fb.soft_reset(),
+            ([b' '], 'q') => fb.ds.cursor_style = u8::try_from(p.raw(0)).unwrap_or(0).min(6),
+            _ => {}
+        }
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        if ignore || (intermediates.is_empty() && byte == b'\\') {
+            // ST (the terminator of an OSC string) is not an operation and
+            // must not disturb the pending-wrap state.
+            return;
+        }
+        self.fb.ds.next_print_will_wrap = false;
+        match (intermediates, byte) {
+            ([], b'7') => self.fb.ds.save_cursor(),
+            ([], b'8') => self.fb.ds.restore_cursor(),
+            ([], b'c') => self.fb.reset(),
+            ([], b'D') => self.linefeed(),
+            ([], b'E') => {
+                self.ds().move_col(0, false, false);
+                self.linefeed();
+            }
+            ([], b'H') => self.fb.ds.set_tab(),
+            ([], b'M') => self.reverse_index(),
+            ([], b'=') => self.fb.ds.application_keypad = true,
+            ([], b'>') => self.fb.ds.application_keypad = false,
+            ([b'#'], b'8') => {
+                for y in 0..self.fb.height() {
+                    let row = self.fb.row_mut(y);
+                    for c in &mut row.cells {
+                        c.reset(Color::Default);
+                        c.set_char('E');
+                    }
+                }
+            }
+            ([g @ (b'(' | b')')], set) => {
+                let idx = usize::from(*g == b')');
+                self.fb.ds.charsets[idx] = if set == b'0' {
+                    Charset::DecSpecialGraphics
+                } else {
+                    Charset::Ascii
+                };
+            }
+            _ => {}
+        }
+    }
+
+    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        self.osc(params);
+    }
+}
+
+/// Translates the user's keystrokes for the application.
+///
+/// The client always puts the local terminal in application cursor key
+/// mode; the server converts `ESC O A`..`ESC O D` back to `ESC [ A`..
+/// when the application has not asked for application mode. This is done
+/// server-side so that keys are interpreted in the mode in effect when they
+/// reach the application, not when they were typed.
+#[derive(Debug, Default, Clone)]
+pub struct UserInput {
+    state: InputState,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum InputState {
+    #[default]
+    Ground,
+    Esc,
+    Ss3,
+}
+
+impl UserInput {
+    pub fn translate(&mut self, bytes: &[u8], application_cursor_keys: bool, out: &mut Vec<u8>) {
+        for &b in bytes {
+            match self.state {
+                InputState::Ground => {
+                    if b == 0x1b {
+                        self.state = InputState::Esc;
+                    }
+                    out.push(b);
+                }
+                InputState::Esc => {
+                    if b == b'O' {
+                        self.state = InputState::Ss3;
+                    } else {
+                        self.state = if b == 0x1b { InputState::Esc } else { InputState::Ground };
+                        out.push(b);
+                    }
+                }
+                InputState::Ss3 => {
+                    self.state = InputState::Ground;
+                    if !application_cursor_keys && (b'A'..=b'D').contains(&b) {
+                        out.extend_from_slice(&[b'[', b]);
+                    } else {
+                        out.extend_from_slice(&[b'O', b]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(w: usize, h: usize, s: &str) -> Framebuffer {
+        let mut fb = Framebuffer::new(w, h);
+        let mut p = Parser::default();
+        let mut out = Vec::new();
+        p.feed(&mut fb, &mut out, s.as_bytes());
+        fb
+    }
+
+    #[test]
+    fn print_wrap_scroll() {
+        let fb = run(5, 3, "abcdefg\r\nxy\r\n1\r\n2");
+        assert_eq!(fb.text(), "xy\n1\n2\n");
+        let fb = run(5, 3, "abcdefg");
+        assert_eq!(fb.row(0).text(), "abcde");
+        assert!(fb.row(0).wrap);
+        assert_eq!(fb.row(1).text(), "fg");
+    }
+
+    #[test]
+    fn csi_basics() {
+        let fb = run(10, 4, "hello\x1b[2;3HX\x1b[1;1H\x1b[K\x1b[4;1Hlast\x1b[1L");
+        assert_eq!(fb.row(0).text(), "");
+        assert_eq!(fb.row(1).text(), "  X");
+        assert_eq!(fb.row(3).text(), "");
+        let fb = run(10, 2, "\x1b[31;1mred\x1b[0m");
+        assert_eq!(fb.cell(0, 0).renditions.fg, Color::Indexed(1));
+        assert!(fb.cell(0, 0).renditions.has(super::super::cell::attr::BOLD));
+        let fb = run(10, 2, "\x1b[38;2;10;20;30mx\x1b[38:5:200my");
+        assert_eq!(fb.cell(0, 0).renditions.fg, Color::Rgb(10, 20, 30));
+        assert_eq!(fb.cell(0, 1).renditions.fg, Color::Indexed(200));
+    }
+
+    #[test]
+    fn wide_and_combining() {
+        let fb = run(4, 2, "e\u{301}中x");
+        assert_eq!(fb.cell(0, 0).text(), "e\u{301}");
+        assert!(fb.cell(0, 1).wide);
+        assert_eq!(fb.cell(0, 3).text(), "x");
+        let fb = run(3, 2, "ab中");
+        assert_eq!(fb.row(1).text(), "中");
+    }
+
+    #[test]
+    fn alt_screen_restores_primary() {
+        let fb = run(10, 3, "shell$ \x1b[?1049h\x1b[2J\x1b[Hvim stuff\x1b[?1049l");
+        assert_eq!(fb.row(0).text(), "shell$");
+        assert_eq!(fb.ds.cursor_col(), 7);
+    }
+
+    #[test]
+    fn title_and_clipboard() {
+        let fb = run(10, 2, "\x1b]0;my;title\x07\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(fb.window_title(), "my;title");
+        assert_eq!(fb.clipboard().map(|s| &**s), Some("aGVsbG8="));
+    }
+
+    #[test]
+    fn responses() {
+        let mut fb = Framebuffer::new(10, 5);
+        let mut p = Parser::default();
+        let mut out = Vec::new();
+        p.feed(&mut fb, &mut out, b"\x1b[3;4H\x1b[6n\x1b[c");
+        assert_eq!(out, b"\x1b[3;4R\x1b[?62c");
+    }
+
+    #[test]
+    fn dec_graphics() {
+        let fb = run(5, 1, "\x1b(0lqk\x1b(Bq");
+        assert_eq!(fb.row(0).text(), "┌─┐q");
+    }
+
+    #[test]
+    fn user_input_translation() {
+        let mut u = UserInput::default();
+        let mut out = Vec::new();
+        u.translate(b"\x1bOA\x1bOP", false, &mut out);
+        assert_eq!(out, b"\x1b[A\x1bOP");
+        out.clear();
+        u.translate(b"\x1bO", true, &mut out);
+        u.translate(b"B", true, &mut out);
+        assert_eq!(out, b"\x1bOB");
+    }
+
+    #[test]
+    fn hostile_input_does_not_panic() {
+        let mut fb = Framebuffer::new(3, 2);
+        let mut p = Parser::default();
+        let mut out = Vec::new();
+        let nasty = [
+            "\x1b[99999;99999H", "\x1b[0;0r", "\x1b[5;2r", "\x1b[99999@", "\x1b[99999P", "\x1b[99999L",
+            "\x1b[99999M", "\x1b[99999S", "\x1b[99999T", "\x1b[99999X", "\x1b[99999b", "\x1b[99999Z",
+            "\x1b[99999I", "\x1b[?6h\x1b[9;9H", "中中中中", "\x1b[3 q", "\u{301}\u{301}", "\x1b#8",
+        ];
+        for s in nasty {
+            p.feed(&mut fb, &mut out, s.as_bytes());
+        }
+        fb.resize(1, 1);
+        p.feed(&mut fb, &mut out, "中x\u{301}".as_bytes());
+    }
+}

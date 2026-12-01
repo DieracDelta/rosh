@@ -1,0 +1,533 @@
+//! Compute the escape sequences that turn one framebuffer into another.
+//!
+//! Used twice: by the server to encode screen updates for the wire (the
+//! client feeds them to its own emulator), and by the client to repaint the
+//! real terminal with minimal output.
+//!
+//! Scrolling: mosh detects scrolls by matching row *contents*, which can
+//! false-positive on identical rows (mosh #1400), and then scrolls with
+//! DECSTBM + line feeds, which on real terminals also pushes rows into the
+//! local scrollback. rosh matches rows by lineage id (rows remember where
+//! they came from as they move), and scrolls with DL/IL, which never
+//! touches the local scrollback. Correctness does not depend on the scroll
+//! detection at all: whatever is emitted, the model rows are moved exactly
+//! as the terminal moves them, and every row is then diffed against the
+//! model.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use super::cell::{Cell, Color, Hyperlink, Renditions, Row};
+use super::framebuffer::Framebuffer;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Display {
+    /// Terminal supports ECH (`CSI n X`).
+    pub has_ech: bool,
+    /// Terminal erases with the current background color.
+    pub has_bce: bool,
+    /// Emit window title changes.
+    pub has_title: bool,
+}
+
+impl Display {
+    /// Settings for encoding updates to a rosh client's emulator.
+    #[must_use]
+    pub const fn for_wire() -> Self {
+        Self {
+            has_ech: true,
+            has_bce: true,
+            has_title: true,
+        }
+    }
+
+    /// Settings for a real local terminal, guessed from `$TERM`.
+    #[must_use]
+    pub fn for_term(term: &str) -> Self {
+        let bce = ["xterm", "tmux", "kitty", "alacritty", "foot", "wezterm", "ghostty", "vte", "rxvt"]
+            .iter()
+            .any(|p| term.contains(p));
+        Self {
+            has_ech: true,
+            has_bce: bce,
+            has_title: true,
+        }
+    }
+
+    /// Sequences to restore the terminal when exiting.
+    #[must_use]
+    pub fn close() -> &'static str {
+        "\x1b[?1l\x1b[0m\x1b[?25h\x1b[ q\x1b[?1003l\x1b[?1002l\x1b[?1001l\x1b[?1000l\x1b[?1004l\x1b[?1015l\x1b[?1006l\x1b[?1005l\x1b[?2004l"
+    }
+
+    /// Diff `last` (what the terminal currently shows, if `initialized`)
+    /// to `f`.
+    #[must_use]
+    pub fn new_frame(&self, initialized: bool, last: &Framebuffer, f: &Framebuffer) -> String {
+        let mut frame = FrameState {
+            out: String::with_capacity(256),
+            cursor_x: 0,
+            cursor_y: 0,
+            current_rendition: Renditions::default(),
+            current_hyperlink: None,
+            cursor_visible: last.ds.cursor_visible,
+            width: f.width() as i64,
+        };
+        let mut initialized = initialized;
+
+        if f.bell_count() != last.bell_count() {
+            frame.out.push('\x07');
+        }
+
+        if self.has_title
+            && f.is_title_initialized()
+            && (!initialized || f.icon_name() != last.icon_name() || f.window_title() != last.window_title())
+        {
+            if f.icon_name() == f.window_title() {
+                let _ = write!(frame.out, "\x1b]0;{}\x07", f.window_title());
+            } else {
+                let _ = write!(frame.out, "\x1b]1;{}\x07\x1b]2;{}\x07", f.icon_name(), f.window_title());
+            }
+        }
+
+        if let Some(clip) = f.clipboard()
+            && last.clipboard() != Some(clip)
+        {
+            let _ = write!(frame.out, "\x1b]52;c;{clip}\x07");
+        }
+
+        if !initialized || f.ds.reverse_video != last.ds.reverse_video {
+            frame.out.push_str(if f.ds.reverse_video { "\x1b[?5h" } else { "\x1b[?5l" });
+        }
+
+        if !initialized || f.width() != last.width() || f.height() != last.height() {
+            frame.out.push_str("\x1b[r\x1b[0m\x1b[H\x1b[2J");
+            initialized = false;
+            frame.cursor_x = 0;
+            frame.cursor_y = 0;
+            frame.current_rendition = Renditions::default();
+            frame.current_hyperlink = None;
+        } else {
+            frame.cursor_x = last.ds.cursor_col() as i64;
+            frame.cursor_y = last.ds.cursor_row() as i64;
+            frame.current_rendition = last.ds.renditions;
+            frame.current_hyperlink.clone_from(&last.ds.hyperlink);
+        }
+
+        if !initialized {
+            frame.cursor_visible = false;
+            frame.out.push_str("\x1b[?25l");
+        }
+
+        let height = f.height();
+        let width = f.width();
+        let mut rows: Vec<Arc<Row>> = last.rows().to_vec();
+        if initialized {
+            if last.width() < width {
+                for r in &mut rows {
+                    Arc::make_mut(r).cells.resize(width, Cell::blank(Color::Default));
+                }
+            }
+            if rows.len() < height {
+                rows.resize(height, Arc::new(Row::new(width, Color::Default)));
+            }
+            self.scroll_optimization(&mut frame, f, &mut rows);
+        }
+
+        let mut wrap = false;
+        for y in 0..height {
+            let old = if initialized { Some(&rows[y]) } else { None };
+            wrap = self.put_row(&mut frame, f, y, old, wrap);
+        }
+
+        if !initialized
+            || f.ds.cursor_row() as i64 != frame.cursor_y
+            || f.ds.cursor_col() as i64 != frame.cursor_x
+        {
+            frame.append_move(f.ds.cursor_row() as i64, f.ds.cursor_col() as i64);
+        }
+
+        if !initialized || f.ds.cursor_visible != frame.cursor_visible {
+            frame.out.push_str(if f.ds.cursor_visible { "\x1b[?25h" } else { "\x1b[?25l" });
+        }
+
+        frame.update_rendition(f.ds.renditions, !initialized);
+        frame.update_hyperlink(f.ds.hyperlink.as_ref(), !initialized);
+
+        if !initialized || f.ds.bracketed_paste != last.ds.bracketed_paste {
+            frame.out.push_str(if f.ds.bracketed_paste { "\x1b[?2004h" } else { "\x1b[?2004l" });
+        }
+
+        if !initialized || f.ds.mouse_reporting_mode != last.ds.mouse_reporting_mode {
+            if f.ds.mouse_reporting_mode == 0 {
+                frame.out.push_str("\x1b[?1003l\x1b[?1002l\x1b[?1001l\x1b[?1000l");
+            } else {
+                if last.ds.mouse_reporting_mode != 0 && initialized {
+                    let _ = write!(frame.out, "\x1b[?{}l", last.ds.mouse_reporting_mode);
+                }
+                let _ = write!(frame.out, "\x1b[?{}h", f.ds.mouse_reporting_mode);
+            }
+        }
+
+        if !initialized || f.ds.mouse_focus_event != last.ds.mouse_focus_event {
+            frame.out.push_str(if f.ds.mouse_focus_event { "\x1b[?1004h" } else { "\x1b[?1004l" });
+        }
+
+        if !initialized || f.ds.mouse_alternate_scroll != last.ds.mouse_alternate_scroll {
+            frame.out.push_str(if f.ds.mouse_alternate_scroll { "\x1b[?1007h" } else { "\x1b[?1007l" });
+        }
+
+        if !initialized || f.ds.mouse_encoding_mode != last.ds.mouse_encoding_mode {
+            if f.ds.mouse_encoding_mode == 0 {
+                frame.out.push_str("\x1b[?1015l\x1b[?1006l\x1b[?1005l");
+            } else {
+                if last.ds.mouse_encoding_mode != 0 && initialized {
+                    let _ = write!(frame.out, "\x1b[?{}l", last.ds.mouse_encoding_mode);
+                }
+                let _ = write!(frame.out, "\x1b[?{}h", f.ds.mouse_encoding_mode);
+            }
+        }
+
+        if !initialized || f.ds.cursor_style != last.ds.cursor_style {
+            let _ = write!(frame.out, "\x1b[{} q", f.ds.cursor_style);
+        }
+
+        frame.out
+    }
+
+    /// Detect that the top of the screen moved up by `k` rows, emit DL/IL
+    /// to do the same on the terminal, and apply it to the model `rows`.
+    fn scroll_optimization(&self, frame: &mut FrameState, f: &Framebuffer, rows: &mut [Arc<Row>]) {
+        let h = f.height();
+        let first_id = f.rows()[0].id();
+        if rows[0].id() == first_id {
+            return;
+        }
+        let Some(k) = (1..h).find(|&k| rows[k].id() == first_id) else {
+            return;
+        };
+        let matched = (0..h - k).take_while(|&i| f.rows()[i].id() == rows[i + k].id()).count();
+        let bottom = k + matched - 1; // last row of the scrolled region
+        // Not worth it if nothing that moved still has the same contents.
+        let useful = (0..matched).any(|i| {
+            let (a, b) = (&f.rows()[i], &rows[i + k]);
+            (Arc::ptr_eq(a, b) || a == b) && !a.is_blank()
+        });
+        if !useful {
+            return;
+        }
+
+        frame.update_rendition(Renditions::default(), true);
+        frame.update_hyperlink(None, true);
+        frame.append_silent_move(0, 0);
+        let _ = write!(frame.out, "\x1b[{k}M");
+        if bottom + 1 < h {
+            frame.cursor_x = -1;
+            frame.cursor_y = -1;
+            frame.append_silent_move((bottom + 1 - k) as i64, 0);
+            let _ = write!(frame.out, "\x1b[{k}L");
+        }
+        // DL/IL move the cursor to the left margin on some terminals.
+        frame.cursor_x = -1;
+        frame.cursor_y = -1;
+
+        let blank = Arc::new(Row::new(f.width(), Color::Default));
+        for i in 0..=bottom {
+            rows[i] = if i + k <= bottom { rows[i + k].clone() } else { blank.clone() };
+        }
+        let _ = self;
+    }
+
+    /// Draw one row. Returns whether the next row continues via a wrap.
+    fn put_row(&self, frame: &mut FrameState, f: &Framebuffer, y: usize, old: Option<&Arc<Row>>, wrap: bool) -> bool {
+        let row_arc = &f.rows()[y];
+        let row: &Row = row_arc;
+        let width = f.width();
+        let mut x = 0usize;
+
+        // Set when the terminal may have clobbered the cell at `x` (writing
+        // over the left half of a wide character erases its right half).
+        let mut force = false;
+
+        // Forced to write the first column because of a wrap.
+        if wrap {
+            let cell = &row.cells[0];
+            frame.update_rendition(cell.renditions, false);
+            frame.update_hyperlink(cell.hyperlink.as_ref(), false);
+            frame.append_cell(cell);
+            force = !cell.wide && old.is_some_and(|o| o.cells.first().is_some_and(|c| c.wide));
+            x += cell.width();
+            frame.cursor_x += cell.width() as i64;
+        }
+
+        if let Some(old) = old
+            && Arc::ptr_eq(old, row_arc)
+        {
+            return false;
+        }
+
+        let wrap_this = row.wrap;
+        let mut clear_count = 0usize;
+        let mut wrote_last_cell = false;
+        let mut blank_rend = Renditions::default();
+        let mut blank_link: Option<Arc<Hyperlink>> = None;
+
+        while x < width {
+            let cell = &row.cells[x];
+            if let Some(old) = old
+                && clear_count == 0
+                && !force
+                && old.cells.get(x) == Some(cell)
+            {
+                x += cell.width();
+                continue;
+            }
+            force = false;
+
+            if cell.is_empty() {
+                if clear_count == 0 {
+                    blank_rend = cell.renditions;
+                    blank_link.clone_from(&cell.hyperlink);
+                }
+                if cell.renditions == blank_rend && cell.hyperlink == blank_link {
+                    clear_count += 1;
+                    x += 1;
+                    continue;
+                }
+            }
+
+            if clear_count > 0 {
+                frame.append_silent_move(y as i64, (x - clear_count) as i64);
+                frame.update_rendition(blank_rend, false);
+                frame.update_hyperlink(blank_link.as_ref(), false);
+                if self.can_use_erase(frame) && self.has_ech && clear_count > 4 {
+                    let _ = write!(frame.out, "\x1b[{clear_count}X");
+                } else {
+                    frame.out.extend(std::iter::repeat_n(' ', clear_count));
+                    frame.cursor_x = x as i64;
+                }
+                clear_count = 0;
+                if cell.is_empty() {
+                    blank_rend = cell.renditions;
+                    blank_link.clone_from(&cell.hyperlink);
+                    clear_count = 1;
+                    x += 1;
+                    continue;
+                }
+            }
+
+            let cw = cell.width();
+            // When printing the last character of a wrapping row, force an
+            // explicit position: the input state may have the cursor in the
+            // pending-wrap column, the output state in the last column.
+            if wrap_this && x + cw >= width {
+                frame.cursor_x = -1;
+                frame.cursor_y = -1;
+            }
+            frame.append_silent_move(y as i64, x as i64);
+            frame.update_rendition(cell.renditions, false);
+            frame.update_hyperlink(cell.hyperlink.as_ref(), false);
+            frame.append_cell(cell);
+            if cw == 1 && old.is_some_and(|o| o.cells.get(x).is_some_and(|c| c.wide)) {
+                force = true;
+            }
+            x += cw;
+            frame.cursor_x += cw as i64;
+            if x >= width {
+                wrote_last_cell = true;
+            }
+        }
+
+        if clear_count > 0 {
+            frame.append_silent_move(y as i64, (x - clear_count) as i64);
+            frame.update_rendition(blank_rend, false);
+            frame.update_hyperlink(blank_link.as_ref(), false);
+            if self.can_use_erase(frame) && !wrap_this {
+                frame.out.push_str("\x1b[K");
+            } else {
+                frame.out.extend(std::iter::repeat_n(' ', clear_count));
+                frame.cursor_x = x as i64;
+                wrote_last_cell = true;
+            }
+        }
+
+        if !(wrote_last_cell && y + 1 < f.height()) {
+            if frame.cursor_x >= frame.width {
+                // Pending-wrap position: semantics differ between
+                // terminals, so forget where we are.
+                frame.cursor_x = -1;
+                frame.cursor_y = -1;
+            }
+            return false;
+        }
+        if wrap_this {
+            // Let the real cursor wrap, so word selection groups the lines.
+            frame.cursor_x = 0;
+            frame.cursor_y += 1;
+            return true;
+        }
+        frame.out.push_str("\r\n");
+        frame.cursor_x = 0;
+        frame.cursor_y += 1;
+        false
+    }
+
+    fn can_use_erase(&self, frame: &FrameState) -> bool {
+        self.has_bce || (frame.current_rendition == Renditions::default() && frame.current_hyperlink.is_none())
+    }
+}
+
+struct FrameState {
+    out: String,
+    /// -1 means unknown.
+    cursor_x: i64,
+    cursor_y: i64,
+    current_rendition: Renditions,
+    current_hyperlink: Option<Arc<Hyperlink>>,
+    cursor_visible: bool,
+    width: i64,
+}
+
+impl FrameState {
+    fn append_cell(&mut self, cell: &Cell) {
+        cell.write_grapheme(&mut self.out);
+    }
+
+    fn append_silent_move(&mut self, y: i64, x: i64) {
+        if self.cursor_x == x && self.cursor_y == y {
+            return;
+        }
+        if self.cursor_visible {
+            self.out.push_str("\x1b[?25l");
+            self.cursor_visible = false;
+        }
+        self.append_move(y, x);
+    }
+
+    fn append_move(&mut self, y: i64, x: i64) {
+        let (last_x, last_y) = (self.cursor_x, self.cursor_y);
+        self.cursor_x = x;
+        self.cursor_y = y;
+        if last_x >= 0 && last_y >= 0 && last_x < self.width {
+            // CR and LF are cheap.
+            if x == 0 && (0..5).contains(&(y - last_y)) {
+                if last_x != 0 {
+                    self.out.push('\r');
+                }
+                self.out.extend(std::iter::repeat_n('\n', (y - last_y) as usize));
+                return;
+            }
+            // So are backspaces.
+            if y == last_y && (-4..0).contains(&(x - last_x)) {
+                self.out.extend(std::iter::repeat_n('\x08', (last_x - x) as usize));
+                return;
+            }
+        }
+        let _ = write!(self.out, "\x1b[{};{}H", y + 1, x + 1);
+    }
+
+    fn update_rendition(&mut self, r: Renditions, force: bool) {
+        if force || self.current_rendition != r {
+            r.write_sgr(&mut self.out);
+            self.current_rendition = r;
+        }
+    }
+
+    fn update_hyperlink(&mut self, h: Option<&Arc<Hyperlink>>, force: bool) {
+        if force || self.current_hyperlink.as_ref() != h {
+            match h {
+                Some(l) => {
+                    let _ = write!(self.out, "\x1b]8;{};{}\x1b\\", l.params, l.url);
+                }
+                None => self.out.push_str("\x1b]8;;\x1b\\"),
+            }
+            self.current_hyperlink = h.cloned();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::emulator::Parser;
+    use super::*;
+
+    fn feed(fb: &mut Framebuffer, s: &[u8]) {
+        let mut p = Parser::default();
+        let mut sink = Vec::new();
+        p.feed(fb, &mut sink, s);
+    }
+
+    /// Applying `new_frame(old -> new)` to a copy of `old` must give `new`.
+    fn check_roundtrip(old: &Framebuffer, new: &Framebuffer) {
+        let d = Display::for_wire();
+        let diff = d.new_frame(true, old, new);
+        let mut replay = old.clone();
+        feed(&mut replay, diff.as_bytes());
+        assert_eq!(replay.text(), new.text(), "diff {diff:?}");
+        for y in 0..new.height() {
+            assert_eq!(replay.row(y).cells, new.row(y).cells, "row {y} diff {diff:?}");
+        }
+        assert_eq!(replay.ds, new.ds, "diff {diff:?}");
+
+        let full = d.new_frame(false, old, new);
+        let mut replay = Framebuffer::new(new.width(), new.height());
+        feed(&mut replay, full.as_bytes());
+        assert_eq!(replay.text(), new.text());
+    }
+
+    #[test]
+    fn scroll_and_edit() {
+        let mut a = Framebuffer::new(20, 6);
+        feed(&mut a, b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix");
+        let mut b = a.clone();
+        feed(&mut b, b"\r\nseven\r\neight\x1b[1;1Hx");
+        check_roundtrip(&a, &b);
+        let d = Display::for_wire().new_frame(true, &a, &b);
+        assert!(d.contains("\x1b[2M"), "expected a scroll: {d:?}");
+    }
+
+    #[test]
+    fn partial_region_scroll() {
+        let mut a = Framebuffer::new(10, 6);
+        feed(&mut a, b"a\r\nb\r\nc\r\nd\r\ne\r\nstatus");
+        let mut b = a.clone();
+        feed(&mut b, b"\x1b[1;5r\x1b[5;1H\nnew\x1b[r");
+        check_roundtrip(&a, &b);
+    }
+
+    #[test]
+    fn blank_rows_are_not_scroll_candidates() {
+        // mosh #1400: identical blank rows must not trigger a bogus scroll.
+        let mut a = Framebuffer::new(10, 5);
+        feed(&mut a, b"x\r\n\r\n\r\n\r\ny");
+        let mut b = a.clone();
+        feed(&mut b, b"\x1b[1;1H\x1b[K\x1b[5;1H\x1b[K");
+        check_roundtrip(&a, &b);
+    }
+
+    #[test]
+    fn attributes_wide_wrap() {
+        let mut a = Framebuffer::new(8, 4);
+        feed(&mut a, b"hello");
+        let mut b = a.clone();
+        feed(&mut b, "\x1b[1;31mred\x1b[44m   \x1b[0m中文 wraps here and more".as_bytes());
+        check_roundtrip(&a, &b);
+        let mut c = b.clone();
+        feed(&mut c, b"\x1b[2J\x1b[H\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[5 q");
+        check_roundtrip(&b, &c);
+    }
+
+    #[test]
+    fn resize_full_redraw() {
+        let mut a = Framebuffer::new(10, 4);
+        feed(&mut a, b"abc");
+        let mut b = a.clone();
+        b.resize(12, 3);
+        feed(&mut b, b"def");
+        let d = Display::for_wire().new_frame(true, &a, &b);
+        let mut replay = a.clone();
+        replay.resize(12, 3);
+        feed(&mut replay, d.as_bytes());
+        assert_eq!(replay.text(), b.text());
+    }
+}
