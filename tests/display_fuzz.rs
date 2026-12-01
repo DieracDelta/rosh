@@ -184,9 +184,27 @@ fn display_diff_roundtrip_fuzz() {
             let chunk = random_chunk(&mut rng, w, h);
             let mut sink = Vec::new();
             server_parser.feed(&mut server, &mut sink, chunk.as_bytes());
+            if rng.below(8) == 0 {
+                // Resize (reflows the primary screen); the client applies
+                // the same resize before the update, as the protocol does.
+                let (nw, nh) = (rng.below(30) as usize + 2, rng.below(10) as usize + 2);
+                server.resize(nw, nh);
+                let diff = display.new_frame(true, &last_sent, &server);
+                client.resize(nw, nh);
+                feed(&mut client, diff.as_bytes());
+                assert_same(
+                    &client,
+                    &server,
+                    &format!("resize seed {seed} step {step} to {nw}x{nh}"),
+                );
+                last_sent = server.clone();
+                continue;
+            }
             if rng.below(3) == 0 {
                 continue; // skip intermediate states, as SSP does
             }
+            let (w, h) = (server.width(), server.height());
+            let _ = (w, h);
             for d in [display, local] {
                 let diff = d.new_frame(true, &last_sent, &server);
                 let mut replay = client.clone();
@@ -207,7 +225,7 @@ fn display_diff_roundtrip_fuzz() {
 
             // A full repaint from scratch must also reproduce the frame.
             let full = display.new_frame(false, &server, &server);
-            let mut fresh = Framebuffer::new(w, h);
+            let mut fresh = Framebuffer::new(server.width(), server.height());
             feed(&mut fresh, full.as_bytes());
             assert_same(
                 &fresh,

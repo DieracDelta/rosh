@@ -254,6 +254,11 @@ pty, measuring time until `END-MARK` is drawn and the server's CPU time from
   the replies out of the keyboard input and reports them to the server,
   whose emulator answers applications' queries with them (same terminator
   as the query). Unknown colors are not answered, as before.
+* **Reflow.** When the width changes, soft-wrapped lines of the primary
+  screen are rewrapped (wide characters kept whole) and the cursor stays on
+  the same character; lines that no longer fit go to the scrollback, blank
+  rows below the cursor first. mosh truncates rows instead. Resizes are part
+  of the display fuzzer.
 * **Connection info** (#565). `Ctrl-^ i` shows server address, RTT, RTO,
   time since last contact, heartbeat interval and forwarded connections.
 
@@ -265,6 +270,6 @@ pty, measuring time until `END-MARK` is drawn and the server's CPU time from
 * **Congestion control and pacing.** Like mosh, rosh adapts the frame rate
   to SRTT but has no bandwidth estimate. Fragment reuse and verbatim resend
   fix the stall, but a large redraw still bursts all its fragments.
-* **Reflow on width change**, utmp/syslog records.
+* utmp/syslog records.
 * Telling a displaced client that its session was taken over (it shows
   "last contact" until quit with `Ctrl-^ .`).

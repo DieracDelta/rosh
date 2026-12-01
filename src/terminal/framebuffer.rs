@@ -642,6 +642,16 @@ impl Framebuffer {
         if old_height == height && old_width == width {
             return;
         }
+        if width != old_width && self.alt.is_none() {
+            // Rewrap soft-wrapped lines for the new width (mosh truncates).
+            self.reflow(width, height);
+            if let Some(alt) = &mut self.alt {
+                Self::resize_rows(&mut alt.rows, width, height, old_width, Color::Default);
+            }
+            self.ds.combining = None;
+            self.ds.resize(width, height);
+            return;
+        }
         if height < old_height && self.alt.is_none() {
             let cursor = self.ds.cursor_row();
             let excess = (cursor + 1).saturating_sub(height);
@@ -668,6 +678,99 @@ impl Framebuffer {
             Self::resize_rows(&mut alt.rows, width, height, old_width, Color::Default);
         }
         self.ds.resize(width, height);
+    }
+
+    /// Rewrap the screen's logical lines (rows joined by soft wraps) to
+    /// `width`, keeping the cursor on the same character. Lines that no
+    /// longer fit go to the scrollback; blank rows below the cursor go first.
+    fn reflow(&mut self, width: usize, height: usize) {
+        let bg = self.ds.background();
+        let (cursor_row, cursor_col) = (self.ds.cursor_row(), self.ds.cursor_col());
+
+        // Logical lines, with the cursor's offset in its line.
+        let mut lines: Vec<(Vec<Cell>, Option<usize>)> = Vec::new();
+        let mut current: Vec<Cell> = Vec::new();
+        let mut cursor_at = None;
+        for (y, row) in self.rows.iter().enumerate() {
+            let used = if row.wrap {
+                row.cells.len()
+            } else {
+                row.trimmed().cells.len()
+            };
+            if y == cursor_row {
+                cursor_at = Some(current.len() + cursor_col);
+            }
+            current.extend(row.cells[..used].iter().cloned());
+            if !row.wrap {
+                lines.push((std::mem::take(&mut current), cursor_at.take()));
+            }
+        }
+        if !current.is_empty() || cursor_at.is_some() {
+            lines.push((current, cursor_at));
+        }
+
+        let mut out: Vec<Row> = Vec::new();
+        let mut cursor = (0, 0);
+        for (cells, cursor_off) in lines {
+            let mut row = Row::new(width, bg);
+            let mut col = 0;
+            let mut i = 0;
+            while i < cells.len() {
+                let cell = &cells[i];
+                let w = if cell.wide && width > 1 { 2 } else { 1 };
+                if col + w > width {
+                    row.wrap = true;
+                    out.push(std::mem::replace(&mut row, Row::new(width, bg)));
+                    col = 0;
+                }
+                if cursor_off == Some(i) {
+                    cursor = (out.len(), col);
+                }
+                row.cells[col] = cell.clone();
+                if w == 1 {
+                    row.cells[col].wide = false;
+                } else {
+                    row.cells[col + 1] = Cell::default();
+                }
+                if cursor_off == Some(i + 1) && cell.wide {
+                    // The cursor was on the placeholder half.
+                    cursor = (out.len(), col + 1);
+                }
+                col += w;
+                i += if cell.wide { 2 } else { 1 };
+            }
+            if let Some(off) = cursor_off
+                && off >= cells.len()
+            {
+                cursor = (out.len(), (col + off - cells.len()).min(width - 1));
+            }
+            out.push(row);
+        }
+
+        // Fit `height` rows: drop blank rows below the cursor first, then
+        // rows from the top.
+        while out.len() > height
+            && out.len() > cursor.0 + 1
+            && out.last().is_some_and(Row::is_blank)
+        {
+            out.pop();
+        }
+        if out.len() > height {
+            let excess = out.len() - height;
+            let removed: Vec<Row> = out.drain(..excess).collect();
+            if self.record_scrollback {
+                self.scrolled_off
+                    .extend(removed.iter().map(|r| Rc::new(r.trimmed())));
+            }
+            cursor.0 = cursor.0.saturating_sub(excess);
+        }
+        let mut rows: Vec<Rc<Row>> = out.into_iter().map(Rc::new).collect();
+        let n = rows.len();
+        rows.extend(blank_rows(width, height - n, bg));
+        self.rows = rows;
+        self.ds.cursor_row = cursor.0.min(height - 1);
+        self.ds.cursor_col = cursor.1.min(width - 1);
+        self.ds.next_print_will_wrap = false;
     }
 
     fn resize_rows(
@@ -775,5 +878,50 @@ impl Framebuffer {
             out.push('\n');
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::emulator::Parser;
+
+    fn feed(fb: &mut Framebuffer, s: &str) {
+        let mut sink = Vec::new();
+        Parser::default().feed(fb, &mut sink, s.as_bytes());
+    }
+
+    #[test]
+    fn reflow_rewraps_and_keeps_the_cursor() {
+        let mut fb = Framebuffer::new(10, 6);
+        feed(&mut fb, "$ abcdefghijklmnopqrstuvwxyz\r\nshort\r\n$ ");
+        assert_eq!(fb.row(0).text(), "$ abcdefgh");
+        fb.resize(20, 6);
+        assert_eq!(fb.row(0).text(), "$ abcdefghijklmnopqr");
+        assert_eq!(fb.row(1).text(), "stuvwxyz");
+        assert_eq!(fb.row(2).text(), "short");
+        assert_eq!((fb.ds.cursor_row(), fb.ds.cursor_col()), (3, 2));
+        fb.resize(5, 6);
+        // 28 characters -> 6 rows, plus "short" and the prompt: 8 rows; the
+        // top two go.
+        assert_eq!(fb.row(fb.ds.cursor_row()).text(), "$");
+        assert_eq!(fb.row(fb.ds.cursor_row() - 1).text(), "short");
+        assert_eq!(fb.ds.cursor_col(), 2);
+        // Typing continues where it was.
+        feed(&mut fb, "x");
+        assert_eq!(fb.row(fb.ds.cursor_row()).text(), "$ x");
+    }
+
+    #[test]
+    fn reflow_handles_wide_characters_and_the_cursor_mid_line() {
+        let mut fb = Framebuffer::new(5, 4);
+        feed(&mut fb, "ab中文字x\x1b[1;3H");
+        // Row 0: "ab中" + wrap... the cursor sits on 中.
+        fb.resize(4, 4);
+        assert_eq!(fb.row(0).text(), "ab中");
+        assert_eq!(fb.row(1).text(), "文 字"); // text() shows the placeholder halves
+        assert_eq!((fb.ds.cursor_row(), fb.ds.cursor_col()), (0, 2));
+        fb.resize(3, 4);
+        assert!(!fb.row(0).cells.last().is_some_and(|c| c.wide));
     }
 }
