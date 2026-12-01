@@ -66,6 +66,8 @@ rosh --pipe host -- some-daemon --stdio  # no terminal: stdin/stdout to a remote
 | `-L [bind:]port:host:hostport` | | listen locally; connections go to host:hostport from the server |
 | `-R [bind:]port:host:hostport` | | listen on the server; connections go to host:hostport from here |
 | `-A` | | forward the ssh agent (`$SSH_AUTH_SOCK`) to the session |
+| | | (`-L`/`-R` also take unix socket paths on either side, as ssh does) |
+| `--quit-key K` | `ROSH_QUIT_KEY` | a key sent as usual that also quits (status 255) if the server does not acknowledge it within `--quit-key-timeout` ms (default 1000), as on a dead link; e.g. a multiplexer's detach key |
 | `--attach`, `--attach-pid PID` | | take over a running session on the host instead of starting one |
 | `--pipe` | | run the command without a terminal, stdin/stdout/exit code passed through |
 | `--idle-keepalive SECS` | `ROSH_IDLE_KEEPALIVE` | heartbeat interval after a minute idle (default 10; 3 disables) |

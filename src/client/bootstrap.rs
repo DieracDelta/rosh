@@ -77,7 +77,7 @@ pub struct SshForwards {
     pub agent: bool,
     pub local: Vec<crate::channel::Forward>,
     pub remote: Vec<crate::channel::Forward>,
-    /// Settings rosh cannot honor (unix sockets, dynamic forwarding).
+    /// Settings rosh cannot honor (dynamic forwarding).
     pub ignored: Vec<String>,
 }
 
@@ -96,10 +96,6 @@ impl SshForwards {
                     let Some((listen, target)) = value.split_once(' ') else {
                         continue;
                     };
-                    if listen.contains('/') || target.contains('/') {
-                        f.ignored.push(line.to_string());
-                        continue;
-                    }
                     match crate::channel::Forward::parse(&format!("{listen}:{target}")) {
                         Ok(fw) if key == "localforward" => f.local.push(fw),
                         Ok(fw) => f.remote.push(fw),
@@ -428,8 +424,10 @@ mod tests {
         assert_eq!(f.local[0].bind, "127.0.0.1:8080");
         assert_eq!(f.local[0].target, "localhost:80");
         assert_eq!(f.local[1].target, "[::1]:90");
-        assert_eq!(f.remote.len(), 1);
-        assert_eq!(f.ignored.len(), 2);
+        assert_eq!(f.remote.len(), 2);
+        assert_eq!(f.remote[1].bind, "/tmp/a.sock");
+        assert_eq!(f.remote[1].target, "/tmp/b.sock");
+        assert_eq!(f.ignored.len(), 1); // dynamicforward
         assert!(!SshForwards::parse("forwardagent no").agent);
     }
 

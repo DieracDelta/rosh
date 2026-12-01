@@ -53,6 +53,23 @@ pub struct ClientOptions {
     pub idle_keepalive: u64,
     /// How long without keystrokes counts as idle (ms).
     pub idle_after: u64,
+    /// A key that is sent as usual but also quits the client when the
+    /// server has not acknowledged it within `quit_key_timeout` ms, as on a
+    /// dead link (for a key the remote program detaches on, like a
+    /// multiplexer's).
+    pub quit_key: Option<u8>,
+    pub quit_key_timeout: u64,
+}
+
+/// How a session ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    /// Both sides agreed to end it.
+    Clean,
+    /// The link was lost, or the user gave up on it.
+    Unclean,
+    /// The quit key went unanswered (exit status 255, as ssh on failure).
+    Unanswered,
 }
 
 impl Default for ClientOptions {
@@ -68,6 +85,8 @@ impl Default for ClientOptions {
             agent: false,
             idle_keepalive: 10_000,
             idle_after: IDLE_AFTER,
+            quit_key: None,
+            quit_key_timeout: 1000,
         }
     }
 }
@@ -353,6 +372,8 @@ struct Client {
     chan_consumed: u64,
     last_input: u64,
     colors: ColorReplies,
+    /// The quit key was typed: (last state sent before it, when).
+    quit_pending: Option<(u64, u64)>,
 }
 
 /// Run an interactive session against `server`. Returns whether the
@@ -360,7 +381,7 @@ struct Client {
 ///
 /// # Errors
 /// Fails if the terminal or network cannot be set up.
-pub fn run(key: &Key, servers: Vec<SocketAddr>, opts: ClientOptions) -> Result<bool> {
+pub fn run(key: &Key, servers: Vec<SocketAddr>, opts: ClientOptions) -> Result<Exit> {
     let server = *servers
         .first()
         .ok_or_else(|| anyhow::anyhow!("no server address"))?;
@@ -431,6 +452,7 @@ pub fn run(key: &Key, servers: Vec<SocketAddr>, opts: ClientOptions) -> Result<b
             pending: Vec::new(),
             until: now + ColorReplies::WINDOW_MS,
         },
+        quit_pending: None,
     };
     let init = c.display.new_frame(false, &c.local, &c.local);
     // In scrollback mode, first scroll what is on screen into the local
@@ -447,6 +469,7 @@ pub fn run(key: &Key, servers: Vec<SocketAddr>, opts: ClientOptions) -> Result<b
     ))?;
 
     let mut clean = false;
+    let mut unanswered = false;
     let stdin = io::stdin();
     loop {
         let now = sys::now_ms();
@@ -459,6 +482,9 @@ pub fn run(key: &Key, servers: Vec<SocketAddr>, opts: ClientOptions) -> Result<b
         }
         if let Some(t) = c.notifications.wait_time(now) {
             at_most(t);
+        }
+        if let Some((_, at)) = c.quit_pending {
+            at_most((at + c.opts.quit_key_timeout).saturating_sub(now));
         }
         if c.still_connecting() {
             at_most(250);
@@ -541,6 +567,14 @@ pub fn run(key: &Key, servers: Vec<SocketAddr>, opts: ClientOptions) -> Result<b
             clean = true;
             break;
         }
+        if let Some((state, at)) = c.quit_pending {
+            if c.net.sent_state_acked() > state {
+                c.quit_pending = None;
+            } else if now.saturating_sub(at) >= c.opts.quit_key_timeout {
+                unanswered = true;
+                break;
+            }
+        }
 
         if c.still_connecting() && !c.net.shutdown_in_progress() {
             let waited = now - c.start;
@@ -593,7 +627,15 @@ pub fn run(key: &Key, servers: Vec<SocketAddr>, opts: ClientOptions) -> Result<b
             "\nrosh did not shut down cleanly. The rosh-server process may still be running on the server."
         );
     }
-    Ok(clean)
+    if unanswered {
+        let name = c.opts.quit_key.map(key_name).unwrap_or_default();
+        eprintln!(
+            "\nrosh: the server did not answer {name} within {} ms; quitting (the session is still running there).",
+            c.opts.quit_key_timeout
+        );
+        return Ok(Exit::Unanswered);
+    }
+    Ok(if clean { Exit::Clean } else { Exit::Unclean })
 }
 
 impl Client {
@@ -819,6 +861,9 @@ impl Client {
             }
             if b == 0x0c {
                 self.repaint = true;
+            }
+            if self.opts.quit_key == Some(b) && !paste && self.quit_pending.is_none() {
+                self.quit_pending = Some((self.net.sent_state_last(), now));
             }
             out.push(b);
         }

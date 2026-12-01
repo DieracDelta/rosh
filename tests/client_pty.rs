@@ -15,6 +15,8 @@ use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{Winsize, tcsetwinsize};
 
 struct Term {
+    /// The rosh-server, when the test started it.
+    server_pid: u32,
     master: OwnedFd,
     output: Arc<Mutex<Vec<u8>>>,
     child: std::process::Child,
@@ -93,7 +95,14 @@ fn start_client_via(
         .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
         .collect();
     envs.push(("ROSH_KEY".into(), key));
-    spawn_in_pty(&args, &envs)
+    let mut t = spawn_in_pty(&args, &envs);
+    t.server_pid = String::from_utf8_lossy(&out.stderr)
+        .split("pid ")
+        .nth(1)
+        .and_then(|r| r.split(')').next())
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(0);
+    t
 }
 
 /// Run `rosh args...` in an 80x24 pty and capture everything it writes.
@@ -144,6 +153,7 @@ fn spawn_in_pty(args: &[String], env: &[(String, String)]) -> Term {
         }
     });
     Term {
+        server_pid: 0,
         master,
         output,
         child,
@@ -655,4 +665,103 @@ fn idle_backoff_and_connection_info() {
     t.send("\x1ei");
     t.wait_screen("heartbeat 3 s", 10);
     t.quit();
+}
+
+fn signal(pid: u32, sig: rustix::process::Signal) {
+    let pid = rustix::process::Pid::from_raw(pid as i32).expect("pid");
+    rustix::process::kill_process(pid, sig).expect("kill");
+}
+
+#[test]
+fn quit_key_is_sent_on_a_working_link_and_quits_on_a_dead_one() {
+    use rustix::process::Signal;
+    // Working link: the key reaches the program; the client stays.
+    let t = start_client(
+        &["--quit-key", "^Q"],
+        &[
+            "/bin/sh",
+            "-c",
+            "stty raw -echo; head -c1 | od -An -tx1; sleep 30",
+        ],
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    t.send("\x11");
+    t.wait_screen("11", 10);
+    std::thread::sleep(Duration::from_millis(1500));
+    let mut t = t;
+    assert!(
+        t.child.try_wait().expect("wait").is_none(),
+        "client quit on a working link"
+    );
+    t.quit();
+
+    // Dead link (server stopped): ^Q quits within the timeout, status 255.
+    let mut t = start_client(&["--quit-key", "^Q"], &["/bin/sh", "-c", "sleep 30"]);
+    t.wait_screen("", 5);
+    std::thread::sleep(Duration::from_millis(500));
+    signal(t.server_pid, Signal::STOP);
+    t.send("\x11");
+    let start = Instant::now();
+    let status = loop {
+        if let Some(st) = t.child.try_wait().expect("wait") {
+            break st;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "did not quit on a dead link"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    signal(t.server_pid, Signal::CONT);
+    assert_eq!(status.code(), Some(255));
+
+    // Without --quit-key, ^Q on a dead link does not quit.
+    let mut t = start_client(&[], &["/bin/sh", "-c", "sleep 30"]);
+    std::thread::sleep(Duration::from_millis(500));
+    signal(t.server_pid, Signal::STOP);
+    t.send("\x11");
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(t.child.try_wait().expect("wait").is_none());
+    signal(t.server_pid, Signal::CONT);
+    t.quit();
+}
+
+#[test]
+fn unix_socket_remote_forward() {
+    use std::io::Write;
+    // Like a sudo-agent relay: a socket on the server forwarded to one here.
+    let dir = std::env::temp_dir().join(format!("rosh-unix-fwd-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let local = dir.join("local.sock");
+    let remote = dir.join("remote.sock");
+    let _ = std::fs::remove_file(&local);
+    let l = std::os::unix::net::UnixListener::bind(&local).expect("bind");
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let mut buf = [0u8; 64];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let _ = s.write_all(format!("relay:{}", String::from_utf8_lossy(&buf[..n])).as_bytes());
+        }
+    });
+    let spec = format!("{}:{}", remote.display(), local.display());
+    let t = start_client(&["-R", &spec], &["/bin/sh", "-i"]);
+    t.wait_screen("$", 10);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut s = loop {
+        match std::os::unix::net::UnixStream::connect(&remote) {
+            Ok(s) => break s,
+            Err(e) => {
+                assert!(Instant::now() < deadline, "{e}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    };
+    s.set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    s.write_all(b"sudo?").expect("write");
+    let mut buf = [0u8; 64];
+    let n = s.read(&mut buf).expect("read");
+    assert_eq!(&buf[..n], b"relay:sudo?");
+    t.quit();
+    let _ = std::fs::remove_dir_all(&dir);
 }

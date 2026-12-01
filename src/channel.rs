@@ -227,30 +227,39 @@ impl Forward {
                 h.to_string()
             }
         };
-        let (bind_host, port, thost, tport) = match parts.as_slice() {
-            [p, h, hp] => ("127.0.0.1".to_string(), p, h, hp),
+        let port = |p: &str| {
+            p.parse::<u16>()
+                .map_err(|_| format!("bad port in {spec:?}"))
+        };
+        let bind_host = |b: &str| {
+            if b.is_empty() || b == "*" {
+                "0.0.0.0".to_string()
+            } else {
+                host(b)
+            }
+        };
+        let is_path = |p: &str| p.starts_with('/');
+        // ssh's forms, with unix socket paths allowed on either side.
+        let (bind, target) = match parts.as_slice() {
+            [l, t] if is_path(l) && is_path(t) => (l.clone(), t.clone()),
+            [p, t] if is_path(t) => (format!("127.0.0.1:{}", port(p)?), t.clone()),
+            [l, h, hp] if is_path(l) => (l.clone(), format!("{}:{}", host(h), port(hp)?)),
+            [b, p, t] if is_path(t) => (format!("{}:{}", bind_host(b), port(p)?), t.clone()),
+            [p, h, hp] => (
+                format!("127.0.0.1:{}", port(p)?),
+                format!("{}:{}", host(h), port(hp)?),
+            ),
             [b, p, h, hp] => (
-                if b.is_empty() || b == "*" {
-                    "0.0.0.0".into()
-                } else {
-                    b.clone()
-                },
-                p,
-                h,
-                hp,
+                format!("{}:{}", bind_host(b), port(p)?),
+                format!("{}:{}", host(h), port(hp)?),
             ),
             _ => {
                 return Err(format!(
-                    "bad forward spec {spec:?} (want [bind:]port:host:hostport)"
+                    "bad forward spec {spec:?} (want [bind:]port:host:hostport, or socket paths)"
                 ));
             }
         };
-        let port: u16 = port.parse().map_err(|_| format!("bad port in {spec:?}"))?;
-        let tport: u16 = tport.parse().map_err(|_| format!("bad port in {spec:?}"))?;
-        Ok(Self {
-            bind: format!("{}:{port}", host(&bind_host)),
-            target: format!("{}:{tport}", host(thost)),
-        })
+        Ok(Self { bind, target })
     }
 }
 
@@ -333,6 +342,35 @@ enum AcceptKind {
 struct Listener {
     sock: ListenSock,
     kind: AcceptKind,
+    /// A unix socket file we created (removed when the listener goes).
+    path: Option<PathBuf>,
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        if let Some(p) = &self.path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Listen on `addr`: `host:port`, or a unix socket path (a stale socket
+/// file there is replaced, like ssh's `StreamLocalBindUnlink`).
+fn listen_at(addr: &str) -> io::Result<(ListenSock, Option<PathBuf>)> {
+    if addr.starts_with('/') {
+        use std::os::unix::fs::FileTypeExt;
+        let path = PathBuf::from(addr);
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_socket()) {
+            let _ = std::fs::remove_file(&path);
+        }
+        let l = UnixListener::bind(&path)?;
+        l.set_nonblocking(true)?;
+        Ok((ListenSock::Unix(l), Some(path)))
+    } else {
+        let l = TcpListener::bind(addr)?;
+        l.set_nonblocking(true)?;
+        Ok((ListenSock::Tcp(l), None))
+    }
 }
 
 /// Identifies a pollable object of the mux.
@@ -432,11 +470,11 @@ impl Mux {
     /// # Errors
     /// Fails if the local address cannot be bound.
     pub fn add_local_forward(&mut self, f: &Forward) -> io::Result<()> {
-        let l = TcpListener::bind(f.bind.as_str())?;
-        l.set_nonblocking(true)?;
+        let (sock, path) = listen_at(&f.bind)?;
         self.listeners.push(Listener {
-            sock: ListenSock::Tcp(l),
+            sock,
             kind: AcceptKind::Local(f.target.clone()),
+            path,
         });
         Ok(())
     }
@@ -840,11 +878,11 @@ impl Mux {
                 }
                 match (self.side, target) {
                     (Side::Server, Target::Tcp(t)) => {
-                        self.start_connect(id, move || connect_tcp(&t))
+                        self.start_connect(id, move || connect_target(&t))
                     }
                     (Side::Client, Target::Remote(lid)) => {
                         match self.remote_targets.get(&lid).cloned() {
-                            Some(t) => self.start_connect(id, move || connect_tcp(&t)),
+                            Some(t) => self.start_connect(id, move || connect_target(&t)),
                             None => self.out.push(ChanEvent::Close { id }),
                         }
                     }
@@ -911,12 +949,11 @@ impl Mux {
                 if self.side != Side::Server {
                     return;
                 }
-                match TcpListener::bind(bind.as_str())
-                    .and_then(|l| l.set_nonblocking(true).map(|()| l))
-                {
-                    Ok(l) => self.listeners.push(Listener {
-                        sock: ListenSock::Tcp(l),
+                match listen_at(&bind) {
+                    Ok((sock, path)) => self.listeners.push(Listener {
+                        sock,
                         kind: AcceptKind::Remote(listen_id),
+                        path,
                     }),
                     Err(e) => self.warnings.push(format!("cannot listen on {bind}: {e}")),
                 }
@@ -928,6 +965,8 @@ impl Mux {
                             self.listeners.push(Listener {
                                 sock: ListenSock::Unix(l),
                                 kind: AcceptKind::Agent,
+                                // Removed with its directory, in Mux::drop.
+                                path: None,
                             });
                             self.agent_socket = Some((sock, dir));
                         }
@@ -948,7 +987,11 @@ impl Drop for Mux {
     }
 }
 
-fn connect_tcp(target: &str) -> io::Result<Stream> {
+/// Connect to `host:port` or a unix socket path.
+fn connect_target(target: &str) -> io::Result<Stream> {
+    if target.starts_with('/') {
+        return UnixStream::connect(target).map(Stream::Unix);
+    }
     let mut last = io::Error::other(format!("cannot resolve {target}"));
     for addr in target.to_socket_addrs()? {
         match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
@@ -1036,6 +1079,22 @@ mod tests {
             })
         );
         assert!(Forward::parse("8080:x").is_err());
+        // Unix sockets, as in ssh.
+        assert_eq!(
+            Forward::parse("/r/agent.sock:/l/agent.sock"),
+            Ok(Forward {
+                bind: "/r/agent.sock".into(),
+                target: "/l/agent.sock".into()
+            })
+        );
+        assert_eq!(
+            Forward::parse("9000:/l/x.sock").map(|f| f.bind),
+            Ok("127.0.0.1:9000".into())
+        );
+        assert_eq!(
+            Forward::parse("/r/x.sock:localhost:80").map(|f| f.target),
+            Ok("localhost:80".into())
+        );
     }
 
     #[test]

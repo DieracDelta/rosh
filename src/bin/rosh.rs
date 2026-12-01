@@ -7,7 +7,7 @@ use clap::Parser;
 use rosh::channel::Forward;
 use rosh::client::bootstrap::{self, BootstrapOptions, Family, RemoteIp};
 use rosh::client::overlay::DisplayPreference;
-use rosh::client::{ClientOptions, parse_escape_key, run};
+use rosh::client::{ClientOptions, Exit, parse_escape_key, run};
 use rosh::crypto::Key;
 
 #[derive(Parser)]
@@ -76,6 +76,14 @@ struct Cli {
     /// (`rosh-server list` on the host shows them).
     #[arg(long, value_name = "PID")]
     attach_pid: Option<u32>,
+    /// A key (character or ^X) that is sent as usual but also quits when the
+    /// server has not acknowledged it in time, as on a dead link: set it to
+    /// the remote program's detach key.
+    #[arg(long, env = "ROSH_QUIT_KEY")]
+    quit_key: Option<String>,
+    /// Milliseconds to wait for the quit key's acknowledgment.
+    #[arg(long, env = "ROSH_QUIT_KEY_TIMEOUT", default_value_t = 1000)]
+    quit_key_timeout: u64,
     /// Heartbeat interval in seconds after a minute without typing (saves
     /// battery and radio wakeups; 3 disables the back-off).
     #[arg(
@@ -107,6 +115,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let quit_key = match cli.quit_key.as_deref().map(parse_escape_key) {
+        None | Some(Some(None)) => None,
+        Some(Some(Some(k))) if Some(k) != escape_key => Some(k),
+        Some(_) => {
+            eprintln!("rosh: bad quit key (a character or ^X, not the escape key)");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut opts = ClientOptions {
         predict: cli.predict,
         predict_overwrite: cli.predict_overwrite,
@@ -121,6 +137,8 @@ fn main() -> ExitCode {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(60_000),
+        quit_key,
+        quit_key_timeout: cli.quit_key_timeout.max(1),
     };
 
     let (key, addrs) = if let Some(addr) = cli.connect {
@@ -191,8 +209,9 @@ fn main() -> ExitCode {
         };
     }
     match run(&key, addrs, opts) {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::FAILURE,
+        Ok(Exit::Clean) => ExitCode::SUCCESS,
+        Ok(Exit::Unclean) => ExitCode::FAILURE,
+        Ok(Exit::Unanswered) => ExitCode::from(255),
         Err(e) => {
             eprintln!("rosh: {e:#}");
             ExitCode::FAILURE
