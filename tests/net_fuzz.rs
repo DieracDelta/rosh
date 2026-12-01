@@ -176,12 +176,12 @@ impl Link {
             if !self.healed && self.p.jitter > 0 {
                 at += rng.below(self.p.jitter + 1);
             }
-            if self.p.rate > 0 {
+            if let Some(ms) = data.len().checked_div(self.p.rate) {
                 if self.queue.len() >= self.p.queue {
                     return; // tail drop
                 }
                 let start = self.busy_until.max(now);
-                self.busy_until = start + (data.len() / self.p.rate) as u64 + 1;
+                self.busy_until = start + ms as u64 + 1;
                 at = at.max(self.busy_until + self.p.delay);
             }
             let mut d = data.clone();
