@@ -218,17 +218,53 @@ throughput. The mosh comparison above came from running both servers with
 pty, measuring time until `END-MARK` is drawn and the server's CPU time from
 `/proc/<pid>/stat` (1 s of sleep subtracted from the duration).
 
+## Sessions, pipes and the rest
+
+* **Reattach** (#394, #12). Every server listens on a control socket in a
+  user-only directory (`$XDG_RUNTIME_DIR/rosh-UID/PID.sock`, falling back to
+  the temporary directory). `rosh --attach host` runs `rosh-server attach`
+  over ssh, so taking over a session needs a full ssh login. The server then
+  hands out a new key and restarts the protocol state from a blank screen:
+  the new client gets a full redraw at its own size plus recent scrollback,
+  and the old client can no longer authenticate. `rosh-server list` shows
+  sessions; with several, the only one whose client has gone quiet is
+  chosen, or `--attach-pid`.
+* **Pipe mode.** `rosh --pipe host -- command` runs a command with no
+  terminal: stdin/stdout through an exec channel, stderr on a second
+  channel, exit code passed through. The server is started with `--no-pty`.
+  Like the terminal, the stream pauses through sleep and roaming instead of
+  breaking. This is meant for long-lived control connections (such as
+  rmux-deck's host links) that today run over ssh and need reconnect logic.
+* **ssh configuration.** `ForwardAgent`, `LocalForward` and
+  `RemoteForward` from `ssh -G` are applied by rosh (unix-socket and
+  dynamic forwards are reported as unsupported); the bootstrap ssh runs with
+  `ClearAllForwardings`, so its own short-lived forwards never clash. The
+  session no longer inherits the bootstrap's (soon dead) `SSH_AUTH_SOCK`.
+* **Idle keepalive back-off** (#449). After a minute without keystrokes and
+  with no forwarded connections, the client asks the server for 10 s
+  heartbeats (`--idle-keepalive`) and uses them itself; the "last contact"
+  banner and port hopping scale their thresholds with the interval.
+  Measured in the simulator: about 20 packets a minute each way normally,
+  at most 6 while idle.
+* **IPv4/IPv6 roaming** (#855). The client keeps every resolved server
+  address (both families) and moves to the next one, with a fresh socket of
+  the right family, whenever it hops ports after 10 s without a round trip.
+* **Color queries** (#1145). At startup the client asks the local terminal
+  for its foreground, background and cursor colors (OSC 10/11/12), filters
+  the replies out of the keyboard input and reports them to the server,
+  whose emulator answers applications' queries with them (same terminator
+  as the query). Unknown colors are not answered, as before.
+* **Connection info** (#565). `Ctrl-^ i` shows server address, RTT, RTO,
+  time since last contact, heartbeat interval and forwarded connections.
+
 ## Not done yet
 
 * **X11 forwarding** (#41) and file transfer on top of the channel
-  mechanism (port #337 and agent #120 forwarding are done).
-* **Session reattach** from a new client (#394, #12) and many sessions on
-  one UDP port (#295).
+  mechanism.
+* **Many sessions on one UDP port** (#295).
 * **Congestion control and pacing.** Like mosh, rosh adapts the frame rate
   to SRTT but has no bandwidth estimate. Fragment reuse and verbatim resend
   fix the stall, but a large redraw still bursts all its fragments.
-* **Idle keepalive back-off** (#449): heartbeats are still every 3 s.
-* **Reflow on width change**, OSC 10/11 color queries (#1145), utmp/syslog
-  records, a dedicated "lag-o-meter" (#565).
-* **IPv4/IPv6 roaming of the client socket family** (#855): the client socket
-  family is fixed by the server address at startup.
+* **Reflow on width change**, utmp/syslog records.
+* Telling a displaced client that its session was taken over (it shows
+  "last contact" until quit with `Ctrl-^ .`).

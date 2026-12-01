@@ -40,8 +40,13 @@ rosh -A -L 8080:localhost:80 -R 9000:localhost:9000 host   # agent + port forwar
 The server listens on a UDP port in 60001–60999 (`-p PORT` or `-p LOW:HIGH`
 to choose), so that range must be open in the server's firewall.
 
-While connected, `Ctrl-^ .` quits, `Ctrl-^ Ctrl-Z` suspends, and
-`Ctrl-^ ^` sends a literal `Ctrl-^`.
+While connected, `Ctrl-^ .` quits, `Ctrl-^ Ctrl-Z` suspends, `Ctrl-^ i`
+shows connection details, and `Ctrl-^ ^` sends a literal `Ctrl-^`.
+
+```sh
+rosh --attach host                     # take over a running session (e.g. after a reboot)
+rosh --pipe host -- some-daemon --stdio  # no terminal: stdin/stdout to a remote command
+```
 
 ### Client options
 
@@ -61,6 +66,10 @@ While connected, `Ctrl-^ .` quits, `Ctrl-^ Ctrl-Z` suspends, and
 | `-L [bind:]port:host:hostport` | | listen locally; connections go to host:hostport from the server |
 | `-R [bind:]port:host:hostport` | | listen on the server; connections go to host:hostport from here |
 | `-A` | | forward the ssh agent (`$SSH_AUTH_SOCK`) to the session |
+| `--attach`, `--attach-pid PID` | | take over a running session on the host instead of starting one |
+| `--pipe` | | run the command without a terminal, stdin/stdout/exit code passed through |
+| `--idle-keepalive SECS` | `ROSH_IDLE_KEEPALIVE` | heartbeat interval after a minute idle (default 10; 3 disables) |
+| `--no-ssh-config-forwards` | | ignore `ForwardAgent`/`LocalForward`/`RemoteForward` from `~/.ssh/config` |
 | `--connect IP:PORT` | `ROSH_KEY` | attach to an already started server (key from the environment) |
 
 ### Server options (`rosh-server new`)
@@ -68,7 +77,9 @@ While connected, `Ctrl-^ .` quits, `Ctrl-^ Ctrl-Z` suspends, and
 `-p PORT[:HIGH]`, `-i IP` (bind address), `-l NAME=VALUE` (locale and
 `COLORTERM` from the client; locale is used only if the server's own locale
 is not UTF-8), `--scrollback N` (lines kept for the client, default 500,
-0 disables), `--foreground` (do not detach; for debugging), `-- command...`.
+0 disables), `--no-pty` (for `--pipe`), `--foreground` (do not detach; for
+debugging), `-- command...`. `rosh-server list` shows the user's sessions;
+`rosh-server attach [--pid PID]` hands one to a new client.
 
 Environment: `ROSH_SERVER_NETWORK_TMOUT=SECONDS` exits after that long
 without hearing from the client; `ROSH_SERVER_SIGNAL_TMOUT=SECONDS` makes
