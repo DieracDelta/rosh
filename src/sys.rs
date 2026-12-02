@@ -189,7 +189,16 @@ pub fn bind_udp(ip: Option<std::net::IpAddr>, low: u16, high: u16) -> io::Result
         if ip.is_ipv6() && ip.is_unspecified() {
             let _ = sockopt::set_ipv6_v6only(&fd, false);
         }
+        let dual_stack = ip.is_ipv6() && ip.is_unspecified();
         for port in low..=high {
+            // macOS (BSD) lets `[::]:port` bind even while another process
+            // holds the port for IPv4; IPv4 datagrams then go to that process
+            // (say, a mosh-server on 60001), never to us. Linux refuses the
+            // bind. Skip such ports everywhere: probe IPv4 first.
+            if dual_stack && !ipv4_port_free(port) {
+                last_err = io::Error::from(io::ErrorKind::AddrInUse);
+                continue;
+            }
             match rustix::net::bind(&fd, &SocketAddr::new(ip, port)) {
                 Ok(()) => {
                     let sock = UdpSocket::from(fd);
@@ -202,6 +211,11 @@ pub fn bind_udp(ip: Option<std::net::IpAddr>, low: u16, high: u16) -> io::Result
         }
     }
     Err(last_err)
+}
+
+/// Whether no socket holds UDP `port` for IPv4 (on any address).
+fn ipv4_port_free(port: u16) -> bool {
+    std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).is_ok()
 }
 
 /// Is this a "datagram too large" send error?
@@ -325,6 +339,25 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::fd::AsFd;
+
+    #[test]
+    fn a_port_held_for_ipv4_elsewhere_is_skipped() {
+        // Another process (say, a mosh-server) has the port for IPv4 only.
+        // Find two adjacent free ports, then hold the first for IPv4.
+        let (held, port) = (0..50)
+            .find_map(|_| {
+                let held = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+                let port = held.local_addr().ok()?.port();
+                let next = port.checked_add(1)?;
+                std::net::UdpSocket::bind(("0.0.0.0", next)).ok()?;
+                Some((held, port))
+            })
+            .expect("two adjacent free ports");
+        let sock = bind_udp(None, port, port + 1).expect("bind");
+        assert_eq!(sock.local_addr().expect("addr").port(), port + 1);
+        assert!(bind_udp(None, port, port).is_err(), "only the held port");
+        drop(held);
+    }
 
     #[test]
     fn select_wait_reports_readiness_and_times_out() {
