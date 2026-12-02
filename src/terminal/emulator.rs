@@ -333,6 +333,79 @@ fn parse_ext_color(v: &[u16], colon: bool) -> Option<Color> {
     }
 }
 
+impl Performer<'_> {
+    /// Add `c` to the cluster in the cell just printed. A cluster that
+    /// becomes wide (a flag, VS16) takes the next column too and the cursor
+    /// steps past it; in the last column it moves to the next line, as a
+    /// wide character that does not fit does. False when it cannot be
+    /// added: without autowrap there, or after the cursor was moved onto
+    /// the cell. (A cell is never left narrow with a wide cluster: drawn
+    /// elsewhere later, it would come out wide.)
+    fn extend_cluster(&mut self, c: char) -> bool {
+        let fb = &mut *self.fb;
+        let Some((row, col)) = fb.ds.combining() else {
+            return false;
+        };
+        let w = fb.width();
+        if row >= fb.height() || col >= w {
+            return false;
+        }
+        fb.ds.anchor_plain = false;
+        if !matches!(c, '\u{1F1E6}'..='\u{1F1FF}' | '\u{FE0F}') {
+            // Only a flag letter or VS16 makes a cluster wide: the common
+            // case (marks, vowel signs, skin tones, ZWJ sequences) appends
+            // in place.
+            fb.cell_mut(row, col).append(c);
+            return true;
+        }
+        let mut cell = fb.cell(row, col).clone();
+        cell.append(c);
+        if cell.wide || cell.cluster_width() < 2 {
+            *fb.cell_mut(row, col) = cell;
+            return true;
+        }
+        cell.wide = true;
+        let bg = fb.ds.background();
+        if (fb.ds.cursor_row(), fb.ds.cursor_col()) == (row, col + 1) && !fb.ds.next_print_will_wrap
+        {
+            if fb.ds.insert_mode {
+                fb.insert_cell(row, col + 1);
+            }
+            let cells = &mut fb.row_mut(row).cells;
+            if cells[col + 1].wide && col + 2 < w {
+                // The new right half lands on the left half of a wide
+                // character.
+                cells[col + 2].reset(bg);
+            }
+            cells[col] = cell;
+            cells[col + 1] = super::cell::Cell::default();
+            fb.ds.widen_cluster();
+            return true;
+        }
+        if !(fb.ds.next_print_will_wrap && fb.ds.auto_wrap_mode && col == w - 1 && w >= 2) {
+            return false;
+        }
+        // The last column: the cluster moves to the start of the next line.
+        fb.reset_cell(row, col);
+        fb.row_mut(row).wrap = false;
+        fb.ds.move_col(0, false, false);
+        fb.move_rows_autoscroll(1);
+        let row = fb.ds.cursor_row();
+        if fb.ds.insert_mode {
+            fb.insert_cell(row, 0);
+            fb.insert_cell(row, 0);
+        }
+        let cells = &mut fb.row_mut(row).cells;
+        if cells[1].wide && w > 2 {
+            cells[2].reset(bg);
+        }
+        cells[0] = cell;
+        cells[1] = super::cell::Cell::default();
+        fb.ds.move_col(2, true, true);
+        true
+    }
+}
+
 impl vte::Perform for Performer<'_> {
     fn print(&mut self, c: char) {
         let c = if self.fb.ds.active_charset() == Charset::DecSpecialGraphics {
@@ -343,6 +416,22 @@ impl vte::Perform for Performer<'_> {
         let Some(width) = char_width(c) else {
             return; // unprintable
         };
+        // A character continuing the previous grapheme cluster (a skin
+        // tone, a flag's second letter, the emoji after a joiner) joins its
+        // cell. ASCII never does, so the common case skips the check.
+        if width > 0
+            && !c.is_ascii()
+            && !(self.fb.ds.anchor_plain && super::cell::plain(c))
+            && self.fb.ds.cluster_open()
+            && self.fb.ds.combining().is_some_and(|(r, col)| {
+                r < self.fb.height()
+                    && col < self.fb.width()
+                    && self.fb.cell(r, col).continues_cluster(c)
+            })
+            && self.extend_cluster(c)
+        {
+            return;
+        }
         if width > 0 {
             self.fb.ds.last_graphic = Some(c);
         }
@@ -357,11 +446,14 @@ impl vte::Perform for Performer<'_> {
                     // drawn on a no-break space, printed like any other
                     // character so wrapping and wide-char rules apply.
                     vte::Perform::print(self, '\u{a0}');
+                    self.fb.ds.anchor_plain = false;
                     if let Some(cell) = self.fb.combining_cell_mut() {
                         cell.append(c);
                     }
                 } else {
-                    cell.append(c);
+                    // A mark that cannot join (it would widen a cell with no
+                    // room) is dropped.
+                    let _ = self.extend_cluster(c);
                 }
             }
             1 | 2 => {
@@ -420,6 +512,7 @@ impl vte::Perform for Performer<'_> {
                     cells[col + 1] = super::cell::Cell::default();
                 }
                 fb.ds.move_col(width as i64, true, true);
+                fb.ds.anchor_plain = super::cell::plain(c);
             }
             _ => {}
         }
@@ -753,6 +846,135 @@ mod tests {
         assert_eq!(fb.cell(0, 3).text(), "x");
         let fb = run(3, 2, "ab中");
         assert_eq!(fb.row(1).text(), "中");
+    }
+
+    /// Cells of row 0 as (text, wide), placeholders skipped, up to the
+    /// first empty cell; and the cursor column.
+    fn clusters(w: usize, s: &str) -> (Vec<(String, bool)>, usize) {
+        let fb = run(w, 2, s);
+        let mut out = Vec::new();
+        let mut col = 0;
+        while col < w && !fb.cell(0, col).is_empty() {
+            let cell = fb.cell(0, col);
+            out.push((cell.text(), cell.wide));
+            col += cell.width();
+        }
+        (out, fb.ds.cursor_col())
+    }
+
+    fn wide(s: &str) -> (String, bool) {
+        (s.to_owned(), true)
+    }
+    fn narrow(s: &str) -> (String, bool) {
+        (s.to_owned(), false)
+    }
+
+    #[test]
+    fn grapheme_clusters_share_a_cell() {
+        // A flag: two regional indicators, one wide cell; a third starts the
+        // next flag.
+        let us = "\u{1F1FA}\u{1F1F8}";
+        assert_eq!(
+            clusters(10, &format!("{us}|")),
+            (vec![wide(us), narrow("|")], 3)
+        );
+        assert_eq!(
+            clusters(10, &format!("{us}\u{1F1E6}|")),
+            (vec![wide(us), narrow("\u{1F1E6}"), narrow("|")], 4)
+        );
+        // A family joined by ZWJs: one wide cell.
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
+        assert_eq!(
+            clusters(10, &format!("{family}|")),
+            (vec![wide(family), narrow("|")], 3)
+        );
+        // Without a joiner, two emoji are two cells.
+        assert_eq!(
+            clusters(10, "\u{1F468}\u{1F469}"),
+            (vec![wide("\u{1F468}"), wide("\u{1F469}")], 4)
+        );
+        // VS16 makes a text-style character an emoji: wide.
+        assert_eq!(
+            clusters(10, "\u{2764}\u{FE0F}|"),
+            (vec![wide("\u{2764}\u{FE0F}"), narrow("|")], 3)
+        );
+        assert_eq!(
+            clusters(10, "\u{2764}|"),
+            (vec![narrow("\u{2764}"), narrow("|")], 2)
+        );
+        // A keycap and a rainbow flag (VS16 then a ZWJ sequence).
+        assert_eq!(
+            clusters(10, "1\u{FE0F}\u{20E3}|"),
+            (vec![wide("1\u{FE0F}\u{20E3}"), narrow("|")], 3)
+        );
+        let rainbow = "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}";
+        assert_eq!(
+            clusters(10, &format!("{rainbow}|")),
+            (vec![wide(rainbow), narrow("|")], 3)
+        );
+        // A skin tone joins its emoji.
+        assert_eq!(
+            clusters(10, "\u{1F44D}\u{1F3FD}|"),
+            (vec![wide("\u{1F44D}\u{1F3FD}"), narrow("|")], 3)
+        );
+        // A spacing vowel sign joins its consonant, as kitty draws it.
+        assert_eq!(
+            clusters(10, "\u{915}\u{93E}|"),
+            (vec![narrow("\u{915}\u{93E}"), narrow("|")], 2)
+        );
+        // macOS's wcwidth rejects U+23F5; it prints.
+        assert_eq!(
+            clusters(10, "\u{23F5}|"),
+            (vec![narrow("\u{23F5}"), narrow("|")], 2)
+        );
+    }
+
+    #[test]
+    fn cluster_boundaries_at_cursor_motion_and_edges() {
+        // Printing over a cell the cursor was moved to replaces it.
+        let fb = run(10, 2, "\u{1F1FA}\x1b[1G\u{1F1F8}");
+        assert_eq!(fb.cell(0, 0).text(), "\u{1F1F8}");
+        let fb = run(10, 2, "\u{1F44D}\x1b[1G\u{1F3FD}");
+        assert_eq!(fb.cell(0, 0).text(), "\u{1F3FD}");
+        // Cursor motion ends a cluster: the second letter is a new cell.
+        let fb = run(10, 2, "\u{1F1FA}\x1b[C\u{1F1F8}");
+        assert_eq!(fb.cell(0, 0).text(), "\u{1F1FA}");
+        assert_eq!(fb.cell(0, 2).text(), "\u{1F1F8}");
+        // So does a line feed.
+        let fb = run(10, 2, "\u{1F44D}\r\n\u{1F3FD}");
+        assert_eq!(fb.cell(0, 0).text(), "\u{1F44D}");
+        assert_eq!(fb.cell(1, 0).text(), "\u{1F3FD}");
+        // An erased cell takes no continuation.
+        let fb = run(10, 2, "\u{1F1FA}\x1b[1K\u{1F1F8}");
+        assert_eq!(fb.cell(0, 1).text(), "\u{1F1F8}");
+        // A flag completed in the last-but-one column wraps the next print.
+        let fb = run(4, 2, "ab\u{1F1FA}\u{1F1F8}c");
+        assert!(fb.cell(0, 2).wide);
+        assert_eq!(fb.row(1).text(), "c");
+        // In the last column there is no room to widen: the flag moves to
+        // the next line, as a wide character would.
+        let fb = run(3, 2, "ab\u{1F1FA}\u{1F1F8}c");
+        assert_eq!(fb.row(0).text(), "ab");
+        assert!(fb.cell(1, 0).wide);
+        assert_eq!(fb.row(1).text(), "\u{1F1FA}\u{1F1F8} c");
+        // Without autowrap the second letter does not join; it replaces.
+        let fb = run(3, 2, "\x1b[?7lab\u{1F1FA}\u{1F1F8}");
+        assert_eq!(fb.row(0).text(), "ab\u{1F1F8}");
+        // VS16 on a cell the cursor was moved onto (no room to widen) is
+        // dropped; an accent there still joins.
+        let fb = run(5, 2, "\u{2764}x\x1b[1G\u{FE0F}");
+        assert_eq!(fb.cell(0, 0).text(), "\u{2764}");
+        assert!(!fb.cell(0, 0).wide);
+        let fb = run(5, 2, "ex\x1b[1G\u{301}");
+        assert_eq!(fb.cell(0, 0).text(), "e\u{301}");
+        // Widening over the left half of a wide character erases it.
+        let fb = run(10, 2, "x中\x1b[1G\u{1F1FA}\u{1F1F8}");
+        assert!(fb.cell(0, 0).wide);
+        assert!(fb.cell(0, 2).is_blank());
+        // In insert mode, widening pushes the rest of the line right.
+        let fb = run(10, 2, "xyz\x1b[1G\x1b[4h\u{1F1FA}\u{1F1F8}");
+        assert!(fb.cell(0, 0).wide);
+        assert_eq!(fb.row(0).text(), "\u{1F1FA}\u{1F1F8} xyz");
     }
 
     #[test]

@@ -27,6 +27,7 @@ nix = { version = "0.31", default-features = false, features = ["net", "poll", "
 rustix = { version = "1", features = ["event", "fs", "net", "process", "pty", "stdio", "termios"] }
 signal-hook = "0.3"
 thiserror = "2"
+unicode-segmentation = "1"
 unicode-width = "0.2"
 vte = { version = "0.15", default-features = false }
 

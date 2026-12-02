@@ -171,6 +171,13 @@ impl Display {
         for y in 0..height {
             let old = if initialized { rows.get(y) } else { None };
             wrap = self.put_row(&mut frame, f, y, old, wrap);
+            if wrap && f.rows()[y + 1].cells[0].joins_after(last_cell(&f.rows()[y])) {
+                // Written on, the next row's first cell would join this
+                // row's last cluster: position it explicitly instead.
+                wrap = false;
+                frame.cursor_x = -1;
+                frame.cursor_y = -1;
+            }
         }
 
         if !initialized
@@ -319,7 +326,7 @@ impl Display {
             frame.update_rendition(cell.renditions, false);
             frame.update_hyperlink(cell.hyperlink(), false);
             frame.append_cell(cell);
-            force = !cell.wide && old.is_some_and(|o| o.cells.first().is_some_and(|c| c.wide));
+            force = clobbers(cell, 0, old);
             x += cell.width();
             frame.cursor_x += cell.width() as i64;
         }
@@ -389,11 +396,19 @@ impl Display {
                 frame.cursor_y = -1;
             }
             Self::write_through_gap(frame, row, y, x);
+            if (frame.cursor_y, frame.cursor_x) == (y as i64, x as i64)
+                && x > 0
+                && cell.joins_after(cell_before(row, x))
+            {
+                // Written on, it would join the cluster before it.
+                frame.cursor_x = -1;
+                frame.cursor_y = -1;
+            }
             frame.append_silent_move(y as i64, x as i64);
             frame.update_rendition(cell.renditions, false);
             frame.update_hyperlink(cell.hyperlink(), false);
             frame.append_cell(cell);
-            if cw == 1 && old.is_some_and(|o| o.cells.get(x).is_some_and(|c| c.wide)) {
+            if clobbers(cell, x, old) {
                 force = true;
             }
             x += cw;
@@ -454,7 +469,8 @@ impl Display {
             !c.wide
                 && c.renditions == frame.current_rendition
                 && c.hyperlink() == frame.current_hyperlink.as_ref()
-        });
+        }) && (start.max(1)..=x.min(row.cells.len() - 1))
+            .all(|i| !row.cells[i].joins_after(cell_before(row, i)));
         if !plain {
             return;
         }
@@ -473,6 +489,34 @@ impl Display {
             || (frame.current_rendition == Renditions::default()
                 && frame.current_hyperlink.is_none())
     }
+}
+
+/// Whether drawing `cell` at `x` erases the cell after it on the terminal:
+/// it lands on the left half of a wide character there (a narrow cell on
+/// one at `x`, a wide cell's right half on one at `x + 1`), whose right half
+/// the terminal then blanks.
+fn clobbers(cell: &Cell, x: usize, old: Option<&Rc<Row>>) -> bool {
+    let wide_at = |i: usize| old.is_some_and(|o| o.cells.get(i).is_some_and(|c| c.wide));
+    if cell.wide {
+        wide_at(x + 1)
+    } else {
+        wide_at(x)
+    }
+}
+
+/// The cell drawn just before column `x` (> 0): the wide character when
+/// `x - 1` is its placeholder.
+fn cell_before(row: &Row, x: usize) -> &Cell {
+    if x >= 2 && row.cells[x - 2].wide {
+        &row.cells[x - 2]
+    } else {
+        &row.cells[x - 1]
+    }
+}
+
+/// The cell drawn in a row's last column.
+fn last_cell(row: &Row) -> &Cell {
+    cell_before(row, row.cells.len())
 }
 
 /// Render a row as a self-contained line of text with SGR attributes

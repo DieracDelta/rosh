@@ -642,6 +642,13 @@ impl PredictionEngine {
             self.become_tentative();
             return;
         }
+        if !ch.is_ascii() && joins_cluster_before(fb, row, col, ch) {
+            // It joins the character before it (a flag's second letter, a
+            // vowel sign): the server's screen will show that, not a new
+            // cell.
+            self.become_tentative();
+            return;
+        }
         let ri = self.get_or_make_row(row, w);
         if col + 1 >= w {
             // Prediction in the last column is tricky (emacs shows a wrap
@@ -941,6 +948,24 @@ fn draw_bar(fb: &mut Framebuffer, text: &str) {
     }
 }
 
+/// Whether `ch`, typed at (`row`, `col`), would join the grapheme cluster
+/// of the character before it. Flag letters always might (the one before
+/// may be a prediction not on the server's screen yet).
+fn joins_cluster_before(fb: &Framebuffer, row: usize, col: usize, ch: char) -> bool {
+    if ('\u{1F1E6}'..='\u{1F1FF}').contains(&ch) {
+        return true;
+    }
+    if col == 0 {
+        return false;
+    }
+    let before = if col >= 2 && fb.cell(row, col - 2).wide {
+        fb.cell(row, col - 2)
+    } else {
+        fb.cell(row, col - 1)
+    };
+    before.continues_cluster(ch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -986,6 +1011,39 @@ mod tests {
         let mut out = server.clone();
         p.apply(&mut out);
         assert_eq!(out.row(0).text(), "$ lsQ");
+    }
+
+    #[test]
+    fn characters_joining_a_cluster_are_not_predicted() {
+        let confirmed = || {
+            let mut p = PredictionEngine {
+                display_preference: DisplayPreference::Always,
+                ..PredictionEngine::default()
+            };
+            let server = fb_with("$ l");
+            p.set_local_frame_sent(0);
+            p.new_user_byte(b'l', &fb_with("$ "), 0);
+            p.set_local_frame_late_acked(1);
+            p.cull(&server, 100);
+            p.set_local_frame_sent(1);
+            p
+        };
+        let typed = |p: &mut PredictionEngine, server: &Framebuffer, s: &str| {
+            for (i, b) in s.bytes().enumerate() {
+                p.new_user_byte(b, server, 101 + i as u64);
+            }
+            let mut out = server.clone();
+            p.apply(&mut out);
+            out.row(0).text()
+        };
+        // A flag letter and a vowel sign after its consonant wait for the
+        // server; an accented letter is predicted.
+        let mut p = confirmed();
+        assert_eq!(typed(&mut p, &fb_with("$ l"), "\u{1F1FA}"), "$ l");
+        let mut p = confirmed();
+        assert_eq!(typed(&mut p, &fb_with("$ \u{915}"), "\u{93E}"), "$ \u{915}");
+        let mut p = confirmed();
+        assert_eq!(typed(&mut p, &fb_with("$ l"), "\u{e9}"), "$ l\u{e9}");
     }
 
     #[test]

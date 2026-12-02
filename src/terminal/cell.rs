@@ -4,7 +4,8 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::GraphemeCursor;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// A color as set by SGR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
@@ -139,8 +140,9 @@ struct Extra {
     hyperlink: Option<Arc<Hyperlink>>,
 }
 
-/// Maximum bytes of a grapheme cluster kept per cell.
-const MAX_CLUSTER_BYTES: usize = 32;
+/// Maximum bytes of a grapheme cluster kept per cell: room for an emoji ZWJ
+/// sequence (a family of four with skin tones is about 40).
+const MAX_CLUSTER_BYTES: usize = 128;
 
 /// One character cell: 24 bytes (mosh's is about three times that, with a
 /// `std::string` and a `shared_ptr` in every cell). Rows of cells are
@@ -249,19 +251,84 @@ impl Cell {
         }
     }
 
+    /// Whether `c` continues this cell's grapheme cluster (UAX #29): a
+    /// combining mark, a skin tone, the second flag letter, the emoji after
+    /// a zero-width joiner, a spacing vowel sign.
+    #[must_use]
+    pub fn continues_cluster(&self, c: char) -> bool {
+        if self.is_empty() || self.cluster().is_some_and(|s| s.len() >= MAX_CLUSTER_BYTES) {
+            return false;
+        }
+        if self.cluster().is_none() && plain(self.ch) && plain(c) {
+            return false; // the common case, without the Unicode tables
+        }
+        // On the stack: this runs for every non-ASCII character printed.
+        let mut buf = [0u8; MAX_CLUSTER_BYTES + 4];
+        let at = match self.cluster() {
+            Some(s) => {
+                buf[..s.len()].copy_from_slice(s.as_bytes());
+                s.len()
+            }
+            None => self.ch.encode_utf8(&mut buf).len(),
+        };
+        let end = at + c.encode_utf8(&mut buf[at..]).len();
+        if end > MAX_CLUSTER_BYTES {
+            return false; // full: it starts a cell of its own
+        }
+        let Ok(s) = std::str::from_utf8(&buf[..end]) else {
+            return false;
+        };
+        GraphemeCursor::new(at, end, true).is_boundary(s, 0) == Ok(false)
+    }
+
+    /// Whether this cell, written straight after `prev`, would join `prev`'s
+    /// cluster instead of starting its own (two cells that met by cursor
+    /// motion: a lone flag letter beside another, a skin tone beside an
+    /// emoji). The display then moves the cursor between them.
+    #[must_use]
+    pub fn joins_after(&self, prev: &Self) -> bool {
+        !self.is_empty() && !self.ch.is_ascii() && prev.continues_cluster(self.ch)
+    }
+
+    /// Columns this cell's cluster takes, as terminals that draw clusters
+    /// (kitty, Ghostty, WezTerm, iTerm2) do: the first character's width,
+    /// but 2 for a flag (two regional indicators) or an emoji variation
+    /// sequence (VS16, U+FE0F).
+    #[must_use]
+    pub fn cluster_width(&self) -> usize {
+        let base = char_width(self.ch).unwrap_or(1).max(1);
+        let Some(s) = self.cluster() else {
+            return base;
+        };
+        let regional = |c: &char| ('\u{1F1E6}'..='\u{1F1FF}').contains(c);
+        if base == 1
+            && (s.chars().filter(regional).count() >= 2
+                || (s.contains('\u{FE0F}') && emoji_presentation_width(self.ch) == 2))
+        {
+            2
+        } else {
+            base
+        }
+    }
+
     /// Append a (combining) character.
     pub fn append(&mut self, c: char) {
         if self.is_empty() {
             self.set_char(c);
             return;
         }
-        let mut s = match self.cluster() {
-            Some(s) => String::from(s),
-            None => String::from(self.ch),
+        let mut buf = [0u8; 4];
+        let base = match self.cluster() {
+            Some(s) => s,
+            None => self.ch.encode_utf8(&mut buf),
         };
-        if s.len() + c.len_utf8() > MAX_CLUSTER_BYTES {
+        let len = base.len() + c.len_utf8();
+        if len > MAX_CLUSTER_BYTES {
             return;
         }
+        // One allocation, of the exact size.
+        let mut s = String::with_capacity(len);
+        s.push_str(base);
         s.push(c);
         self.extra.get_or_insert_with(Box::default).cluster = Some(s.into_boxed_str());
     }
@@ -284,6 +351,40 @@ impl Cell {
         self.cluster()
             .map_or_else(|| self.ch.to_string(), str::to_string)
     }
+}
+
+/// Characters that never take part in a grapheme cluster with a neighbour
+/// that is also plain: no combining or spacing marks, prepended marks,
+/// joiners, flag letters or Hangul jamo. CJK, Latin, Greek, Cyrillic, box
+/// drawing, symbols and most emoji. (Checked exhaustively in the tests.)
+pub const fn plain(c: char) -> bool {
+    matches!(c as u32,
+        0x20..=0x7E
+        | 0xA0..=0x2FF
+        | 0x370..=0x482
+        | 0x2010..=0x2027
+        | 0x2030..=0x205E
+        | 0x2190..=0x23FF
+        | 0x2500..=0x27BF
+        | 0x3000..=0x3029
+        | 0x3030..=0x303F
+        | 0x3041..=0x3096
+        | 0x30A0..=0x30FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xF900..=0xFAFF
+        | 0xFF01..=0xFF9D
+        | 0x1F300..=0x1F3FA
+        | 0x1F400..=0x1FAFF
+        | 0x20000..=0x3FFFD)
+}
+
+/// Width of `c` followed by VS16: 2 when it has an emoji form.
+fn emoji_presentation_width(c: char) -> usize {
+    let mut buf = [0u8; 8];
+    let len = c.encode_utf8(&mut buf).len();
+    let vs16 = '\u{FE0F}'.encode_utf8(&mut buf[len..]).len();
+    std::str::from_utf8(&buf[..len + vs16]).map_or(1, UnicodeWidthStr::width)
 }
 
 /// Display width of a character: `None` for non-printing characters.
@@ -451,5 +552,84 @@ mod tests {
             c.append('\u{301}');
         }
         assert!(c.text().len() <= MAX_CLUSTER_BYTES);
+        assert!(!c.continues_cluster('\u{301}'), "a full cell takes no more");
+    }
+
+    /// `plain` is exact: two plain characters never join. A plain character
+    /// joins nothing before it on its own (it is no Extend, SpacingMark, ZWJ,
+    /// flag letter or Hangul jamo / syllable: those would join `a`, a Hangul
+    /// L or LV, or a flag letter), and nothing joins after it (it is no
+    /// Prepend, flag letter, ZWJ or Hangul jamo / syllable).
+    #[test]
+    fn plain_characters_never_join() {
+        let joins = |a: char, b: char| {
+            let s: String = [a, b].iter().collect();
+            let at = a.len_utf8();
+            GraphemeCursor::new(at, s.len(), true).is_boundary(&s, 0) != Ok(true)
+        };
+        let befores = ['a', '\u{1100}', '\u{AC00}', '\u{1F1FA}'];
+        let afters = [
+            'a',
+            '\u{1100}',
+            '\u{1161}',
+            '\u{11A8}',
+            '\u{AC00}',
+            '\u{1F1FA}',
+            '\u{1F600}',
+            '\u{915}',
+        ];
+        let mut checked = 0;
+        for c in (0..=0x3_FFFDu32)
+            .filter_map(char::from_u32)
+            .filter(|&c| plain(c))
+        {
+            for &b in &befores {
+                assert!(!joins(b, c), "{b:?} then {c:?}");
+            }
+            for &a in &afters {
+                assert!(!joins(c, a), "{c:?} then {a:?}");
+            }
+            checked += 1;
+        }
+        assert!(checked > 100_000);
+    }
+
+    #[test]
+    fn cluster_boundaries_and_widths() {
+        let cell = |s: &str| {
+            let mut c = Cell::default();
+            for ch in s.chars() {
+                c.append(ch);
+            }
+            c
+        };
+        // Continues: skin tone, second flag letter, emoji after a ZWJ, VS16,
+        // a spacing vowel sign.
+        assert!(cell("\u{1F44D}").continues_cluster('\u{1F3FD}'));
+        assert!(cell("\u{1F1FA}").continues_cluster('\u{1F1F8}'));
+        assert!(cell("\u{1F468}\u{200D}").continues_cluster('\u{1F469}'));
+        assert!(cell("\u{2764}").continues_cluster('\u{FE0F}'));
+        assert!(cell("\u{915}").continues_cluster('\u{93E}'));
+        // Does not: a third flag letter, an emoji without a joiner, letters.
+        assert!(!cell("\u{1F1FA}\u{1F1F8}").continues_cluster('\u{1F1E6}'));
+        assert!(!cell("\u{1F468}").continues_cluster('\u{1F469}'));
+        assert!(!cell("a").continues_cluster('b'));
+        assert!(!cell("\u{4E2D}").continues_cluster('\u{6587}'));
+        assert!(!Cell::default().continues_cluster('\u{301}'));
+
+        assert_eq!(cell("\u{1F1FA}\u{1F1F8}").cluster_width(), 2);
+        assert_eq!(cell("\u{1F1FA}").cluster_width(), 1);
+        assert_eq!(cell("\u{2764}\u{FE0F}").cluster_width(), 2);
+        assert_eq!(cell("\u{2764}").cluster_width(), 1);
+        assert_eq!(cell("1\u{FE0F}\u{20E3}").cluster_width(), 2);
+        assert_eq!(
+            cell("\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}").cluster_width(),
+            2
+        );
+        assert_eq!(cell("\u{1F44D}\u{1F3FD}").cluster_width(), 2);
+        assert_eq!(cell("e\u{301}").cluster_width(), 1);
+        assert_eq!(cell("\u{915}\u{93E}").cluster_width(), 1);
+        // VS16 after a character with no emoji form does not widen it.
+        assert_eq!(cell("a\u{FE0F}").cluster_width(), 1);
     }
 }

@@ -40,6 +40,22 @@ fn random_chunk(rng: &mut Rng, w: usize, h: usize) -> String {
         "─│┌",
         "\u{a0}",
         "ﾊﾟ",
+        // Grapheme clusters, whole and in pieces: flag letters, a skin
+        // tone, joiners and VS16 that may land beside each other by cursor
+        // motion.
+        "\u{1F1FA}\u{1F1F8}",
+        "\u{1F1FA}",
+        "\u{1F1F8}",
+        "\u{1F44D}\u{1F3FD}",
+        "\u{1F3FD}",
+        "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+        "\u{200D}",
+        "\u{1F469}",
+        "\u{2764}",
+        "\u{FE0F}",
+        "\u{2764}\u{FE0F}",
+        "\u{915}\u{93E}",
+        "\u{93E}",
     ];
     let seqs = [
         "\x1b[K",

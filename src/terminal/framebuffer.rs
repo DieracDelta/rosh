@@ -60,6 +60,10 @@ pub struct DrawState {
     pub hyperlink: Option<Arc<Hyperlink>>,
     save: SavedCursor,
     pub next_print_will_wrap: bool,
+    /// The cluster anchor holds a single plain character just printed
+    /// (`cell::plain`): a plain character after it starts its own cluster
+    /// without a look at the cell.
+    pub anchor_plain: bool,
     pub origin_mode: bool,
     pub auto_wrap_mode: bool,
     pub insert_mode: bool,
@@ -119,6 +123,7 @@ impl DrawState {
             hyperlink: None,
             save: SavedCursor::default(),
             next_print_will_wrap: false,
+            anchor_plain: false,
             origin_mode: false,
             auto_wrap_mode: true,
             insert_mode: false,
@@ -196,6 +201,24 @@ impl DrawState {
         } else {
             self.height - 1
         }
+    }
+
+    /// The cluster anchor is the cell just printed (not the cell under a
+    /// cursor that was moved there, which the next print overwrites).
+    #[must_use]
+    pub fn cluster_open(&self) -> bool {
+        self.combining.is_some_and(|(r, c)| {
+            (r, c) != (self.cursor_row, self.cursor_col) || self.next_print_will_wrap
+        })
+    }
+
+    /// Step the cursor past a cluster that just became wide (a flag's
+    /// second letter, VS16), keeping the cluster open: a skin tone or
+    /// joiner may still follow.
+    pub fn widen_cluster(&mut self) {
+        let col = self.cursor_col as i64 + 1;
+        self.next_print_will_wrap = col >= self.width as i64;
+        self.snap_cursor(self.cursor_row as i64, col);
     }
 
     fn snap_cursor(&mut self, row: i64, col: i64) {
