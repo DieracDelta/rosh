@@ -817,3 +817,54 @@ fn a_host_without_rosh_server_exits_127_and_unreachable_does_not() {
     assert_eq!(out.status.code(), Some(1));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn what_ssh_says_is_shown_only_when_the_server_does_not_start() {
+    // After a network change, ssh's shared connection is dead: it complains
+    // ("Broken pipe") and connects afresh. That must not litter the session.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("rosh-ssh-stderr-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let ssh = fake_ssh(&dir, "");
+    let noisy = dir.join("noisyssh");
+    std::fs::write(
+        &noisy,
+        format!(
+            "#!/bin/sh\necho 'mux_client_request_session: read from master failed: Broken pipe' >&2\nexec {ssh} \"$@\"\n"
+        ),
+    )
+    .expect("write");
+    let refused = dir.join("refusedssh");
+    std::fs::write(
+        &refused,
+        "#!/bin/sh\necho 'ssh: connect to host somehost port 22: Connection refused' >&2\nexit 255\n",
+    )
+    .expect("write");
+    for path in [&noisy, &refused] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let run = |ssh: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_rosh"))
+            .args(["--pipe", "--ssh"])
+            .arg(ssh)
+            .args(["--server", env!("CARGO_BIN_EXE_rosh-server")])
+            .args(["somehost", "--", "echo", "hello"])
+            .env("ROSH_SERVER_NETWORK_TMOUT", "60")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run rosh")
+    };
+    let ok = run(&noisy);
+    let said = String::from_utf8_lossy(&ok.stderr);
+    assert!(ok.status.success(), "{said}");
+    assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), "hello");
+    assert!(!said.contains("Broken pipe"), "ssh's noise shown: {said}");
+    let failed = run(&refused);
+    let said = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success());
+    assert!(
+        said.contains("Connection refused"),
+        "ssh's error hidden: {said}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

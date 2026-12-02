@@ -247,6 +247,34 @@ fn parse_connect(line: &str) -> Option<(u16, Key, Option<IpAddr>)> {
     Some((port, key, ip))
 }
 
+/// The most of ssh's stderr kept to explain a failure.
+const STDERR_KEPT: usize = 64 * 1024;
+
+/// Read ssh's stderr until it closes (never blocking ssh on a full pipe),
+/// keeping the first `STDERR_KEPT` bytes.
+fn keep_stderr(
+    stderr: Option<std::process::ChildStderr>,
+) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    let mut stderr = stderr?;
+    std::thread::Builder::new()
+        .name("ssh-stderr".into())
+        .spawn(move || {
+            let mut kept = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match std::io::Read::read(&mut stderr, &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let room = STDERR_KEPT.saturating_sub(kept.len());
+                        kept.extend_from_slice(&buf[..n.min(room)]);
+                    }
+                }
+            }
+            kept
+        })
+        .ok()
+}
+
 /// `ssh -G host`: ssh's effective configuration for the host.
 fn ssh_g(o: &BootstrapOptions) -> Option<String> {
     let (prog, args) = o.ssh.split_first()?;
@@ -325,9 +353,13 @@ pub fn start(o: &BootstrapOptions) -> Result<Connect> {
         // `--pipe` mode. Prompts use /dev/tty.
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        // Kept, not shown: once the server is up, what ssh said on the way
+        // (a dead shared connection's "Broken pipe", a host-key notice)
+        // would only litter the session's first screen. Shown if it fails.
+        .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("cannot run {prog}"))?;
+    let said = keep_stderr(child.stderr.take());
     let stdout = child
         .stdout
         .take()
@@ -344,8 +376,12 @@ pub fn start(o: &BootstrapOptions) -> Result<Connect> {
     let Some((port, key, hint)) = found else {
         // ssh closed its output without the startup line: it has exited
         // (or is about to). 127 is the remote shell's "command not found";
-        // ssh itself fails with 255.
-        if child.wait().ok().and_then(|s| s.code()) == Some(127) {
+        // ssh itself fails with 255. What ssh said explains it.
+        let status = child.wait().ok().and_then(|s| s.code());
+        if let Some(said) = said.and_then(|thread| thread.join().ok()) {
+            eprint!("{}", String::from_utf8_lossy(&said));
+        }
+        if status == Some(127) {
             return Err(ServerMissing {
                 host: o.host.clone(),
             }
