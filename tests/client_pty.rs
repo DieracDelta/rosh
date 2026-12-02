@@ -69,7 +69,7 @@ fn start_client_via(
     delay: Option<Duration>,
     env: &[(&str, &str)],
 ) -> Term {
-    let out = Command::new(env!("CARGO_BIN_EXE_rosh-server"))
+    let out = without_rosh_env(&mut Command::new(env!("CARGO_BIN_EXE_rosh-server")))
         .env("ROSH_SERVER_NETWORK_TMOUT", "60")
         .args(["new", "--"])
         .args(cmd)
@@ -105,6 +105,17 @@ fn start_client_via(
     t
 }
 
+/// Drop the `ROSH_*` settings of the environment running the tests (say
+/// `ROSH_QUIT_KEY`, inside a rosh session): each test sets what it needs.
+fn without_rosh_env(command: &mut Command) -> &mut Command {
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("ROSH_") {
+            command.env_remove(key);
+        }
+    }
+    command
+}
+
 /// Run `rosh args...` in an 80x24 pty and capture everything it writes.
 fn spawn_in_pty(args: &[String], env: &[(String, String)]) -> Term {
     let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("openpt");
@@ -127,7 +138,7 @@ fn spawn_in_pty(args: &[String], env: &[(String, String)]) -> Term {
         },
     )
     .expect("winsize");
-    let child = Command::new(env!("CARGO_BIN_EXE_rosh"))
+    let child = without_rosh_env(&mut Command::new(env!("CARGO_BIN_EXE_rosh")))
         .args(args)
         .env("TERM", "xterm-256color")
         .env("ROSH_SERVER_NETWORK_TMOUT", "60")
