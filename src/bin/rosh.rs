@@ -15,7 +15,7 @@ use rosh::crypto::Key;
     name = "rosh",
     version,
     about = "Mobile shell: a roaming, loss-tolerant remote terminal with local echo",
-    after_help = "Examples:\n  rosh user@host\n  rosh --ssh 'ssh -p 2222' host -- tmux attach\n  ROSH_KEY=... rosh --connect 203.0.113.5:60001"
+    after_help = "Examples:\n  rosh user@host\n  rosh --ssh 'ssh -p 2222' host -- tmux attach\n  ROSH_KEY=... rosh --connect 203.0.113.5:60001\n  env $(rosh --bootstrap host) rosh host    # start the server first, then connect"
 )]
 struct Cli {
     /// [user@]host to connect to (anything ssh accepts, including aliases).
@@ -100,9 +100,43 @@ struct Cli {
     /// (like `ssh host -- command`), surviving sleep and roaming.
     #[arg(long, requires = "command")]
     pipe: bool,
-    /// Connect directly to a running server (key in $ROSH_KEY).
-    #[arg(long, value_name = "IP:PORT", conflicts_with = "host")]
-    connect: Option<SocketAddr>,
+    /// Connect directly to a running server (key in $ROSH_KEY), trying the
+    /// addresses in order. A host and the options that start the server are
+    /// then ignored: a command run with --bootstrap connects when run again
+    /// with its output in the environment.
+    #[arg(
+        long,
+        value_name = "IP:PORT[,IP:PORT...]",
+        env = "ROSH_CONNECT",
+        value_parser = parse_addrs
+    )]
+    connect: Option<Addrs>,
+    /// Only start the server (or with --attach/--attach-pid, take one over)
+    /// over ssh: print ROSH_KEY=... and ROSH_CONNECT=... and exit without
+    /// touching the terminal. Running the same command with both set in the
+    /// environment connects to it. (Forwarding from ~/.ssh/config is not
+    /// carried over: give -L/-R/-A to the second run.)
+    #[arg(long, conflicts_with = "pipe")]
+    bootstrap: bool,
+}
+
+/// Server addresses for --connect, in order.
+#[derive(Debug, Clone)]
+struct Addrs(Vec<SocketAddr>);
+
+fn parse_addrs(s: &str) -> Result<Addrs, String> {
+    let addrs = s
+        .split(',')
+        .map(|a| {
+            a.trim()
+                .parse::<SocketAddr>()
+                .map_err(|e| format!("{a}: {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if addrs.is_empty() {
+        return Err("no address".into());
+    }
+    Ok(Addrs(addrs))
 }
 
 fn main() -> ExitCode {
@@ -141,7 +175,7 @@ fn main() -> ExitCode {
         quit_key_timeout: cli.quit_key_timeout.max(1),
     };
 
-    let (key, addrs) = if let Some(addr) = cli.connect {
+    let (key, addrs) = if let Some(Addrs(addrs)) = cli.connect.filter(|_| !cli.bootstrap) {
         let Some(key) = std::env::var("ROSH_KEY")
             .ok()
             .and_then(|k| Key::from_base64(&k).ok())
@@ -149,7 +183,7 @@ fn main() -> ExitCode {
             eprintln!("rosh: --connect needs the session key in $ROSH_KEY");
             return ExitCode::FAILURE;
         };
-        (key, vec![addr])
+        (key, addrs)
     } else {
         let Some(host) = cli.host else {
             eprintln!("rosh: missing host (see --help)");
@@ -180,6 +214,12 @@ fn main() -> ExitCode {
             no_pty: cli.pipe,
         };
         match bootstrap::start(&b) {
+            Ok(c) if cli.bootstrap => {
+                let addrs: Vec<String> = c.addrs.iter().map(ToString::to_string).collect();
+                println!("ROSH_KEY={}", c.key.to_base64());
+                println!("ROSH_CONNECT={}", addrs.join(","));
+                return ExitCode::SUCCESS;
+            }
             Ok(c) => {
                 if !cli.no_ssh_config_forwards {
                     let f = c.ssh_forwards;

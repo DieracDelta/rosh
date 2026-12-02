@@ -600,6 +600,50 @@ fn ssh_bootstrap_config_forwards_and_attach() {
     let _ = a.child.wait();
 }
 
+/// `--bootstrap` starts the server over ssh without a terminal and prints
+/// how to reach it; the same command run with that in its environment
+/// connects without ssh (here: an ssh that would fail).
+#[test]
+fn bootstrap_then_connect() {
+    let dir = std::env::temp_dir().join(format!("rosh-bootstrap-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let ssh = fake_ssh(&dir, "");
+    let server = env!("CARGO_BIN_EXE_rosh-server");
+    let session = [
+        "somehost",
+        "--",
+        "sh",
+        "-c",
+        "echo booted-$((7*7)); sleep 30",
+    ];
+    let out = without_rosh_env(&mut Command::new(env!("CARGO_BIN_EXE_rosh")))
+        .args(["--ssh", &ssh, "--server", server, "--bootstrap"])
+        .args(session)
+        .env("ROSH_SERVER_NETWORK_TMOUT", "60")
+        .stdin(Stdio::null())
+        .output()
+        .expect("bootstrap");
+    assert!(out.status.success(), "{out:?}");
+    let printed = String::from_utf8_lossy(&out.stdout).into_owned();
+    let env: Vec<(String, String)> = printed
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(names, ["ROSH_KEY", "ROSH_CONNECT"], "{printed}");
+
+    let mut args: Vec<String> = ["--ssh", "/bin/false", "--server", server]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    args.extend(session.iter().map(|s| (*s).to_string()));
+    let t = spawn_in_pty(&args, &env);
+    t.wait_screen("booted-49", 15);
+    t.quit();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn pipe_mode_runs_a_command_without_a_terminal() {
     use std::io::Write;
