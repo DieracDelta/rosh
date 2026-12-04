@@ -24,6 +24,17 @@ pub const DEFAULT_PORT_LOW: u16 = 60001;
 pub const DEFAULT_PORT_HIGH: u16 = 60999;
 /// Give up if no client shows up within this long.
 const TIMEOUT_IF_NO_CLIENT: u64 = 60_000;
+/// A `--pipe` session (no terminal: programs' streams, not someone's shell)
+/// ends after this long without hearing from its client, unless
+/// `ROSH_SERVER_NETWORK_TMOUT` says otherwise: a client killed without
+/// saying goodbye (its machine's program restarted) does not leave its
+/// server running forever. A client that comes back after longer finds it
+/// gone and gives up (client/pipe.rs), and its program connects again.
+const PIPE_NETWORK_TIMEOUT: u64 = 24 * 3600 * 1000;
+/// A `--pipe` session whose command has exited has nothing more to do: it
+/// ends once its client has been silent this long, rather than waiting for
+/// one that is gone to take the exit code (`ROSH_SERVER_FINISHED_TMOUT`).
+const FINISHED_PIPE_GRACE: u64 = 60_000;
 /// Read at most this much pty output per loop iteration, so network input
 /// is never starved by a flood of output.
 const PTY_READ_BUDGET: usize = 256 * 1024;
@@ -42,6 +53,9 @@ pub struct ServerOptions {
     pub network_timeout: Option<u64>,
     /// On SIGUSR1, exit if the client has been silent this long.
     pub signal_timeout: Option<u64>,
+    /// A `--pipe` session whose command exited ends once its client has
+    /// been silent this many seconds (default `FINISHED_PIPE_GRACE`).
+    pub finished_timeout: Option<u64>,
     /// Scrollback lines kept for the client (0 disables).
     pub scrollback: usize,
     /// No terminal: the session only carries channels (`rosh --pipe`).
@@ -227,8 +241,14 @@ fn serve(opts: &ServerOptions, socket: &UdpSocket, key: &Key) -> Result<()> {
                 .join(" ")
         },
     );
-    let network_timeout_ms = opts.network_timeout.map(|s| s * 1000);
+    let network_timeout_ms = opts
+        .network_timeout
+        .map(|s| s * 1000)
+        .or(opts.no_pty.then_some(PIPE_NETWORK_TIMEOUT));
     let signal_timeout_ms = opts.signal_timeout.map(|s| s * 1000);
+    let finished_grace_ms = opts
+        .finished_timeout
+        .map_or(FINISHED_PIPE_GRACE, |s| s * 1000);
 
     loop {
         let now = sys::now_ms();
@@ -242,6 +262,15 @@ fn serve(opts: &ServerOptions, socket: &UdpSocket, key: &Key) -> Result<()> {
         }
         if let Some(limit) = network_timeout_ms {
             at_most(limit.saturating_sub(now - s.last_remote_time));
+        }
+        let finished =
+            s.opts.no_pty && s.mux.execs_started > 0 && s.mux.execs_exited >= s.mux.execs_started;
+        if finished {
+            at_most(
+                FINISHED_PIPE_GRACE
+                    .saturating_sub(now - s.last_remote_time)
+                    .max(100),
+            );
         }
 
         let reading_pty = !s.net.shutdown_in_progress();
@@ -314,7 +343,10 @@ fn serve(opts: &ServerOptions, socket: &UdpSocket, key: &Key) -> Result<()> {
         }
 
         let silent_for = now - s.last_remote_time;
-        let mut idle_shutdown = network_timeout_ms.is_some_and(|l| silent_for >= l);
+        let finished =
+            s.opts.no_pty && s.mux.execs_started > 0 && s.mux.execs_exited >= s.mux.execs_started;
+        let mut idle_shutdown = network_timeout_ms.is_some_and(|l| silent_for >= l)
+            || (finished && silent_for >= finished_grace_ms);
         if signals.take(SIGUSR1) && signal_timeout_ms.is_none_or(|l| silent_for >= l) {
             idle_shutdown = true;
         }

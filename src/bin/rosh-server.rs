@@ -127,6 +127,7 @@ fn main() -> ExitCode {
         command: (!args.command.is_empty()).then(|| args.command.clone()),
         network_timeout: env_secs("ROSH_SERVER_NETWORK_TMOUT"),
         signal_timeout: env_secs("ROSH_SERVER_SIGNAL_TMOUT"),
+        finished_timeout: env_secs("ROSH_SERVER_FINISHED_TMOUT"),
         scrollback: args.scrollback,
         no_pty: args.no_pty,
     };

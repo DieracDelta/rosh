@@ -687,6 +687,114 @@ fn pipe_mode_runs_a_command_without_a_terminal() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The pid of the one rosh session server whose control socket is under
+/// `runtime` (the test's `XDG_RUNTIME_DIR`), once it is up.
+fn pipe_server_pid(runtime: &std::path::Path) -> u32 {
+    for _ in 0..100 {
+        let found = std::fs::read_dir(runtime)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|d| d.file_name().to_string_lossy().starts_with("rosh-"))
+            .flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten())
+            .find_map(|f| {
+                f.file_name()
+                    .to_string_lossy()
+                    .strip_suffix(".sock")?
+                    .parse()
+                    .ok()
+            });
+        if let Some(pid) = found {
+            return pid;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("no session server came up");
+}
+
+fn alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+fn pipe_client(dir: &std::path::Path, runtime: &std::path::Path, cmd: &str) -> std::process::Child {
+    let ssh = fake_ssh(dir, "");
+    Command::new(env!("CARGO_BIN_EXE_rosh"))
+        .args([
+            "--ssh",
+            &ssh,
+            "--server",
+            env!("CARGO_BIN_EXE_rosh-server"),
+            "--pipe",
+            "somehost",
+            "--",
+            "sh",
+            "-c",
+            cmd,
+        ])
+        .env("XDG_RUNTIME_DIR", runtime)
+        .env("ROSH_SERVER_FINISHED_TMOUT", "2")
+        .env("ROSH_PIPE_SILENCE_TMOUT", "3")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("rosh --pipe")
+}
+
+#[test]
+fn a_pipe_session_ends_when_its_command_has_and_its_client_is_gone() {
+    // The client is killed without a goodbye (its program restarted): the
+    // server must not wait for it forever once the command is over.
+    let dir = std::env::temp_dir().join(format!("rosh-pipe-gc-{}", std::process::id()));
+    let runtime = dir.join("run");
+    std::fs::create_dir_all(&runtime).expect("mkdir");
+    let mut client = pipe_client(&dir, &runtime, "sleep 1");
+    let server = pipe_server_pid(&runtime);
+    client.kill().expect("kill the client");
+    let _ = client.wait();
+    // The command exits at 1 s; the client is silent from now: 2 s more.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while alive(server) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        !alive(server),
+        "the session server {server} is still running"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_pipe_client_gives_up_on_a_server_that_is_gone() {
+    // Its server ended (or was killed): the client exits, so its program
+    // connects again, rather than waiting on nothing.
+    let dir = std::env::temp_dir().join(format!("rosh-pipe-gone-{}", std::process::id()));
+    let runtime = dir.join("run");
+    std::fs::create_dir_all(&runtime).expect("mkdir");
+    let mut client = pipe_client(&dir, &runtime, "sleep 60");
+    let server = pipe_server_pid(&runtime);
+    // Let it connect, then the server goes without a word.
+    std::thread::sleep(Duration::from_secs(1));
+    signal(server, rustix::process::Signal::KILL);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = client.try_wait().expect("wait") {
+            break Some(status);
+        }
+        if Instant::now() > deadline {
+            let _ = client.kill();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(
+        status.and_then(|s| s.code()),
+        Some(255),
+        "the client did not give up"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn color_queries_answered_with_local_terminal_colors() {
     // The remote program asks for the background color (OSC 11) and shows

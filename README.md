@@ -89,9 +89,18 @@ debugging), `-- command...`. `rosh-server list` shows the user's sessions;
 `rosh-server attach [--pid PID]` hands one to a new client.
 
 Environment: `ROSH_SERVER_NETWORK_TMOUT=SECONDS` exits after that long
-without hearing from the client; `ROSH_SERVER_SIGNAL_TMOUT=SECONDS` makes
-`SIGUSR1` end sessions idle that long; `ROSH_SERVER_LOG=PATH` keeps the
-detached server's stderr.
+without hearing from the client (for `--pipe` sessions, a day unless set);
+`ROSH_SERVER_FINISHED_TMOUT=SECONDS` ends a `--pipe` session whose command
+has exited once its client has been silent that long (default 60);
+`ROSH_SERVER_SIGNAL_TMOUT=SECONDS` makes `SIGUSR1` end sessions idle that
+long; `ROSH_SERVER_LOG=PATH` keeps the detached server's stderr.
+
+Terminal sessions wait for their client however long it is away, as mosh's
+do. `--pipe` sessions carry programs' streams, which connect again: so a
+client killed without a goodbye does not leave its server running for good,
+and a `rosh --pipe` client exits (255) once its server has been silent for
+two minutes of this machine's waking time (`ROSH_PIPE_SILENCE_TMOUT=SECONDS`),
+rather than waiting on a server that is gone.
 
 Starting a server by hand (for example where ssh is not available):
 
