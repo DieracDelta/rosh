@@ -19,6 +19,13 @@ use crate::user::UserStream;
 
 /// Give up if the server cannot be reached at all for this long at start.
 const CONNECT_TIMEOUT: u64 = 15_000;
+/// Give up once the server has been silent this long while this machine was
+/// awake (`sys::now_ms` does not count sleep), though it answered before:
+/// it heartbeats every few seconds, so it is gone (a `--pipe` session ends
+/// after a day without its client, server/mod.rs) or out of reach. The
+/// program running this connects again, rather than waiting on nothing.
+/// `ROSH_PIPE_SILENCE_TMOUT` (seconds) changes it.
+const SILENCE_TIMEOUT: u64 = 120_000;
 
 /// Run `argv` on the server. Returns the command's exit code.
 ///
@@ -63,6 +70,12 @@ pub fn run(
     let mut consumed = 0;
     let start = now;
     let mut result = None;
+    let mut last_heard = now;
+    let silence_timeout = std::env::var("ROSH_PIPE_SILENCE_TMOUT")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .map_or(SILENCE_TIMEOUT, |s| s * 1000);
 
     loop {
         let now = sys::now_ms();
@@ -70,6 +83,8 @@ pub fn run(
         if net.remote_state_num() == 0 {
             timeout = Some(timeout.map_or(250, |t| t.min(250)));
         }
+        // Wake to notice a server gone silent.
+        timeout = Some(timeout.map_or(1000, |t| t.min(1000)));
         let keys = mux.poll_keys();
         let nsock = sockets.socks.len();
         let ready = {
@@ -92,7 +107,9 @@ pub fn run(
         if ready[..nsock].iter().any(|r| r.0) {
             for sock in &sockets.socks {
                 for d in sys::recv_all(sock, 1024) {
-                    let _ = net.recv_ecn(&d.data, d.from, now, d.ce);
+                    if net.recv_ecn(&d.data, d.from, now, d.ce).is_ok() {
+                        last_heard = now;
+                    }
                 }
             }
             let state = &net.latest_remote().state;
@@ -141,6 +158,10 @@ pub fn run(
         }
         if net.remote_state_num() == 0 && now - start > CONNECT_TIMEOUT {
             eprintln!("rosh: no response from {server}");
+            return Ok(255);
+        }
+        if net.remote_state_num() > 0 && now - last_heard > silence_timeout {
+            eprintln!("rosh: {server} stopped answering");
             return Ok(255);
         }
 

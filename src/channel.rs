@@ -418,6 +418,8 @@ pub struct Mux {
     done_rx: mpsc::Receiver<Done>,
     /// Server: number of exec channels started.
     pub execs_started: usize,
+    /// Server: number of exec channels whose command exited.
+    pub execs_exited: usize,
     /// Client: exit codes of exec channels.
     exit_codes: HashMap<u64, u32>,
     /// Client: thread copying exec output to stdout.
@@ -450,6 +452,7 @@ impl Mux {
             done_tx,
             done_rx,
             execs_started: 0,
+            execs_exited: 0,
             exit_codes: HashMap::new(),
             stdout_thread: None,
             remote_targets: HashMap::new(),
@@ -866,6 +869,7 @@ impl Mux {
             let (id, r) = match done {
                 Done::Connected(id, r) => (id, r),
                 Done::Exited(id, code) => {
+                    self.execs_exited += 1;
                     self.out.push(ChanEvent::Exit { id, code });
                     if let Some(c) = self.chans.get_mut(&id) {
                         c.exited = true;
