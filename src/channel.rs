@@ -342,21 +342,45 @@ enum AcceptKind {
 struct Listener {
     sock: ListenSock,
     kind: AcceptKind,
-    /// A unix socket file we created (removed when the listener goes).
-    path: Option<PathBuf>,
+    /// A unix socket file we created (removed when the listener goes, if it
+    /// is still ours): held for its `Drop`.
+    _path: Option<SocketFile>,
 }
 
-impl Drop for Listener {
+/// A unix socket file a listener created: its path, and which file it was.
+/// Another listener on the same path (a later connection forwarding the same
+/// socket, as with `StreamLocalBindUnlink`) replaces the file; the earlier
+/// one then leaves the path alone when it goes, rather than removing the
+/// later one's socket from under it.
+struct SocketFile {
+    path: PathBuf,
+    id: (u64, u64),
+}
+
+impl SocketFile {
+    fn at(path: PathBuf) -> io::Result<Self> {
+        let id = file_id(&path)?;
+        Ok(Self { path, id })
+    }
+}
+
+fn file_id(path: &std::path::Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path)?;
+    Ok((m.dev(), m.ino()))
+}
+
+impl Drop for SocketFile {
     fn drop(&mut self) {
-        if let Some(p) = &self.path {
-            let _ = std::fs::remove_file(p);
+        if file_id(&self.path).is_ok_and(|id| id == self.id) {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }
 
 /// Listen on `addr`: `host:port`, or a unix socket path (a stale socket
 /// file there is replaced, like ssh's `StreamLocalBindUnlink`).
-fn listen_at(addr: &str) -> io::Result<(ListenSock, Option<PathBuf>)> {
+fn listen_at(addr: &str) -> io::Result<(ListenSock, Option<SocketFile>)> {
     if addr.starts_with('/') {
         use std::os::unix::fs::FileTypeExt;
         let path = PathBuf::from(addr);
@@ -365,7 +389,8 @@ fn listen_at(addr: &str) -> io::Result<(ListenSock, Option<PathBuf>)> {
         }
         let l = UnixListener::bind(&path)?;
         l.set_nonblocking(true)?;
-        Ok((ListenSock::Unix(l), Some(path)))
+        let file = SocketFile::at(path)?;
+        Ok((ListenSock::Unix(l), Some(file)))
     } else {
         let l = TcpListener::bind(addr)?;
         l.set_nonblocking(true)?;
@@ -474,7 +499,7 @@ impl Mux {
         self.listeners.push(Listener {
             sock,
             kind: AcceptKind::Local(f.target.clone()),
-            path,
+            _path: path,
         });
         Ok(())
     }
@@ -953,7 +978,7 @@ impl Mux {
                     Ok((sock, path)) => self.listeners.push(Listener {
                         sock,
                         kind: AcceptKind::Remote(listen_id),
-                        path,
+                        _path: path,
                     }),
                     Err(e) => self.warnings.push(format!("cannot listen on {bind}: {e}")),
                 }
@@ -966,7 +991,7 @@ impl Mux {
                                 sock: ListenSock::Unix(l),
                                 kind: AcceptKind::Agent,
                                 // Removed with its directory, in Mux::drop.
-                                path: None,
+                                _path: None,
                             });
                             self.agent_socket = Some((sock, dir));
                         }
@@ -1061,6 +1086,25 @@ fn trace(side: Side, msg: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replaced_unix_socket_is_left_to_its_new_listener() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("rosh-socket-owner-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("agent.sock");
+        let addr = path.to_str().ok_or_else(|| io::Error::other("path"))?;
+        let (first_sock, first_file) = listen_at(addr)?;
+        // A later connection forwards the same socket: it takes the path.
+        let (second_sock, second_file) = listen_at(addr)?;
+        // The first one goes: the second's socket stays, and answers.
+        drop((first_sock, first_file));
+        assert!(path.exists(), "the later listener's socket was removed");
+        assert!(UnixStream::connect(&path).is_ok());
+        // The second one goes: its socket goes with it.
+        drop((second_sock, second_file));
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir)
+    }
 
     #[test]
     fn forward_specs() {
