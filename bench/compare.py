@@ -17,8 +17,15 @@ Workloads (terminal 160x50):
            for 6 s: bytes, server CPU
   paging   `less` on a big file, 60 page-downs at 10/s: bytes
   idle     30 s idle: datagrams
-  lossy    3 full-screen redraws over 40 ms delay, 10% loss, 200 kB/s:
-           time until each is fully on screen
+  lossy    full-screen redraws over 40 ms delay, 10% random loss, 200 kB/s:
+           time until each is fully on screen, over 8 loss patterns of 3
+           redraws each (a repeat takes the next 8 patterns)
+  slow     3 such redraws over 512 kbit/s, 100 ms delay, a short queue
+  ecn      a busy screen, then with every datagram marked CE
+  flood_noscroll, ecn_noscroll
+           flood and ecn with rosh's scrollback sync off (`rosh-server
+           --scrollback 0`), which is what mosh does: mosh sends the
+           screen only
 """
 
 import argparse
@@ -146,7 +153,7 @@ def cpu_seconds(pid):
 
 
 class Session:
-    def __init__(self, tool, bins, command, proxy_args, predict="never"):
+    def __init__(self, tool, bins, command, proxy_args, predict="never", server_args=()):
         env = dict(os.environ, LANG="C.UTF-8", TERM="xterm-256color")
         env.pop("SSH_AUTH_SOCK", None)
         # From an ssh login, mosh-server binds only to the address in
@@ -165,7 +172,7 @@ class Session:
             cenv = dict(env, MOSH_KEY=key, MOSH_PREDICTION_DISPLAY=predict)
         else:
             out = subprocess.run(
-                [bins + "/rosh-server", "new", "--"] + command,
+                [bins + "/rosh-server", "new", *server_args, "--"] + command,
                 capture_output=True, text=True, env=dict(env, ROSH_SERVER_NETWORK_TMOUT="120"), timeout=10)
             m = re.search(r"ROSH CONNECT (\d+) (\S+)", out.stdout)
             self.server_pid = int(re.search(r"pid (\d+)", out.stderr).group(1))
@@ -299,8 +306,9 @@ def w_typing(tool, bins, tmp, delay=0.0, predict="never"):
     }
 
 
-def w_flood(tool, bins, tmp):
-    s = Session(tool, bins, ["sh", "-c", "sleep 1; seq 1 1000000; echo FLOOD-DONE; sleep 60"], {})
+def w_flood(tool, bins, tmp, server_args=()):
+    s = Session(tool, bins, ["sh", "-c", "sleep 1; seq 1 1000000; echo FLOOD-DONE; sleep 60"], {},
+                server_args=server_args)
     s.wait_for(b"\x1b", 10)
     s.proxy.reset()
     c0 = cpu_seconds(s.server_pid)
@@ -430,39 +438,71 @@ def make_noise_frames(tmp):
     return tmp
 
 
-def w_lossy(tool, bins, tmp, link=None):
+def redraws(tool, bins, tmp, link):
+    """Three noise frames 4 s apart over `link`: seconds from the moment
+    each starts to be written until it is fully on screen, and kB sent."""
     d = make_noise_frames(tmp)
-    # Each frame ends with a unique marker line drawn last.
+    stamps = os.path.join(tmp, "stamps")
+    open(stamps, "w").close()
     # Each frame ends with a marker on a row of its own (a diff would send
-    # only the changed part of a marker in the same place).
-    script = ("sleep 1; for i in 1 2 3; do cat %s/noise$i; printf '\\033[%%s;1H\\033[2KFRAME-MARKER-%%s' $((40 + i)) $i; sleep 4; done; sleep 60" % d)
-    s = Session(tool, bins, ["sh", "-c", script],
-                link or {"delay": 0.04, "loss": 0.10, "rate": 200_000, "queue": 40})
+    # only the changed part of a marker in the same place). The time each
+    # starts is written down first, by the same clock as ours.
+    script = ("sleep 1; for i in 1 2 3; do date +%%s.%%N >> %s; cat %s/noise$i; "
+              "printf '\\033[%%s;1H\\033[2KFRAME-MARKER-%%s' $((40 + i)) $i; sleep 4; done; sleep 60"
+              % (stamps, d))
+    wall = time.time() - time.monotonic()
+    s = Session(tool, bins, ["sh", "-c", script], link)
     s.wait_for(b"\x1b", 15)
-    times = []
-    t0 = time.monotonic() + 1.0
-    for i in (1, 2, 3):
-        start = t0 + (i - 1) * 4.0
-        t = s.wait_for(f"FRAME-MARKER-{i}".encode(), 30)
-        times.append(round(t - start, 2) if t else None)
+    shown = [s.wait_for(f"FRAME-MARKER-{i}".encode(), 30) for i in (1, 2, 3)]
     st = traffic(s)
     s.close()
-    return {"frame_s": times, "down_kbytes": round(st["down_bytes"] / 1000, 1)}
+    with open(stamps) as fh:
+        started = [float(x) - wall for x in fh.read().split()]
+    times = [round(t - t0, 3) if t else None for t, t0 in zip(shown, started)]
+    return times, round(st["down_bytes"] / 1000, 1)
+
+
+LOSSY_PATTERNS = 8
+lossy_runs = {}
+
+
+def w_lossy(tool, bins, tmp):
+    """Random loss is a different pattern every time, and one pattern says
+    little: a redraw that happens to lose nothing is as fast as the link,
+    one that loses its last datagram waits for a timeout. So: several
+    patterns (the proxy's seed), the same ones for each tool."""
+    first = lossy_runs.get(tool, 0) * LOSSY_PATTERNS
+    lossy_runs[tool] = lossy_runs.get(tool, 0) + 1
+    frames, kbytes = [], []
+    for seed in range(first + 1, first + LOSSY_PATTERNS + 1):
+        times, kb = redraws(tool, bins, tmp,
+                            {"delay": 0.04, "loss": 0.10, "rate": 200_000, "queue": 40, "seed": seed})
+        frames += times
+        kbytes.append(kb)
+    done = sorted(t for t in frames if t is not None)
+    return {
+        "frame_s": frames,
+        "median_s": done[len(done) // 2] if done else None,
+        "p90_s": done[int(len(done) * 0.9)] if done else None,
+        "worst_s": done[-1] if len(done) == len(frames) else None,
+        "down_kbytes_per_pattern": round(sum(kbytes) / len(kbytes), 1),
+    }
 
 
 def w_slow(tool, bins, tmp):
     """The same redraws over a slow link with a shallow buffer (512 kbit/s,
     100 ms each way, 8 packets of queue, no random loss): losses here come
     only from the sender's own bursts overflowing the queue."""
-    return w_lossy(tool, bins, tmp, {"delay": 0.1, "rate": 64_000, "queue": 8})
+    times, kb = redraws(tool, bins, tmp, {"delay": 0.1, "rate": 64_000, "queue": 8})
+    return {"frame_s": times, "down_kbytes": kb}
 
 
-def w_ecn(tool, bins, tmp):
+def w_ecn(tool, bins, tmp, server_args=()):
     """A screen updating 200 times a second, 20 ms round trip: frames sent
     per second as is, then with every server-to-client datagram marked
     Congestion Experienced (a router asking the sender to slow down)."""
     s = Session(tool, bins, ["sh", "-c", "while :; do date +%s.%N; sleep 0.005; done"],
-                {"delay": 0.01})
+                {"delay": 0.01}, server_args=server_args)
     s.wait_for(b"\x1b", 10)
     time.sleep(1.0)
 
@@ -486,6 +526,14 @@ def w_ecn(tool, bins, tmp):
     }
 
 
+def w_flood_noscroll(tool, bins, tmp):
+    return w_flood(tool, bins, tmp, ("--scrollback", "0"))
+
+
+def w_ecn_noscroll(tool, bins, tmp):
+    return w_ecn(tool, bins, tmp, ("--scrollback", "0"))
+
+
 def w_typing_wan(tool, bins, tmp):
     """60 ms round trip, local echo on (adaptive, both tools' default):
     what the user sees."""
@@ -503,6 +551,8 @@ WORKLOADS = {
     "lossy": w_lossy,
     "slow": w_slow,
     "ecn": w_ecn,
+    "flood_noscroll": w_flood_noscroll,
+    "ecn_noscroll": w_ecn_noscroll,
 }
 
 

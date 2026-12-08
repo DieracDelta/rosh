@@ -196,6 +196,23 @@ above, once the last fragment has arrived); the sender resends only the
 missing ones. If nothing is heard back, a timeout first resends just the
 last fragment as a probe, then everything.
 
+On a link that loses datagrams at random, an instruction of several
+fragments rarely arrives whole (six fragments at 10% loss: about half the
+time), and each gap costs a round trip to report and fill. So once a
+report has shown such a loss (a gap with a later fragment that arrived,
+or any gap in a burst whose last fragment arrived with it), instructions
+of up to 16 fragments, and resends, go out as two copies one after the
+other for the next 30 s. The second copy fills nearly all gaps with no
+round trip, and nothing changes when nothing is lost: the instruction is
+complete when the first copy is. A burst that overflows a queue loses its
+tail instead, which brings no second copy; nor does anything while the
+path signals congestion (a CE mark received in the last 10 s, or a round
+trip of 500 ms or more, which is what the peer's CE marks make it). The
+wire format is unchanged: the copies are fragments the receiver already
+holds or needs. A completed multi-fragment instruction is acknowledged
+after 5 ms (not the usual 100), since the sender holds newer diffs back
+until then.
+
 Reassembled instruction: `u8 (version << 4 | compression)` (compression
 0 = none, 1 = raw DEFLATE level 6, used when it shrinks a diff of 64 bytes
 or more), `varint old_num, varint (new_num - old_num),
