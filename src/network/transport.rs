@@ -19,7 +19,9 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 
 use super::connection::{Connection, RecvError};
-use super::fragment::{Assembler, Fragment, Fragmenter, Instruction, Report, SINGLE_ID};
+use super::fragment::{
+    Assembler, FLAG_NO_BASE, Fragment, Fragmenter, Instruction, Report, SINGLE_ID,
+};
 use crate::wire::{Reader, WireError, Writer};
 
 pub const SEND_INTERVAL_MIN: u64 = 20;
@@ -132,6 +134,11 @@ pub struct Sender<S: SyncState> {
     ack_interval: u64,
     /// Gaps in the instruction we are receiving, reported to the peer.
     report: Option<Report>,
+    /// An instruction arrived that builds on a state we do not hold: tell
+    /// the peer in the next datagram.
+    no_base: bool,
+    /// When the peer last said that of ours and we started over.
+    last_restart: Option<u64>,
     /// The link is taken to lose datagrams at random (not from our own
     /// bursts overflowing a queue) until this time: see
     /// [`Sender::redundant`].
@@ -165,6 +172,8 @@ impl<S: SyncState> Sender<S> {
             last_ack_sent: 0,
             ack_interval: ACK_INTERVAL,
             report: None,
+            no_base: false,
+            last_restart: None,
             lossy_until: 0,
         }
     }
@@ -401,6 +410,13 @@ impl<S: SyncState> Sender<S> {
 
         let mut diff = self.current.diff_from(&self.sent[self.assumed].state);
         self.attempt_prospective_resend_optimization(&mut diff);
+        // A large update builds on what the receiver is known to hold,
+        // never on a state only assumed delivered: if that one was lost,
+        // every fragment of this one would be for nothing.
+        if self.assumed != 0 && Self::is_large(&diff, self.sent[self.assumed].num, conn) {
+            self.assumed = 0;
+            diff = self.current.diff_from(&self.sent[0].state);
+        }
 
         if diff.is_empty() {
             if ack_due {
@@ -541,11 +557,50 @@ impl<S: SyncState> Sender<S> {
             if let Some(r) = &self.report {
                 r.write(&mut w);
             }
-            f.write(&mut w);
+            f.write(&mut w, if self.no_base { FLAG_NO_BASE } else { 0 });
+            self.no_base = false;
             out.push(conn.seal(&w.finish(), now));
         }
         self.last_ack_sent = self.ack_num;
         self.pending_data_ack = false;
+    }
+
+    /// The peer does not hold the state our last instruction builds on:
+    /// what made that state was lost. Nothing unacknowledged is taken as
+    /// delivered any more, and the next send (now) starts from the
+    /// acknowledged state. Without this the receiver could only ignore
+    /// what it cannot apply, until our assumption timed out.
+    fn restart_from_acked(&mut self, now: u64, conn: &Connection) {
+        // One instruction lost can have several others arrive after it.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let settle = ((conn.srtt() / 2.0) as u64).max(10);
+        if self.last_restart.is_some_and(|t| now < t + settle) {
+            return;
+        }
+        self.last_restart = Some(now);
+        self.in_flight = None;
+        self.assumed = 0;
+        for s in self.sent.iter_mut().skip(1) {
+            s.timestamp = 0;
+        }
+    }
+
+    /// Whether `diff` takes more than one datagram.
+    fn is_large(diff: &[u8], old_num: u64, conn: &Connection) -> bool {
+        let max_data = conn
+            .payload_budget()
+            .saturating_sub(Fragment::MAX_HEADER + 10);
+        // Compression only shrinks it.
+        diff.len() + 16 > max_data
+            && Instruction {
+                old_num,
+                new_num: old_num,
+                throwaway_num: old_num,
+                diff: diff.to_vec(),
+            }
+            .encode()
+            .len()
+                > max_data
     }
 
     fn schedule_reack(&mut self, now: u64) {
@@ -786,7 +841,10 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
                 inf.missing = Some(report.missing().collect());
             }
         }
-        let frag = Fragment::read(&mut r)?;
+        let (frag, flags) = Fragment::read(&mut r)?;
+        if flags & FLAG_NO_BASE != 0 {
+            self.sender.restart_from_acked(now, &self.conn);
+        }
         let last = frag.last();
         let multi = frag.id != SINGLE_ID;
         self.sender.process_acknowledgment_through(ack_num);
@@ -820,6 +878,9 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
         // Need the reference state (security-sensitive: this is how
         // idempotency is enforced).
         let Some(reference) = self.received.iter().find(|s| s.num == inst.old_num) else {
+            // What made that state never arrived: say so at once.
+            self.sender.no_base = true;
+            self.sender.next_ack_time = now;
             return Ok(outcome);
         };
         let mut new_state = reference.state.clone();

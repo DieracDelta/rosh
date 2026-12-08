@@ -497,3 +497,65 @@ fn a_full_queue_does_not_bring_second_copies() {
         "sent {sent} bytes for {payload} bytes of updates through a short queue"
     );
 }
+
+/// Rows `rows` filled with text that does not compress.
+fn noise_rows(w: usize, rows: std::ops::Range<usize>, seed: u64) -> Vec<u8> {
+    let mut rng = Rng(seed);
+    let mut out = Vec::new();
+    for y in rows {
+        out.extend_from_slice(format!("\x1b[{};1H", y + 1).as_bytes());
+        for _ in 0..w {
+            out.push(b'!' + (rng.next() % 90) as u8);
+        }
+    }
+    out
+}
+
+/// Feeds `output`, lets the server send it, and loses those datagrams.
+fn lose_update(sim: &mut Sim, output: &[u8]) {
+    sim.host_output(output);
+    let sent = sim.down_count;
+    while sim.down_count == sent {
+        sim.step();
+    }
+    sim.down.queue.clear();
+}
+
+#[test]
+fn a_large_update_does_not_build_on_a_lost_one() {
+    // A small update is lost and a full redraw follows before anything
+    // says so. Built on the lost state, the redraw would arrive whole and
+    // be of no use, and be sent again until the sender gave that up.
+    let (w, h) = (200, 60);
+    let delay = 40;
+    let mut sim = Sim::new(w, h, delay, 0.0, 3);
+    sim.run_until_converged(10_000);
+    for _ in 0..1000 {
+        sim.step();
+    }
+    // (Not a redraw of everything: that is no smaller from the lost
+    // state than from the one before it, and never was built on it.)
+    lose_update(&mut sim, &noise_rows(w, 0..4, 1));
+    sim.host_output(&noise_rows(w, 20..60, 2));
+    let took = sim.run_until_converged(10_000);
+    assert!(took < 3 * delay, "the update took {took} ms");
+}
+
+#[test]
+fn an_update_on_a_lost_one_is_sent_again_at_once() {
+    // The same with a small update after the lost one: it does build on
+    // it, the receiver says it cannot use it, and the sender starts over
+    // from what was acknowledged: three trips across the link, not a
+    // retransmission timeout.
+    let (w, h) = (80, 24);
+    let delay = 40;
+    let mut sim = Sim::new(w, h, delay, 0.0, 3);
+    sim.run_until_converged(10_000);
+    for _ in 0..1000 {
+        sim.step();
+    }
+    lose_update(&mut sim, &noise_rows(w, 0..5, 1));
+    sim.host_output(b"\x1b[10;1Hnext");
+    let took = sim.run_until_converged(10_000);
+    assert!(took < 5 * delay, "the update took {took} ms");
+}

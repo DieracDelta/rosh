@@ -92,6 +92,12 @@ impl Instruction {
     }
 }
 
+/// Packet flag: the last instruction received builds on a state the
+/// receiver does not hold (the instruction that made that state was
+/// lost): send from the acknowledged state.
+pub const FLAG_NO_BASE: u8 = 1 << 2;
+const FLAGS: u8 = FLAG_NO_BASE;
+
 /// One datagram's worth of an encoded instruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fragment {
@@ -114,22 +120,28 @@ impl Fragment {
 
     /// The fragment's data runs to the end of the packet. A whole
     /// instruction in one packet (keystrokes, echoes) carries no id and
-    /// no count: it needs no reassembly.
-    pub fn write(&self, w: &mut Writer) {
+    /// no count: it needs no reassembly. `flags` (`FLAG_*`) are the
+    /// packet's own and ride in the same byte.
+    pub fn write(&self, w: &mut Writer, flags: u8) {
         let single = self.total == 1;
-        w.varint((self.index << 1) | u64::from(single));
+        w.varint((self.index << 3) | u64::from(flags & FLAGS) | u64::from(single));
         if !single {
             w.varint(self.id).varint(self.total);
         }
         w.raw(&self.data);
     }
 
+    /// The fragment and the packet's flags.
+    ///
     /// # Errors
     /// Fails on malformed input.
-    pub fn read(r: &mut Reader<'_>) -> WireResult<Self> {
+    pub fn read(r: &mut Reader<'_>) -> WireResult<(Self, u8)> {
         let v = r.varint()?;
         let single = v & 1 == 1;
-        let index = v >> 1;
+        // The mask keeps it within a byte.
+        #[allow(clippy::cast_possible_truncation)]
+        let flags = v as u8 & FLAGS;
+        let index = v >> 3;
         let (id, total) = if single {
             (SINGLE_ID, 1)
         } else {
@@ -139,12 +151,15 @@ impl Fragment {
             return Err(WireError::Invalid("bad fragment header"));
         }
         let data = std::mem::replace(r, Reader::new(&[])).rest().to_vec();
-        Ok(Self {
-            id,
-            index,
-            total,
-            data,
-        })
+        Ok((
+            Self {
+                id,
+                index,
+                total,
+                data,
+            },
+            flags,
+        ))
     }
 
     /// Worst-case header bytes added by [`Fragment::write`].
@@ -576,7 +591,7 @@ mod tests {
         assert!(asm.add(frag(2, 7, 8, &[]), 0).is_err());
         assert!(asm.add(frag(3, 4, 4, &[]), 0).is_err());
         // On the wire: an index past the count, a count of one with an id.
-        for header in [&[4 << 1, 9, 4][..], &[0, 9, 1]] {
+        for header in [&[4 << 3, 9, 4][..], &[0, 9, 1]] {
             assert!(Fragment::read(&mut Reader::new(header)).is_err());
         }
     }
@@ -588,17 +603,17 @@ mod tests {
         assert!(frags.len() > 5);
         for fr in &frags {
             let mut w = Writer::new();
-            fr.write(&mut w);
+            fr.write(&mut w, FLAG_NO_BASE);
             assert_eq!(
-                Fragment::read(&mut Reader::new(&w.finish())).as_ref(),
-                Ok(fr)
+                Fragment::read(&mut Reader::new(&w.finish())),
+                Ok((fr.clone(), FLAG_NO_BASE))
             );
         }
         assert!(frags.last().expect("some").last() && !frags[0].last());
         // A whole instruction in one packet: one byte of header.
         let one = f.fragment(&inst(5, 10), 500);
         let mut w = Writer::new();
-        one[0].write(&mut w);
+        one[0].write(&mut w, 0);
         assert_eq!(w.finish().len(), one[0].data.len() + 1);
     }
 
