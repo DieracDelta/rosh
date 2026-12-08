@@ -443,7 +443,7 @@ impl<S: SyncState> Sender<S> {
         // A large update builds on what the receiver is known to hold,
         // never on a state only assumed delivered: if that one was lost,
         // every fragment of this one would be for nothing.
-        if self.assumed != 0 && Self::is_large(&diff, self.sent[self.assumed].num, conn) {
+        if self.assumed != 0 && self.is_large(&diff, conn) {
             self.assumed = 0;
             diff = self.current.diff_from(&self.sent[0].state);
         }
@@ -505,14 +505,7 @@ impl<S: SyncState> Sender<S> {
         conn: &mut Connection,
         out: &mut Vec<Vec<u8>>,
     ) {
-        let mut new_num = if self.current.same_as(&self.back().state) {
-            self.back().num
-        } else {
-            self.back().num + 1
-        };
-        if self.shutdown_in_progress {
-            new_num = SHUTDOWN_NUM;
-        }
+        let new_num = self.next_num();
         let old_num = self.sent[self.assumed].num;
         if new_num == self.back().num {
             if let Some(b) = self.sent.back_mut() {
@@ -685,22 +678,36 @@ impl<S: SyncState> Sender<S> {
         }
     }
 
-    /// Whether `diff` takes more than one datagram.
-    fn is_large(diff: &[u8], old_num: u64, conn: &Connection) -> bool {
+    /// The number of the state a send now would make.
+    fn next_num(&self) -> u64 {
+        if self.shutdown_in_progress {
+            SHUTDOWN_NUM
+        } else if self.current.same_as(&self.back().state) {
+            self.back().num
+        } else {
+            self.back().num + 1
+        }
+    }
+
+    /// Whether `diff`, from the assumed state, takes more than one
+    /// datagram.
+    fn is_large(&mut self, diff: &[u8], conn: &Connection) -> bool {
         let max_data = conn
             .payload_budget()
             .saturating_sub(Fragment::MAX_HEADER + 10);
         // Compression only shrinks it.
-        diff.len() + 16 > max_data
-            && Instruction {
-                old_num,
-                new_num: old_num,
-                throwaway_num: old_num,
-                diff: diff.to_vec(),
-            }
-            .encode()
-            .len()
-                > max_data
+        if diff.len() + 16 <= max_data {
+            return false;
+        }
+        // The instruction as it will be sent if it is not: the encoding
+        // is kept for that.
+        let inst = Instruction {
+            old_num: self.sent[self.assumed].num,
+            new_num: self.next_num(),
+            throwaway_num: self.sent[0].num,
+            diff: diff.to_vec(),
+        };
+        self.fragmenter.encoded_len(&inst) > max_data
     }
 
     fn schedule_reack(&mut self, now: u64) {

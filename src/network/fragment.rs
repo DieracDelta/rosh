@@ -265,12 +265,25 @@ const MAX_REPAIRS: u64 = MAX_FRAGMENTS / 2;
 pub struct Fragmenter {
     next_id: u64,
     last_key: Option<(u64, u64, usize, u64)>,
+    /// The encoding [`Fragmenter::encoded_len`] made, for the
+    /// [`Fragmenter::fragment`] of the same instruction that follows it
+    /// (compressing is most of the cost of sending).
+    encoded: Option<Vec<u8>>,
 }
 
 impl Fragmenter {
-    /// Fragment `inst` into pieces of at most `max_data` bytes.
-    pub fn fragment(&mut self, inst: &Instruction, max_data: usize) -> Vec<Fragment> {
-        let max_data = max_data.max(1);
+    /// How many bytes `inst` is on the wire, before fragment headers.
+    /// Fragmenting it straight afterwards does not encode it again.
+    pub fn encoded_len(&mut self, inst: &Instruction) -> usize {
+        self.identify(inst);
+        let encoded = inst.encode();
+        let len = encoded.len();
+        self.encoded = Some(encoded);
+        len
+    }
+
+    /// Whether `inst` is the instruction of the last call.
+    fn identify(&mut self, inst: &Instruction) -> bool {
         // The id identifies "this diff from old_num to new_num". The diff
         // content is a pure function of the two states, so keying on the
         // numbers (plus length as a cheap sanity check) is enough.
@@ -280,11 +293,25 @@ impl Fragmenter {
             inst.diff.len(),
             inst.throwaway_num,
         );
-        if self.last_key != Some(key) {
+        let same = self.last_key == Some(key);
+        if !same {
             self.next_id += 1;
             self.last_key = Some(key);
         }
-        let encoded = inst.encode();
+        same
+    }
+
+    /// Fragment `inst` into pieces of at most `max_data` bytes.
+    pub fn fragment(&mut self, inst: &Instruction, max_data: usize) -> Vec<Fragment> {
+        let max_data = max_data.max(1);
+        let kept = self.encoded.take();
+        let encoded = match kept {
+            Some(encoded) if self.identify(inst) => encoded,
+            _ => {
+                self.identify(inst);
+                inst.encode()
+            }
+        };
         let chunks: Vec<&[u8]> = if encoded.is_empty() {
             vec![&[][..]]
         } else {
@@ -678,6 +705,34 @@ mod tests {
             done += usize::from(asm.add(y.clone(), 0).expect("ok").is_some());
         }
         assert_eq!(done, 2);
+    }
+
+    #[test]
+    fn an_encoding_is_kept_for_its_own_instruction_only() {
+        let mut f = Fragmenter::default();
+        let a = inst(1, 3000);
+        let len = f.encoded_len(&a);
+        let frags = f.fragment(&a, 400);
+        assert_eq!(frags.iter().map(|x| x.data.len()).sum::<usize>(), len);
+        // Asked about one instruction, then given another of the same
+        // length to send.
+        let mut b = inst(2, 3000);
+        f.encoded_len(&a);
+        let sent = f.fragment(&b, 400);
+        let mut asm = Assembler::default();
+        let mut got = None;
+        for fr in sent {
+            got = asm.add(fr, 0).expect("add");
+        }
+        assert_eq!(got.as_ref(), Some(&b));
+        // And the same numbers with other content, not asked about first.
+        b.diff.reverse();
+        let mut got = None;
+        for mut fr in f.fragment(&b, 400) {
+            fr.id += 100; // (the id is the same: a fresh assembly)
+            got = asm.add(fr, 0).expect("add");
+        }
+        assert_eq!(got, Some(b));
     }
 
     #[test]
