@@ -12,10 +12,11 @@ use super::{ClientOptions, Sockets};
 use crate::channel::{Mux, Side};
 use crate::crypto::Key;
 use crate::network::connection::Connection;
-use crate::network::transport::Transport;
+use crate::network::transport::{Transport, TransportError};
 use crate::sys;
 use crate::terminal::Complete;
 use crate::user::UserStream;
+use crate::wire::WireError;
 
 /// Give up if the server cannot be reached at all for this long at start.
 const CONNECT_TIMEOUT: u64 = 15_000;
@@ -107,8 +108,18 @@ pub fn run(
         if ready[..nsock].iter().any(|r| r.0) {
             for sock in &sockets.socks {
                 for d in sys::recv_all(sock, 1024) {
-                    if net.recv_ecn(&d.data, d.from, now, d.ce).is_ok() {
-                        last_heard = now;
+                    match net.recv_ecn(&d.data, d.from, now, d.ce) {
+                        Ok(_) => last_heard = now,
+                        Err(TransportError::Wire(WireError::Version(theirs))) => {
+                            // Nothing it sends can be read, nor anything
+                            // we send.
+                            eprintln!(
+                                "rosh: {server} speaks version {theirs} of the protocol and this client version {}",
+                                crate::network::fragment::PROTOCOL_VERSION
+                            );
+                            return Ok(255);
+                        }
+                        Err(_) => {}
                     }
                 }
             }
