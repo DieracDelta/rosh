@@ -149,6 +149,10 @@ class Session:
     def __init__(self, tool, bins, command, proxy_args, predict="never"):
         env = dict(os.environ, LANG="C.UTF-8", TERM="xterm-256color")
         env.pop("SSH_AUTH_SOCK", None)
+        # From an ssh login, mosh-server binds only to the address in
+        # SSH_CONNECTION, not to 127.0.0.1 where the proxy sends.
+        env.pop("SSH_CONNECTION", None)
+        env.pop("SSH_CLIENT", None)
         if tool == "mosh":
             out = subprocess.run(
                 [bins + "/mosh-server", "new", "-s", "-c", "256", "-l", "LANG=C.UTF-8", "--"] + command,
