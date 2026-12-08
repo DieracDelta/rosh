@@ -409,19 +409,14 @@ fn idle_heartbeats_slow_down_and_recover() {
     assert!(u >= 15 && d >= 15, "active again: {u} up, {d} down");
 }
 
-#[test]
-fn lossy_redraw_resends_only_missing_fragments() {
-    // Selective retransmission: the receiver reports which fragments of a
-    // large update it lacks, and only those are sent again.
-    let (w, h) = (200, 60);
-    let mut sim = Sim::new(w, h, 40, 0.10, 17);
-    sim.run_until_converged(10_000);
-    let mut total_payload = 0;
-    let mut total_sent = 0;
-    for round in 0..6 {
+/// Runs `rounds` full redraws; returns the bytes of updates, the bytes
+/// sent for them, and how long each took to show.
+fn redraws(sim: &mut Sim, w: usize, h: usize, rounds: u64) -> (usize, usize, Vec<u64>) {
+    let (mut payload, mut sent, mut took) = (0, 0, Vec::new());
+    for round in 0..rounds {
         let before = sim.terminal.clone();
         sim.host_output(&big_screen_text(w, h, round + 500));
-        let payload = rosh::network::fragment::Instruction {
+        payload += rosh::network::fragment::Instruction {
             old_num: 1,
             new_num: 2,
             throwaway_num: 1,
@@ -430,16 +425,75 @@ fn lossy_redraw_resends_only_missing_fragments() {
         .encode()
         .len();
         let start = sim.down_bytes;
-        sim.run_until_converged(30_000);
-        total_payload += payload;
-        total_sent += sim.down_bytes - start;
-        eprintln!(
-            "round {round}: payload {payload} sent {}",
-            sim.down_bytes - start
-        );
+        took.push(sim.run_until_converged(30_000));
+        // Let acks and late copies settle before the next one.
+        for _ in 0..1000 {
+            sim.step();
+        }
+        sent += sim.down_bytes - start;
     }
+    (payload, sent, took)
+}
+
+#[test]
+fn lossy_link_gets_a_second_copy_not_whole_resends() {
+    // On a link that loses datagrams at random, the receiver reports
+    // which fragments of a large update it lacks and only those are sent
+    // again; and once a report has shown such a loss, large updates go
+    // out twice, so that most arrive whole with no round trip at all.
+    let (w, h) = (200, 60);
+    let delay = 40;
+    let mut sim = Sim::new(w, h, delay, 0.10, 17);
+    sim.run_until_converged(10_000);
+    let (payload, sent, took) = redraws(&mut sim, w, h, 24);
+    eprintln!("payload {payload} sent {sent} took {took:?}");
+    // Two copies and the odd resend: far less than resending whole
+    // updates until one arrives in a single piece, which at 9 fragments
+    // and 10% loss is 2.6 sends each on average.
     assert!(
-        total_sent * 2 < total_payload * 3,
-        "sent {total_sent} bytes for {total_payload} bytes of updates at 10% loss"
+        sent * 2 < payload * 5,
+        "sent {sent} bytes for {payload} bytes of updates at 10% loss"
+    );
+    // One trip across the link, without waiting for a report and a
+    // resend (which is two more trips).
+    let direct = took.iter().filter(|&&t| t < 2 * delay).count();
+    assert!(
+        direct * 4 >= took.len() * 3,
+        "only {direct} of {} redraws arrived without a round trip: {took:?}",
+        took.len()
+    );
+}
+
+#[test]
+fn clean_link_sends_large_updates_once() {
+    let (w, h) = (200, 60);
+    let mut sim = Sim::new(w, h, 40, 0.0, 17);
+    sim.run_until_converged(10_000);
+    let (payload, sent, _) = redraws(&mut sim, w, h, 6);
+    // Headers, acks and heartbeats only.
+    assert!(
+        sent * 10 < payload * 12,
+        "sent {sent} bytes for {payload} bytes of updates on a clean link"
+    );
+}
+
+#[test]
+fn a_full_queue_does_not_bring_second_copies() {
+    // A slow link whose queue is shorter than a large update drops the
+    // tail of every burst. That is not random loss: sending more would
+    // only fill the queue again.
+    let (w, h) = (200, 60);
+    let mut sim = Sim::new(w, h, 40, 0.0, 17);
+    sim.down.rate = 50;
+    sim.down.queue_limit = 6;
+    sim.run_until_converged(10_000);
+    let (payload, sent, took) = redraws(&mut sim, w, h, 6);
+    eprintln!("short queue: payload {payload} sent {sent} took {took:?}");
+    // The tail was dropped and sent again...
+    assert!(sent * 10 > payload * 11, "nothing was dropped");
+    // ...and that is all.
+    assert!(
+        sent * 2 < payload * 3,
+        "sent {sent} bytes for {payload} bytes of updates through a short queue"
     );
 }

@@ -26,6 +26,8 @@ const TIMESTAMP_BYTES: usize = 4;
 
 pub const MIN_RTO: u64 = 50;
 pub const MAX_RTO: u64 = 1000;
+/// How long (ms) a Congestion Experienced mark counts as congestion.
+pub const CONGESTION_MEMORY: u64 = 10_000;
 /// Penalty (ms) applied to echoed timestamps when ECN reports congestion
 /// (as mosh's `CONGESTION_TIMESTAMP_PENALTY`).
 pub const CONGESTION_PENALTY: u16 = 500;
@@ -78,6 +80,8 @@ pub struct Connection {
     remote_addr: Option<SocketAddr>,
     is_server: bool,
     datagram_size: usize,
+    /// When a datagram last arrived marked Congestion Experienced.
+    last_ce: Option<u64>,
 }
 
 impl Connection {
@@ -109,6 +113,7 @@ impl Connection {
             remote_addr,
             is_server,
             datagram_size: DEFAULT_DATAGRAM_SIZE,
+            last_ce: None,
         }
     }
 
@@ -155,6 +160,18 @@ impl Connection {
     #[must_use]
     pub const fn has_rtt(&self) -> bool {
         self.rtt_hit
+    }
+
+    /// Whether the path is signalling congestion: a datagram arrived
+    /// marked Congestion Experienced within [`CONGESTION_MEMORY`] ms, or
+    /// the round trip is as long as the peer's marks make it (it echoes
+    /// timestamps [`CONGESTION_PENALTY`] ms early). Then nothing beyond
+    /// what is needed should be sent.
+    #[must_use]
+    pub fn congested(&self, now: u64) -> bool {
+        self.last_ce
+            .is_some_and(|t| now.saturating_sub(t) < CONGESTION_MEMORY)
+            || (self.rtt_hit && self.srtt >= f64::from(CONGESTION_PENALTY))
     }
 
     /// Retransmission timeout (RFC 6298 style).
@@ -238,6 +255,9 @@ impl Connection {
             });
         }
         self.expected_receiver_seq = seq + 1;
+        if ce {
+            self.last_ce = Some(now);
+        }
 
         if ts != NO_TIMESTAMP {
             let ts = if ce {
@@ -297,6 +317,11 @@ mod tests {
         let d = server.seal(b"", 1010);
         client.open(&d, addr(1), 1020).expect("open");
         assert!((client.srtt() - 520.0).abs() < 1.0, "{}", client.srtt());
+        // Both ends know the path is congested: the server saw the mark,
+        // the client the round trip it caused.
+        assert!(server.congested(1010) && client.congested(1020));
+        assert!(server.congested(1010 + CONGESTION_MEMORY - 1));
+        assert!(!server.congested(1010 + CONGESTION_MEMORY));
         // Unmarked: the true 20 ms.
         let mut server = Connection::new_server(&key);
         let mut fresh = Connection::new_client(&key, addr(1));
@@ -305,6 +330,7 @@ mod tests {
         let d = server.seal(b"", 1010);
         fresh.open(&d, addr(1), 1020).expect("open");
         assert!((fresh.srtt() - 20.0).abs() < 1.0, "{}", fresh.srtt());
+        assert!(!server.congested(1010) && !fresh.congested(1020));
     }
 
     #[test]

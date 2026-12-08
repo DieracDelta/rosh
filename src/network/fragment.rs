@@ -224,6 +224,19 @@ impl Report {
         Ok(Self { id, have })
     }
 
+    /// Whether the gaps look like random loss: a missing fragment with a
+    /// later one, other than the last, that arrived. A burst that
+    /// overflows a queue loses its tail instead (and the last fragment
+    /// then arrives alone, as the sender's probe), which more datagrams
+    /// would only make worse.
+    #[must_use]
+    pub fn shows_random_loss(&self) -> bool {
+        let body = &self.have[..self.have.len().saturating_sub(1)];
+        body.iter()
+            .position(|h| !*h)
+            .is_some_and(|gap| body[gap..].iter().any(|h| *h))
+    }
+
     /// Indices of the fragments not yet received.
     pub fn missing(&self) -> impl Iterator<Item = usize> + '_ {
         self.have
@@ -439,6 +452,23 @@ mod tests {
         asm.add(frags[3].clone()).expect("ok");
         assert!(asm.add(frags[7].clone()).expect("ok").is_some());
         assert!(asm.report().is_none());
+    }
+
+    #[test]
+    fn random_loss_and_a_dropped_tail_look_different() {
+        let report = |have: &[u8]| Report {
+            id: 1,
+            have: have.iter().map(|&h| h == 1).collect(),
+        };
+        // A gap with a later fragment (not the last) that arrived.
+        assert!(report(&[1, 0, 1, 1, 1, 1]).shows_random_loss());
+        assert!(report(&[0, 1, 1, 0, 0, 1]).shows_random_loss());
+        // A missing tail, with the last fragment (a probe) or without.
+        assert!(!report(&[1, 1, 1, 0, 0, 1]).shows_random_loss());
+        assert!(!report(&[1, 1, 1, 0, 0, 0]).shows_random_loss());
+        assert!(!report(&[1, 1, 1, 1, 1, 1]).shows_random_loss());
+        assert!(!report(&[1]).shows_random_loss());
+        assert!(!report(&[]).shows_random_loss());
     }
 
     #[test]
