@@ -691,12 +691,32 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
     /// Milliseconds until [`Transport::tick`] has work to do, or `None` if
     /// there is no peer yet.
     pub fn wait_time(&mut self, now: u64) -> Option<u64> {
-        self.sender.wait_time(now, &self.conn)
+        let wait = self.sender.wait_time(now, &self.conn)?;
+        let quiet = self
+            .quiet_deadline()
+            .map_or(u64::MAX, |t| t.saturating_sub(now));
+        Some(wait.min(quiet))
+    }
+
+    /// When the instruction being received has gone quiet for long enough
+    /// to report what is missing of it.
+    fn quiet_deadline(&self) -> Option<u64> {
+        // SRTT is small and positive; truncation is fine.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let srtt = self.conn.srtt() as u64;
+        self.assembler.quiet_deadline(srtt)
     }
 
     /// Run timers; returns datagrams to send to [`Connection::remote_addr`].
     pub fn tick(&mut self, now: u64) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
+        if self.quiet_deadline().is_some_and(|t| now >= t) {
+            // The rest of a burst, a report, or what a report asked for
+            // was lost: say what is missing, now.
+            self.assembler.quiet_report(now);
+            self.sender.report = self.assembler.report();
+            self.sender.next_ack_time = now;
+        }
         self.sender.tick(now, &mut self.conn, &mut out);
         out
     }
@@ -745,7 +765,9 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
                 // between fragments that arrived, is not a queue dropping
                 // the tail of the burst.
                 if report.shows_random_loss()
-                    || (!inf.last_sent_alone && report.missing().next().is_some())
+                    || (!inf.last_sent_alone
+                        && report.have.last() == Some(&true)
+                        && report.missing().next().is_some())
                 {
                     self.sender.lossy_until = now + LOSSY_HOLD;
                 }
@@ -765,14 +787,14 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
             }
         }
         let frag = Fragment::read(&mut r)?;
-        let last = frag.last;
+        let last = frag.last();
         let multi = frag.id != SINGLE_ID;
         self.sender.process_acknowledgment_through(ack_num);
 
         // A resend of something we already have means our ack was lost:
         // repeat it soon rather than at the next heartbeat.
         let mut reack = self.assembler.delivered(frag.id);
-        let assembled = self.assembler.add(frag);
+        let assembled = self.assembler.add(frag, now);
         // Report gaps promptly so the sender can fill them.
         let report = self.assembler.report();
         // (The last fragment again is a probe, or an ack carrier: answer.)

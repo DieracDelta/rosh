@@ -97,19 +97,29 @@ impl Instruction {
 pub struct Fragment {
     pub id: u64,
     pub index: u64,
-    pub last: bool,
+    /// How many fragments the instruction has. Every fragment says, so
+    /// the receiver knows what is missing whichever ones are lost: were
+    /// only the last one marked, losing it would hide every other gap
+    /// until the sender timed out.
+    pub total: u64,
     pub data: Vec<u8>,
 }
 
 impl Fragment {
+    /// Whether this is the instruction's last fragment.
+    #[must_use]
+    pub const fn last(&self) -> bool {
+        self.index + 1 == self.total
+    }
+
     /// The fragment's data runs to the end of the packet. A whole
-    /// instruction in one packet (keystrokes, echoes) carries no id: it
-    /// needs no reassembly.
+    /// instruction in one packet (keystrokes, echoes) carries no id and
+    /// no count: it needs no reassembly.
     pub fn write(&self, w: &mut Writer) {
-        let single = self.index == 0 && self.last;
-        w.varint((self.index << 2) | (u64::from(self.last) << 1) | u64::from(single));
+        let single = self.total == 1;
+        w.varint((self.index << 1) | u64::from(single));
         if !single {
-            w.varint(self.id);
+            w.varint(self.id).varint(self.total);
         }
         w.raw(&self.data);
     }
@@ -119,22 +129,26 @@ impl Fragment {
     pub fn read(r: &mut Reader<'_>) -> WireResult<Self> {
         let v = r.varint()?;
         let single = v & 1 == 1;
-        let id = if single { SINGLE_ID } else { r.varint()? };
-        let index = v >> 2;
-        if index >= MAX_FRAGMENTS || (single && index != 0) {
+        let index = v >> 1;
+        let (id, total) = if single {
+            (SINGLE_ID, 1)
+        } else {
+            (r.varint()?, r.varint()?)
+        };
+        if total > MAX_FRAGMENTS || index >= total || (total == 1) != single {
             return Err(WireError::Invalid("bad fragment header"));
         }
         let data = std::mem::replace(r, Reader::new(&[])).rest().to_vec();
         Ok(Self {
             id,
             index,
-            last: v & 2 == 2 || single,
+            total,
             data,
         })
     }
 
     /// Worst-case header bytes added by [`Fragment::write`].
-    pub const MAX_HEADER: usize = 10 + 3;
+    pub const MAX_HEADER: usize = 10 + 3 + 2;
 }
 
 /// Splits instructions into fragments, reusing the instruction id when the
@@ -175,7 +189,7 @@ impl Fragmenter {
             .map(|(i, c)| Fragment {
                 id: self.next_id,
                 index: i as u64,
-                last: i + 1 == n,
+                total: n as u64,
                 data: c.to_vec(),
             })
             .collect()
@@ -186,10 +200,37 @@ impl Fragmenter {
 struct Partial {
     id: u64,
     parts: Vec<Option<Vec<u8>>>,
-    total: Option<usize>,
     arrived: usize,
     touched: u64,
+    /// When a fragment of it last arrived (a copy of one already held
+    /// counts: something is still coming).
+    last_arrival: u64,
+    /// The longest wait between two of its fragments.
+    max_gap: u64,
+    /// Reports made because nothing came (see [`Assembler::quiet_deadline`]),
+    /// since a fragment last arrived, and when the last one was.
+    quiet_reports: u8,
+    last_quiet_report: u64,
 }
+
+impl Partial {
+    fn has_last(&self) -> bool {
+        self.parts.last().is_some_and(Option::is_some)
+    }
+
+    /// Fragments after the highest one held.
+    fn unseen_tail(&self) -> usize {
+        self.parts.iter().rev().take_while(|p| p.is_none()).count()
+    }
+}
+
+/// Reports of what is still missing made on the receiver's own clock, per
+/// arrival: after that the sender's timeout is all there is.
+const MAX_QUIET_REPORTS: u8 = 3;
+/// A burst is only taken to have ended early if no more than this many
+/// fragments are still to come: more than that is left to the sender's
+/// timeout, since a wrong guess has them all sent twice.
+const QUIET_TAIL_MAX: usize = 16;
 
 /// Which fragments of an instruction a receiver holds (for selective
 /// retransmission): `have[i]` for fragment `i`.
@@ -254,6 +295,9 @@ pub struct Assembler {
     partial: Vec<Partial>,
     clock: u64,
     completed: Vec<u64>,
+    /// The longest wait between two fragments of the last instruction
+    /// completed: how fast the link delivers a burst.
+    burst_gap: Option<u64>,
 }
 
 impl Assembler {
@@ -262,27 +306,77 @@ impl Assembler {
     pub fn delivered(&self, id: u64) -> bool {
         id != SINGLE_ID && self.completed.contains(&id)
     }
-    /// What we hold of the most recent incomplete instruction whose last
-    /// fragment has arrived. Fragments go out in order, so the gaps are
-    /// losses (or reordering, which the sender allows for). If the last
-    /// one is lost the sender times out and probes with it.
+
+    fn latest(&self) -> Option<&Partial> {
+        self.partial.iter().max_by_key(|p| p.touched)
+    }
+
+    /// What we hold of the most recent incomplete instruction, once its
+    /// gaps can be believed: its last fragment has arrived (fragments go
+    /// out in order, so the gaps are losses, or reordering, which the
+    /// sender allows for), or nothing of it has arrived for long enough
+    /// that the rest of the burst must be lost
+    /// ([`Assembler::quiet_deadline`]).
     #[must_use]
     pub fn report(&self) -> Option<Report> {
-        let p = self.partial.iter().max_by_key(|p| p.touched)?;
-        let total = p.total?;
-        Some(Report {
+        let p = self.latest()?;
+        (p.has_last() || p.quiet_reports > 0).then(|| Report {
             id: p.id,
-            have: (0..total)
-                .map(|i| p.parts.get(i).is_some_and(Option::is_some))
-                .collect(),
+            have: p.parts.iter().map(Option::is_some).collect(),
         })
     }
 
-    /// Add a fragment. Returns the decoded instruction once complete.
+    /// When to tell the sender what is missing because nothing more is
+    /// arriving: the burst's tail was lost (the last fragment with it, or
+    /// no report would be owed to a timer), or a report, or the fragments
+    /// sent in answer to one, were. `srtt` is the round trip in ms.
+    ///
+    /// The sender's own timeout covers all of these, but it has to be
+    /// long enough for an ack that the receiver may hold back, and the
+    /// receiver sees a burst stop within a few fragment times.
+    #[must_use]
+    pub fn quiet_deadline(&self, srtt: u64) -> Option<u64> {
+        let p = self.latest()?;
+        if p.quiet_reports >= MAX_QUIET_REPORTS {
+            return None;
+        }
+        // Long enough for a report to bring the missing fragments.
+        let answer = srtt * 3 / 2 + 20;
+        if p.quiet_reports > 0 {
+            return Some(p.last_quiet_report + answer);
+        }
+        if p.has_last() {
+            // Reported when the last fragment arrived.
+            return Some(p.last_arrival + answer);
+        }
+        if p.unseen_tail() > QUIET_TAIL_MAX {
+            return None;
+        }
+        // Several fragment times, as this burst or the one before showed
+        // them; without either, a round trip.
+        let gap = p.max_gap.max(self.burst_gap.unwrap_or(0));
+        let quiet = if p.arrived < 2 && self.burst_gap.is_none() {
+            srtt.max(50)
+        } else {
+            (3 * gap).max(srtt / 2).max(20)
+        };
+        Some(p.last_arrival + quiet)
+    }
+
+    /// The quiet deadline passed: [`Assembler::report`] now reports.
+    pub fn quiet_report(&mut self, now: u64) {
+        if let Some(p) = self.partial.iter_mut().max_by_key(|p| p.touched) {
+            p.quiet_reports += 1;
+            p.last_quiet_report = now;
+        }
+    }
+
+    /// Add a fragment that arrived at `now` (ms). Returns the decoded
+    /// instruction once complete.
     ///
     /// # Errors
     /// Returns an error if a completed instruction fails to decode.
-    pub fn add(&mut self, frag: Fragment) -> WireResult<Option<Instruction>> {
+    pub fn add(&mut self, frag: Fragment, now: u64) -> WireResult<Option<Instruction>> {
         self.clock += 1;
         if frag.id == SINGLE_ID {
             // Complete in itself; duplicates are caught by the transport.
@@ -292,6 +386,10 @@ impl Assembler {
             return Ok(None); // duplicate of something we already delivered
         }
         let idx = usize::try_from(frag.index).map_err(|_| WireError::Invalid("index"))?;
+        let total = usize::try_from(frag.total).map_err(|_| WireError::Invalid("count"))?;
+        if idx >= total {
+            return Err(WireError::Invalid("fragment beyond end"));
+        }
         let pos = if let Some(p) = self.partial.iter().position(|p| p.id == frag.id) {
             p
         } else {
@@ -308,43 +406,33 @@ impl Assembler {
             }
             self.partial.push(Partial {
                 id: frag.id,
-                parts: Vec::new(),
-                total: None,
+                parts: vec![None; total],
                 arrived: 0,
                 touched: 0,
+                last_arrival: now,
+                max_gap: 0,
+                quiet_reports: 0,
+                last_quiet_report: 0,
             });
             self.partial.len() - 1
         };
         let p = &mut self.partial[pos];
+        if p.parts.len() != total {
+            return Err(WireError::Invalid("inconsistent fragment count"));
+        }
         p.touched = self.clock;
-        if frag.last {
-            match p.total {
-                Some(t) if t != idx + 1 => {
-                    return Err(WireError::Invalid("inconsistent fragment count"));
-                }
-                _ => {}
-            }
-            if p.parts.len() > idx + 1 {
-                return Err(WireError::Invalid("fragment beyond end"));
-            }
-            p.total = Some(idx + 1);
-        }
-        if let Some(t) = p.total
-            && idx >= t
-        {
-            return Err(WireError::Invalid("fragment beyond end"));
-        }
-        if p.parts.len() <= idx {
-            p.parts.resize(idx + 1, None);
-        }
+        p.max_gap = p.max_gap.max(now.saturating_sub(p.last_arrival));
+        p.last_arrival = now;
         if p.parts[idx].is_none() {
             p.parts[idx] = Some(frag.data);
             p.arrived += 1;
+            p.quiet_reports = 0;
         }
-        if p.total != Some(p.arrived) {
+        if p.arrived != total {
             return Ok(None);
         }
         let done = self.partial.swap_remove(pos);
+        self.burst_gap = Some(done.max_gap);
         self.completed.push(done.id);
         if self.completed.len() > 16 {
             self.completed.remove(0);
@@ -389,11 +477,11 @@ mod tests {
         let mut asm = Assembler::default();
         // First transmission: odd fragments lost. Second: even ones lost.
         for fr in a.iter().filter(|f| f.index % 2 == 0) {
-            assert_eq!(asm.add(fr.clone()), Ok(None));
+            assert_eq!(asm.add(fr.clone(), 0), Ok(None));
         }
         let mut got = None;
         for fr in b.iter().filter(|f| f.index % 2 == 1).rev() {
-            if let Some(x) = asm.add(fr.clone()).expect("decode") {
+            if let Some(x) = asm.add(fr.clone(), 0).expect("decode") {
                 got = Some(x);
             }
         }
@@ -409,8 +497,8 @@ mod tests {
         let mut asm = Assembler::default();
         let mut done = 0;
         for (x, y) in a.iter().zip(b.iter()) {
-            done += usize::from(asm.add(x.clone()).expect("ok").is_some());
-            done += usize::from(asm.add(y.clone()).expect("ok").is_some());
+            done += usize::from(asm.add(x.clone(), 0).expect("ok").is_some());
+            done += usize::from(asm.add(y.clone(), 0).expect("ok").is_some());
         }
         assert_eq!(done, 2);
     }
@@ -431,7 +519,7 @@ mod tests {
             "highly compressible diff fits in one fragment"
         );
         let mut asm = Assembler::default();
-        assert_eq!(asm.add(frags[0].clone()), Ok(Some(i)));
+        assert_eq!(asm.add(frags[0].clone(), 0), Ok(Some(i)));
     }
 
     #[test]
@@ -440,7 +528,7 @@ mod tests {
         let frags = f.fragment(&inst(9, 6000), 500);
         let mut asm = Assembler::default();
         for fr in frags.iter().filter(|f| f.index != 3 && f.index != 7) {
-            assert_eq!(asm.add(fr.clone()), Ok(None));
+            assert_eq!(asm.add(fr.clone(), 0), Ok(None));
         }
         let report = asm.report().expect("report");
         assert_eq!(report.id, frags[0].id);
@@ -450,8 +538,8 @@ mod tests {
         let buf = w.finish();
         assert_eq!(Report::read(&mut Reader::new(&buf)), Ok(report));
         // Filling the gaps completes it and clears the report.
-        asm.add(frags[3].clone()).expect("ok");
-        assert!(asm.add(frags[7].clone()).expect("ok").is_some());
+        asm.add(frags[3].clone(), 0).expect("ok");
+        assert!(asm.add(frags[7].clone(), 0).expect("ok").is_some());
         assert!(asm.report().is_none());
     }
 
@@ -475,26 +563,97 @@ mod tests {
     #[test]
     fn garbage_does_not_panic() {
         let mut asm = Assembler::default();
-        let r = asm.add(Fragment {
-            id: 1,
-            index: 0,
-            last: true,
-            data: vec![1, 2, 3, 4],
-        });
-        assert!(r.is_err());
-        let r = asm.add(Fragment {
-            id: 2,
-            index: 5,
-            last: true,
-            data: vec![],
-        });
-        assert_eq!(r, Ok(None));
-        let r = asm.add(Fragment {
-            id: 2,
-            index: 7,
-            last: false,
-            data: vec![],
-        });
-        assert!(r.is_err());
+        let frag = |id, index, total, data: &[u8]| Fragment {
+            id,
+            index,
+            total,
+            data: data.to_vec(),
+        };
+        // Complete, and not an instruction.
+        assert!(asm.add(frag(1, 0, 1, &[1, 2, 3, 4]), 0).is_err());
+        assert_eq!(asm.add(frag(2, 5, 6, &[]), 0), Ok(None));
+        // Another count for the same instruction; an index past the end.
+        assert!(asm.add(frag(2, 7, 8, &[]), 0).is_err());
+        assert!(asm.add(frag(3, 4, 4, &[]), 0).is_err());
+        // On the wire: an index past the count, a count of one with an id.
+        for header in [&[4 << 1, 9, 4][..], &[0, 9, 1]] {
+            assert!(Fragment::read(&mut Reader::new(header)).is_err());
+        }
+    }
+
+    #[test]
+    fn every_fragment_says_how_many_there_are() {
+        let mut f = Fragmenter::default();
+        let frags = f.fragment(&inst(4, 3000), 500);
+        assert!(frags.len() > 5);
+        for fr in &frags {
+            let mut w = Writer::new();
+            fr.write(&mut w);
+            assert_eq!(
+                Fragment::read(&mut Reader::new(&w.finish())).as_ref(),
+                Ok(fr)
+            );
+        }
+        assert!(frags.last().expect("some").last() && !frags[0].last());
+        // A whole instruction in one packet: one byte of header.
+        let one = f.fragment(&inst(5, 10), 500);
+        let mut w = Writer::new();
+        one[0].write(&mut w);
+        assert_eq!(w.finish().len(), one[0].data.len() + 1);
+    }
+
+    #[test]
+    fn a_lost_tail_is_reported_once_the_burst_has_stopped() {
+        let mut f = Fragmenter::default();
+        let frags = f.fragment(&inst(9, 6000), 500);
+        let n = frags.len();
+        let srtt = 80;
+        let mut asm = Assembler::default();
+        // One fragment every 6 ms; 2 is lost, and so are the last two.
+        for fr in frags.iter().filter(|f| f.index != 2).take(n - 3) {
+            assert_eq!(asm.add(fr.clone(), 1000 + 6 * fr.index), Ok(None));
+            // Mid-burst nothing is known to be missing.
+            assert!(asm.report().is_none());
+        }
+        let last_arrival = 1000 + 6 * (n as u64 - 3);
+        // Quiet for half a round trip (longer than several fragment
+        // times): the burst is over.
+        assert_eq!(asm.quiet_deadline(srtt), Some(last_arrival + 40));
+        asm.quiet_report(last_arrival + 40);
+        let report = asm.report().expect("report");
+        assert_eq!(report.have.len(), n);
+        assert_eq!(report.missing().collect::<Vec<_>>(), vec![2, n - 2, n - 1]);
+        // The gap at 2 has later fragments that arrived: no queue drops
+        // from the middle of a burst.
+        assert!(report.shows_random_loss());
+        // If nothing comes of it (the report lost, or what it brought),
+        // again after time for an answer, a few times.
+        let again = asm.quiet_deadline(srtt).expect("again");
+        assert_eq!(again, last_arrival + 40 + 140);
+        asm.quiet_report(again);
+        asm.quiet_report(again + 140);
+        assert_eq!(asm.quiet_deadline(srtt), None);
+        // A fragment arriving starts over; the last one makes the report
+        // owed at once, and the timer only repeats it.
+        assert_eq!(asm.add(frags[n - 1].clone(), 2000), Ok(None));
+        assert_eq!(asm.report().expect("report").missing().count(), 2);
+        assert_eq!(asm.quiet_deadline(srtt), Some(2000 + 140));
+        asm.add(frags[2].clone(), 2001).expect("ok");
+        assert!(asm.add(frags[n - 2].clone(), 2002).expect("ok").is_some());
+        assert!(asm.report().is_none() && asm.quiet_deadline(srtt).is_none());
+    }
+
+    #[test]
+    fn a_long_unseen_tail_is_left_to_the_sender() {
+        let mut f = Fragmenter::default();
+        let frags = f.fragment(&inst(9, 40_000), 500);
+        assert!(frags.len() > 2 * QUIET_TAIL_MAX);
+        let mut asm = Assembler::default();
+        asm.add(frags[0].clone(), 0).expect("ok");
+        asm.add(frags[1].clone(), 5).expect("ok");
+        // A stall here may be the link's: guessing wrong would have most
+        // of the update sent twice.
+        assert_eq!(asm.quiet_deadline(80), None);
+        assert!(asm.report().is_none());
     }
 }

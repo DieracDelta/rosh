@@ -159,7 +159,7 @@ agents, web UIs, databases and modest file copies; it is not a bulk
 transfer protocol (no congestion control; a timed-out window is resent
 whole).
 
-## Wire protocol (version 2)
+## Wire protocol (version 3)
 
 Datagram:
 
@@ -173,8 +173,9 @@ ChaCha20-Poly1305(key, nonce = 0x00000000 || u64 (direction << 63 | seq)) over:
                         ack: newest remote state received, + 1 (0 = shutdown)
     [report]            if has_report: varint instruction_id, varint n,
                         ceil(n/8) bytes bitmap of the fragments held
-    varint (index << 2 | last << 1 | single)
-    [varint instruction_id]   absent when single (a one-fragment instruction)
+    varint (index << 1 | single)
+    [varint instruction_id,   absent when single (a one-fragment instruction)
+     varint fragment count]
     fragment data       (to the end of the datagram)
 16-byte tag
 ```
@@ -190,11 +191,18 @@ Datagrams are sent ECN-capable (ECT(0)). A Congestion Experienced mark
 makes the receiver echo that datagram's timestamp 500 ms early, so the
 sender sees a longer round trip and slows its frame rate (as mosh does).
 
-Large instructions are sent as several fragments. The receiver reports
-which fragments of an incomplete instruction it holds (the `report`
-above, once the last fragment has arrived); the sender resends only the
-missing ones. If nothing is heard back, a timeout first resends just the
-last fragment as a probe, then everything.
+Large instructions are sent as several fragments, each saying how many
+there are. The receiver reports which fragments of an incomplete
+instruction it holds (the `report` above) and the sender resends only the
+missing ones. It reports once the last fragment has arrived; or, if the
+end of the burst was lost, once nothing has arrived for several fragment
+times (and at least half a round trip), provided no more than 16
+fragments are still to come: a stall in the link would otherwise have the
+rest of a long update sent twice. It reports again, up to three times, if
+nothing arrives within a round trip and a half: the report, or what it
+asked for, was lost. Behind all this is the sender's own timeout, which
+first resends just the last fragment as a probe, then everything; it has
+to allow for an ack the receiver holds back, so it is slow.
 
 On a link that loses datagrams at random, an instruction of several
 fragments rarely arrives whole (six fragments at 10% loss: about half the
