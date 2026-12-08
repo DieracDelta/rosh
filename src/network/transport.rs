@@ -74,21 +74,23 @@ struct InFlight {
     /// The last fragment has gone out on its own (a probe, or to carry an
     /// ack), so its arrival no longer shows that the burst's tail arrived.
     last_sent_alone: bool,
-    /// The last send went out twice (see [`Sender::redundant`]).
+    /// The last send was a resend of missing fragments that went out
+    /// twice (see [`Sender::redundant`]).
     doubled: bool,
     /// Do not act on a report before this: the second copies of a doubled
-    /// send were still arriving when the receiver wrote it.
+    /// resend were still arriving when the receiver wrote it.
     hold_until: Option<u64>,
 }
 
 const CULLED_BASE_RESENDS: u32 = 3;
 
-/// How long one sign of random loss keeps large updates going out twice.
+/// How long one sign of random loss keeps repair packets behind large
+/// updates.
 const LOSSY_HOLD: u64 = 30_000;
-/// Updates of more fragments than this are never sent twice: at that size
-/// some fragment of either copy is lost anyway, and selective resend costs
-/// far fewer bytes.
-const DOUBLED_MAX_FRAGMENTS: usize = 16;
+/// Updates of more fragments than this get no repair packets: among that
+/// many groups one is likely to lose more than its packets restore, and
+/// then the round trip for a report is owed anyway.
+const PROTECTED_MAX_FRAGMENTS: usize = 16;
 
 /// Acks on the wire leave room for a flag bit: the shutdown number
 /// (`u64::MAX`) is sent as 0 and everything else as `n + 1` (state numbers
@@ -209,18 +211,20 @@ impl<S: SyncState> Sender<S> {
         half.max(5)
     }
 
-    /// Whether a send of `fragments` fragments should go out twice.
+    /// Whether a send of `fragments` fragments should carry more than
+    /// itself: repair packets behind an update ([`super::parity`]), a
+    /// second copy of fragments sent again.
     ///
     /// On a link that drops datagrams at random, an update of several
     /// fragments rarely arrives whole (six fragments at 10% loss: about
     /// half the time), and every gap costs a round trip to report and
-    /// fill. A second copy right behind the first fills nearly all gaps
-    /// with no round trip, for bytes that are only spent while the link
-    /// is known to be lossy: a report showed a gap between fragments that
-    /// arrived within the last [`LOSSY_HOLD`] ms. Never while the path
-    /// signals congestion, where more datagrams are the wrong answer.
+    /// fill. Repair packets fill nearly all gaps with no round trip, for
+    /// bytes that are only spent while the link is known to be lossy: a
+    /// report showed a gap between fragments that arrived within the last
+    /// [`LOSSY_HOLD`] ms. Never while the path signals congestion, where
+    /// more datagrams are the wrong answer.
     fn redundant(&self, fragments: usize, now: u64, conn: &Connection) -> bool {
-        fragments <= DOUBLED_MAX_FRAGMENTS && now < self.lossy_until && !conn.congested(now)
+        fragments <= PROTECTED_MAX_FRAGMENTS && now < self.lossy_until && !conn.congested(now)
     }
 
     /// When a report of missing fragments may be acted on.
@@ -522,7 +526,6 @@ impl<S: SyncState> Sender<S> {
         let frags = self.fragmenter.fragment(&inst, max_data);
 
         let multi = frags.len() > 1 && new_num != SHUTDOWN_NUM;
-        let doubled = multi && self.redundant(frags.len(), now, conn);
         if multi {
             self.in_flight = Some(InFlight {
                 old_num,
@@ -533,14 +536,15 @@ impl<S: SyncState> Sender<S> {
                 resends: 0,
                 probed: false,
                 last_sent_alone: false,
-                doubled,
+                doubled: false,
                 hold_until: None,
             });
         }
-        self.emit(&frags, now, conn, out);
-        if doubled {
-            // Whole copies one after the other: the update is complete as
-            // soon as the first copy is, when nothing is lost.
+        if multi && self.redundant(frags.len(), now, conn) {
+            // The fragments first: the update is complete as soon as
+            // they are, when nothing is lost.
+            self.emit(&Fragmenter::with_repairs(&frags), now, conn, out);
+        } else {
             self.emit(&frags, now, conn, out);
         }
         self.pending_data_ack = false;
@@ -831,8 +835,8 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
                     self.sender.lossy_until = now + LOSSY_HOLD;
                 }
                 if inf.doubled && inf.hold_until.is_none() {
-                    // The receiver wrote this when the last fragment of
-                    // the first copy arrived; the second copy takes as
+                    // The receiver wrote this when the first copy of
+                    // what was missing arrived; the second copy takes as
                     // long again to arrive, and then a newer report (or
                     // the ack) takes the place of this one.
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -849,7 +853,7 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
         if flags & FLAG_NO_BASE != 0 {
             self.sender.restart_from_acked(now, &self.conn);
         }
-        let last = frag.last();
+        let last = frag.ends_burst();
         let multi = frag.id != SINGLE_ID;
         self.sender.process_acknowledgment_through(ack_num);
 

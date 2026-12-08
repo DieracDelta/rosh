@@ -16,6 +16,7 @@
 //! * mosh `assert`s and `fatal_assert`s on inconsistent fragments and on
 //!   decode errors. rosh returns errors and drops the data.
 
+use super::parity::Layout;
 use crate::wire::{Reader, WireError, WireResult, Writer};
 
 /// Wire protocol version (4 bits). 2: truncated sequence numbers, delta
@@ -131,18 +132,29 @@ impl Instruction {
 /// receiver does not hold (the instruction that made that state was
 /// lost): send from the acknowledged state.
 pub const FLAG_NO_BASE: u8 = 1 << 2;
+/// The packet's own flags.
 const FLAGS: u8 = FLAG_NO_BASE;
+/// Repair packets follow the fragments of this send (the fragment's own
+/// flag, in the same bits).
+const FLAG_REPAIRS: u8 = 1 << 1;
 
-/// One datagram's worth of an encoded instruction.
+/// One datagram's worth of an encoded instruction, or a repair packet for
+/// it ([`super::parity`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fragment {
     pub id: u64,
+    /// Which fragment; a repair packet counts on from `total`.
     pub index: u64,
     /// How many fragments the instruction has. Every fragment says, so
     /// the receiver knows what is missing whichever ones are lost: were
     /// only the last one marked, losing it would hide every other gap
     /// until the sender timed out.
     pub total: u64,
+    /// Repair packets come after the fragments of this send, so the
+    /// burst ends with the last of them, not with the last fragment.
+    pub repairs: bool,
+    /// A repair packet's is the length of the last fragment (a varint)
+    /// and the repair data.
     pub data: Vec<u8>,
 }
 
@@ -153,13 +165,28 @@ impl Fragment {
         self.index + 1 == self.total
     }
 
+    /// Whether nothing more of this send comes after this packet.
+    #[must_use]
+    pub fn ends_burst(&self) -> bool {
+        let repairs = if self.repairs {
+            usize::try_from(self.total)
+                .ok()
+                .and_then(Layout::new)
+                .map_or(0, Layout::repairs)
+        } else {
+            0
+        };
+        self.index + 1 == self.total + repairs as u64
+    }
+
     /// The fragment's data runs to the end of the packet. A whole
     /// instruction in one packet (keystrokes, echoes) carries no id and
     /// no count: it needs no reassembly. `flags` (`FLAG_*`) are the
     /// packet's own and ride in the same byte.
     pub fn write(&self, w: &mut Writer, flags: u8) {
         let single = self.total == 1;
-        w.varint((self.index << 3) | u64::from(flags & FLAGS) | u64::from(single));
+        let repairs = if self.repairs { FLAG_REPAIRS } else { 0 };
+        w.varint((self.index << 4) | u64::from(flags & FLAGS | repairs) | u64::from(single));
         if !single {
             w.varint(self.id).varint(self.total);
         }
@@ -175,31 +202,39 @@ impl Fragment {
         let single = v & 1 == 1;
         // The mask keeps it within a byte.
         #[allow(clippy::cast_possible_truncation)]
-        let flags = v as u8 & FLAGS;
-        let index = v >> 3;
+        let bits = v as u8;
+        let index = v >> 4;
         let (id, total) = if single {
             (SINGLE_ID, 1)
         } else {
             (r.varint()?, r.varint()?)
         };
-        if total > MAX_FRAGMENTS || index >= total || (total == 1) != single {
+        if total > MAX_FRAGMENTS || (total == 1) != single {
             return Err(WireError::Invalid("bad fragment header"));
         }
         let data = std::mem::replace(r, Reader::new(&[])).rest().to_vec();
-        Ok((
-            Self {
-                id,
-                index,
-                total,
-                data,
-            },
-            flags,
-        ))
+        let frag = Self {
+            id,
+            index,
+            total,
+            repairs: bits & FLAG_REPAIRS != 0,
+            data,
+        };
+        // A fragment, or one of the repair packets this send has.
+        if index >= total && (!frag.repairs || index > total + MAX_REPAIRS) {
+            return Err(WireError::Invalid("bad fragment header"));
+        }
+        Ok((frag, bits & FLAGS))
     }
 
-    /// Worst-case header bytes added by [`Fragment::write`].
-    pub const MAX_HEADER: usize = 10 + 3 + 2;
+    /// Worst-case header bytes added by [`Fragment::write`], and by a
+    /// repair packet before its data.
+    pub const MAX_HEADER: usize = 10 + 3 + 2 + 2;
 }
+
+/// More repair packets than any instruction has (two for every six
+/// fragments at most).
+const MAX_REPAIRS: u64 = MAX_FRAGMENTS / 2;
 
 /// Splits instructions into fragments, reusing the instruction id when the
 /// same diff is re-sent.
@@ -240,8 +275,40 @@ impl Fragmenter {
                 id: self.next_id,
                 index: i as u64,
                 total: n as u64,
+                repairs: false,
                 data: c.to_vec(),
             })
+            .collect()
+    }
+
+    /// The packets of a send of `fragments` (a whole instruction, of two
+    /// fragments or more) with repair packets behind them.
+    #[must_use]
+    pub fn with_repairs(fragments: &[Fragment]) -> Vec<Fragment> {
+        let Some(layout) = Layout::new(fragments.len()) else {
+            return fragments.to_vec();
+        };
+        let last_len = fragments.last().map_or(0, |f| f.data.len());
+        let data: Vec<&[u8]> = fragments.iter().map(|f| f.data.as_slice()).collect();
+        let repairs = layout.encode(&data);
+        fragments
+            .iter()
+            .cloned()
+            .map(|mut f| {
+                f.repairs = true;
+                f
+            })
+            .chain(repairs.into_iter().enumerate().map(|(p, repair)| {
+                let mut w = Writer::with_capacity(repair.len() + 2);
+                w.varint(last_len as u64).raw(&repair);
+                Fragment {
+                    id: fragments[0].id,
+                    index: (fragments.len() + p) as u64,
+                    total: fragments.len() as u64,
+                    repairs: true,
+                    data: w.finish(),
+                }
+            }))
             .collect()
     }
 }
@@ -261,11 +328,28 @@ struct Partial {
     /// since a fragment last arrived, and when the last one was.
     quiet_reports: u8,
     last_quiet_report: u64,
+    /// The last packet of a send has arrived: what is missing now is
+    /// lost, not on its way.
+    ended: bool,
+    /// The repair packets held, and the last fragment's length as they
+    /// give it.
+    repairs: Vec<Option<Vec<u8>>>,
+    last_len: usize,
 }
 
 impl Partial {
-    fn has_last(&self) -> bool {
-        self.parts.last().is_some_and(Option::is_some)
+    /// Restores missing fragments from the repair packets held.
+    fn restore(&mut self) {
+        let Some(full) = self.repairs.iter().flatten().map(Vec::len).next() else {
+            return;
+        };
+        if let Some(layout) = Layout::new(self.parts.len()) {
+            let restored = layout.restore(&mut self.parts, &self.repairs, full, self.last_len);
+            self.arrived += restored;
+            if restored > 0 {
+                self.quiet_reports = 0;
+            }
+        }
     }
 
     /// Fragments after the highest one held.
@@ -370,7 +454,7 @@ impl Assembler {
     #[must_use]
     pub fn report(&self) -> Option<Report> {
         let p = self.latest()?;
-        (p.has_last() || p.quiet_reports > 0).then(|| Report {
+        (p.ended || p.quiet_reports > 0).then(|| Report {
             id: p.id,
             have: p.parts.iter().map(Option::is_some).collect(),
         })
@@ -395,8 +479,8 @@ impl Assembler {
         if p.quiet_reports > 0 {
             return Some(p.last_quiet_report + answer);
         }
-        if p.has_last() {
-            // Reported when the last fragment arrived.
+        if p.ended {
+            // Reported when the last packet of the send arrived.
             return Some(p.last_arrival + answer);
         }
         if p.unseen_tail() > QUIET_TAIL_MAX {
@@ -437,9 +521,17 @@ impl Assembler {
         }
         let idx = usize::try_from(frag.index).map_err(|_| WireError::Invalid("index"))?;
         let total = usize::try_from(frag.total).map_err(|_| WireError::Invalid("count"))?;
-        if idx >= total {
-            return Err(WireError::Invalid("fragment beyond end"));
-        }
+        // A repair packet's place among them, if it is one.
+        let repair = match idx.checked_sub(total) {
+            None => None,
+            Some(p) => {
+                let count = Layout::new(total).map_or(0, Layout::repairs);
+                if !frag.repairs || p >= count {
+                    return Err(WireError::Invalid("fragment beyond end"));
+                }
+                Some((p, count))
+            }
+        };
         let pos = if let Some(p) = self.partial.iter().position(|p| p.id == frag.id) {
             p
         } else {
@@ -463,6 +555,9 @@ impl Assembler {
                 max_gap: 0,
                 quiet_reports: 0,
                 last_quiet_report: 0,
+                ended: false,
+                repairs: Vec::new(),
+                last_len: 0,
             });
             self.partial.len() - 1
         };
@@ -473,10 +568,19 @@ impl Assembler {
         p.touched = self.clock;
         p.max_gap = p.max_gap.max(now.saturating_sub(p.last_arrival));
         p.last_arrival = now;
-        if p.parts[idx].is_none() {
+        p.ended |= frag.ends_burst();
+        if let Some((at, count)) = repair {
+            let mut r = Reader::new(&frag.data);
+            p.last_len = usize::try_from(r.varint()?).map_err(|_| WireError::Invalid("length"))?;
+            p.repairs.resize(count, None);
+            p.repairs[at] = Some(r.rest().to_vec());
+        } else if p.parts[idx].is_none() {
             p.parts[idx] = Some(frag.data);
             p.arrived += 1;
             p.quiet_reports = 0;
+        }
+        if p.arrived != total {
+            p.restore();
         }
         if p.arrived != total {
             return Ok(None);
@@ -642,6 +746,7 @@ mod tests {
             id,
             index,
             total,
+            repairs: false,
             data: data.to_vec(),
         };
         // Complete, and not an instruction.
@@ -651,7 +756,7 @@ mod tests {
         assert!(asm.add(frag(2, 7, 8, &[]), 0).is_err());
         assert!(asm.add(frag(3, 4, 4, &[]), 0).is_err());
         // On the wire: an index past the count, a count of one with an id.
-        for header in [&[4 << 3, 9, 4][..], &[0, 9, 1]] {
+        for header in [&[4 << 4, 9, 4][..], &[0, 9, 1]] {
             assert!(Fragment::read(&mut Reader::new(header)).is_err());
         }
     }
@@ -716,6 +821,56 @@ mod tests {
         asm.add(frags[2].clone(), 2001).expect("ok");
         assert!(asm.add(frags[n - 2].clone(), 2002).expect("ok").is_some());
         assert!(asm.report().is_none() && asm.quiet_deadline(srtt).is_none());
+    }
+
+    #[test]
+    fn repair_packets_restore_lost_fragments() {
+        let mut f = Fragmenter::default();
+        let i = inst(9, 2700);
+        let frags = f.fragment(&i, 500);
+        assert_eq!(frags.len(), 6);
+        let sent = Fragmenter::with_repairs(&frags);
+        assert_eq!(sent.len(), 8);
+        // Each as it goes on the wire and comes off it.
+        let wire = |fr: &Fragment| {
+            let mut w = Writer::new();
+            fr.write(&mut w, 0);
+            Fragment::read(&mut Reader::new(&w.finish()))
+                .expect("read")
+                .0
+        };
+        // Any two of the eight lost: the instruction arrives whole, at
+        // the latest with the last packet.
+        for a in 0..8 {
+            for b in a + 1..8 {
+                let mut asm = Assembler::default();
+                let mut got = None;
+                for fr in sent.iter().filter(|fr| fr.index != a && fr.index != b) {
+                    assert!(got.is_none(), "{a} {b}: complete before the end");
+                    // Nothing is reported missing while more is coming.
+                    assert!(asm.report().is_none(), "{a} {b}");
+                    got = asm.add(wire(fr), 0).expect("add");
+                }
+                assert_eq!(got.as_ref(), Some(&i), "lost {a} and {b}");
+            }
+        }
+        // Three lost: what is still missing is reported when the last
+        // packet has arrived, not when the last fragment has.
+        let mut asm = Assembler::default();
+        for fr in sent.iter().filter(|fr| ![1, 3, 4].contains(&fr.index)) {
+            assert!(asm.report().is_none());
+            assert_eq!(asm.add(wire(fr), 0), Ok(None));
+        }
+        let report = asm.report().expect("report");
+        assert_eq!(report.have.len(), 6);
+        assert_eq!(report.missing().collect::<Vec<_>>(), vec![1, 3, 4]);
+        // One of them sent again is enough: the other two are restored.
+        assert_eq!(asm.add(wire(&frags[3]), 0), Ok(Some(i)));
+        // A repair packet the layout has no place for.
+        let mut asm = Assembler::default();
+        let mut stray = sent[7].clone();
+        stray.index = 8;
+        assert!(asm.add(stray, 0).is_err());
     }
 
     #[test]

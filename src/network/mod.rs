@@ -2,4 +2,5 @@
 
 pub mod connection;
 pub mod fragment;
+pub mod parity;
 pub mod transport;
