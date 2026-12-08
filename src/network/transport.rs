@@ -137,8 +137,10 @@ pub struct Sender<S: SyncState> {
     /// An instruction arrived that builds on a state we do not hold: tell
     /// the peer in the next datagram.
     no_base: bool,
-    /// When the peer last said that of ours and we started over.
+    /// When the peer last said that of ours and we started over, and how
+    /// often it has.
     last_restart: Option<u64>,
+    restarts: u64,
     /// The link is taken to lose datagrams at random (not from our own
     /// bursts overflowing a queue) until this time: see
     /// [`Sender::redundant`].
@@ -174,6 +176,7 @@ impl<S: SyncState> Sender<S> {
             report: None,
             no_base: false,
             last_restart: None,
+            restarts: 0,
             lossy_until: 0,
         }
     }
@@ -578,6 +581,7 @@ impl<S: SyncState> Sender<S> {
             return;
         }
         self.last_restart = Some(now);
+        self.restarts += 1;
         self.in_flight = None;
         self.assumed = 0;
         for s in self.sent.iter_mut().skip(1) {
@@ -923,6 +927,14 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
         }
         outcome.new_state = true;
         Ok(outcome)
+    }
+
+    /// How often the peer could not apply an instruction of ours for lack
+    /// of the state it built on (a lost datagram each time, on a link
+    /// that keeps order).
+    #[must_use]
+    pub const fn restarts(&self) -> u64 {
+        self.sender.restarts
     }
 
     pub const fn start_shutdown(&mut self, now: u64) {

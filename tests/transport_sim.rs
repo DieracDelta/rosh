@@ -542,6 +542,29 @@ fn a_large_update_does_not_build_on_a_lost_one() {
 }
 
 #[test]
+fn nothing_is_sent_again_on_a_clean_link() {
+    // Small and large updates in every order and at every pace: each
+    // arrives on a state the receiver holds.
+    let (w, h) = (200, 60);
+    let mut sim = Sim::new(w, h, 40, 0.0, 3);
+    sim.run_until_converged(10_000);
+    let mut rng = Rng(9);
+    for round in 0..300 {
+        match rng.next() % 3 {
+            0 => sim.host_output(&noise_rows(w, 0..1, round)),
+            1 => sim.host_output(&noise_rows(w, 10..14, round)),
+            _ => sim.host_output(&noise_rows(w, 20..60, round)),
+        }
+        for _ in 0..rng.next() % 120 {
+            sim.step();
+        }
+    }
+    sim.run_until_converged(10_000);
+    assert_eq!(sim.server.restarts(), 0);
+    assert_eq!(sim.client.restarts(), 0);
+}
+
+#[test]
 fn an_update_on_a_lost_one_is_sent_again_at_once() {
     // The same with a small update after the lost one: it does build on
     // it, the receiver says it cannot use it, and the sender starts over
@@ -557,5 +580,6 @@ fn an_update_on_a_lost_one_is_sent_again_at_once() {
     lose_update(&mut sim, &noise_rows(w, 0..5, 1));
     sim.host_output(b"\x1b[10;1Hnext");
     let took = sim.run_until_converged(10_000);
+    assert_eq!(sim.server.restarts(), 1);
     assert!(took < 5 * delay, "the update took {took} ms");
 }
