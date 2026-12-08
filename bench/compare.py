@@ -12,8 +12,9 @@ and a bandwidth limit (with a small drop-tail queue).
 Workloads (terminal 160x50):
   typing   200 keystrokes at 20/s into `cat`, prediction off: bytes and
            datagrams per keystroke, and echo latency (key to echo on screen)
-  typing_lossy
-           the same over 80 ms of round trip with 10% of datagrams lost
+  typing_far, typing_lossy
+           the same over 80 ms of round trip; and with 10% of datagrams
+           lost
   flood    `seq 1 1000000`: time until the last line shows, server CPU
   redraw   a full-screen, colored, htop-like display redrawn every 50 ms
            for 6 s: bytes, server CPU
@@ -538,6 +539,11 @@ def w_ecn_noscroll(tool, bins, tmp):
     return w_ecn(tool, bins, tmp, ("--scrollback", "0"))
 
 
+def w_typing_far(tool, bins, tmp):
+    """80 ms round trip, local echo off: what the far end adds to it."""
+    return w_typing(tool, bins, tmp, delay=0.04)
+
+
 def w_typing_lossy(tool, bins, tmp):
     """80 ms round trip and 10% of datagrams lost each way, local echo off:
     how long a keystroke's echo takes when either can be the one lost."""
@@ -553,6 +559,7 @@ def w_typing_wan(tool, bins, tmp):
 WORKLOADS = {
     "typing": w_typing,
     "typing_wan": w_typing_wan,
+    "typing_far": w_typing_far,
     "typing_lossy": w_typing_lossy,
     "flood": w_flood,
     "redraw": w_redraw,
