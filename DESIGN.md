@@ -173,9 +173,10 @@ ChaCha20-Poly1305(key, nonce = 0x00000000 || u64 (direction << 63 | seq)) over:
                         ack: newest remote state received, + 1 (0 = shutdown)
     [report]            if has_report: varint instruction_id, varint n,
                         ceil(n/8) bytes bitmap of the fragments held
-    varint (index << 1 | single)
+    varint (index << 4 | has_loss << 3 | no_base << 2 | repairs << 1 | single)
     [varint instruction_id,   absent when single (a one-fragment instruction)
      varint fragment count]
+    [u16 sequence, u8 count]  if has_loss: datagrams that never arrived
     fragment data       (to the end of the datagram)
 16-byte tag
 ```
@@ -194,46 +195,86 @@ sender sees a longer round trip and slows its frame rate (as mosh does).
 Large instructions are sent as several fragments, each saying how many
 there are. The receiver reports which fragments of an incomplete
 instruction it holds (the `report` above) and the sender resends only the
-missing ones. It reports once the last fragment has arrived; or, if the
-end of the burst was lost, once nothing has arrived for several fragment
-times (and at least half a round trip), provided no more than 16
-fragments are still to come: a stall in the link would otherwise have the
-rest of a long update sent twice. It reports again, up to three times, if
-nothing arrives within a round trip and a half: the report, or what it
-asked for, was lost. Behind all this is the sender's own timeout, which
-first resends just the last fragment as a probe, then everything; it has
-to allow for an ack the receiver holds back, so it is slow.
+missing ones. It reports once the last packet of the send has arrived;
+or, if the end of the burst was lost, once nothing has arrived for
+several fragment times (and at least half a round trip), provided no more
+than 16 fragments are still to come: a stall in the link would otherwise
+have the rest of a long update sent twice. It reports again, up to three
+times, if nothing arrives within a round trip and a half: the report, or
+what it asked for, was lost. Behind all this is the sender's own timeout,
+which first resends just the last fragment as a probe, then everything;
+it has to allow for an ack the receiver holds back, so it is slow. A
+completed multi-fragment instruction is acknowledged after 5 ms (not the
+usual 100), since the sender holds newer diffs back until then.
+
+An instruction is a diff from a state the receiver is taken to hold, and
+a state just sent is assumed delivered for a while. Two rules keep a lost
+datagram from costing more than itself. A large instruction builds on the
+acknowledged state only, never on an assumed one (if that one was lost,
+every fragment would be for nothing). And a receiver that gets an
+instruction whose base it does not hold says so in its next datagram,
+sent at once (`no_base`): the sender starts over from the acknowledged
+state, three trips across the link after the loss, where a
+retransmission timeout used to pass first.
+
+### Lossy links
 
 On a link that loses datagrams at random, an instruction of several
 fragments rarely arrives whole (six fragments at 10% loss: about half the
-time), and each gap costs a round trip to report and fill. So once a
-report has shown such a loss (a gap with a later fragment that arrived,
-or any gap in a burst whose last fragment arrived with it), instructions
-of up to 16 fragments, and resends, go out as two copies one after the
-other for the next 30 s. The second copy fills nearly all gaps with no
-round trip, and nothing changes when nothing is lost: the instruction is
-complete when the first copy is. A burst that overflows a queue loses its
-tail instead, which brings no second copy; nor does anything while the
-path signals congestion (a CE mark received in the last 10 s, or a round
-trip of 500 ms or more, which is what the peer's CE marks make it). The
-wire format is unchanged: the copies are fragments the receiver already
-holds or needs. A completed multi-fragment instruction is acknowledged
-after 5 ms (not the usual 100), since the sender holds newer diffs back
-until then.
+time), and each gap costs a round trip to report and fill; a keystroke or
+its echo lost stalls typing until something times out. While such a link
+lasts, rosh spends a few more bytes:
 
-Reassembled instruction: `u8 (version << 4 | compression)` (compression
-0 = none, 1 = raw DEFLATE level 6, used when it shrinks a diff of 64 bytes
-or more), `varint old_num, varint (new_num - old_num),
-varint (old_num - throwaway_num)`, then the diff.
-State number `u64::MAX` is the shutdown request.
+* An instruction of 2 to 16 fragments is followed by **repair packets**
+  (`repairs` is set on every packet of such a send; a repair packet has
+  an index from the fragment count up, and its data starts with a varint,
+  the length of the last fragment). The fragments form groups of at most
+  six, fragment `i` in group `i mod groups`; each group has the XOR of
+  its fragments, which restores any one of them, and a group of more than
+  three also their sum over GF(2^8) with the `k`th fragment times `2^k`
+  (as RAID 6), which with the XOR restores any two. Six fragments and two
+  repair packets arrive whole 96% of the time at 10% loss, for a third
+  more bytes, and nothing changes when nothing is lost: the instruction
+  is complete when its fragments are.
+* Fragments sent again in answer to a report go out twice.
+* An instruction of at most 200 bytes that is a datagram on its own (a
+  keystroke, an echo, an ack) goes out twice.
+
+The link is known to be lossy for 30 s after a sign of random loss, of
+which there are two. The receiver tells the sender which datagrams never
+came (`has_loss`: the low 16 bits of the first one's sequence number and
+how many, in the next two datagrams it sends), and the sender knows what
+they were: one sent on its own, or from the middle of a burst with a
+later datagram of the burst arrived, is random loss; the end of a burst
+is what a full queue drops, and datagrams sent at different times are an
+outage. And a fragment report that shows a gap between fragments that
+arrived is the same sign. Nothing extra is sent while the path signals
+congestion (a CE mark received in the last 10 s, or a round trip of 500
+ms or more, which is what the peer's CE marks make it).
+
+### Frame pacing
+
+A frame goes at most once per half round trip (20 to 250 ms), so that a
+busy screen sends no more frames than are of use. A frame that carries
+input, and the first frame that answers input, wait only the minimum (20
+ms) after the frame before: on an 80 ms link an echo otherwise waited up
+to 40 ms behind whatever frame happened to go just before the keystroke
+arrived.
+
+Reassembled instruction: `u8 (version << 4 | flags)`, `varint old_num`,
+`varint (new_num - old_num)` unless flag 2 is set (it is 1), `varint
+(old_num - throwaway_num)` unless flag 4 is set (it is 0), then the diff:
+raw DEFLATE (level 6) if flag 1 is set, which it is when that shrinks a
+diff of 64 bytes or more. State number `u64::MAX` is the shutdown request.
 
 Client → server diff: a sequence of `0, bytes keystrokes`,
 `1, varint width, varint height`, `2, channel event`,
 `3, varint heartbeat ms` and `4, u8 index, bytes value` (a color the
 client's terminal reported) entries.
 
-Server → client diff: `2, varint echo_ack`, `3, varint first, varint n`
-and scrollback lines (below), `4, varint first, varint n, n × channel
+Server → client diff: `2, varint echo_ack`, `3, varint skipped, varint n`
+and scrollback lines (below; they follow the client's last one, after
+`skipped` that it never gets), `4, varint first, varint n, n × channel
 event`, `1, varint width, varint height`, `0, bytes escape-sequences`.
 
 Scrollback lines (with SGR attributes) are given as items until `n` lines
@@ -246,8 +287,8 @@ line is sent twice. (Under a flood, where thousands of lines pass between
 two updates, the lines kept for the scrollback were never on a screen the
 client saw, and go as text.)
 
-The version is 3 (2 sent every scrollback line as text). The two ends
-must speak the same one: a client that hears another says so and exits.
+The version is 3. The two ends must speak the same one: a client that
+hears another says so and exits.
 
 Startup: `rosh-server new` prints `ROSH CONNECT <port> <base64 key> [ip]`
 on stdout and detaches (new session, stdio closed).

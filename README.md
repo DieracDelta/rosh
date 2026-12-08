@@ -21,7 +21,10 @@ macOS `poll` does not support terminals; ECN is Linux-only).
 * No deadlock on large pastes, no aborts on 0x0 windows or flaky sockets,
   no hangs when ssh does not exit.
 * Large redraws keep making progress on slow, lossy links (fragments from
-  retransmissions are combined).
+  retransmissions are combined), and on a link that loses packets
+  redraws and typing rarely wait for a retransmission at all: large
+  updates carry repair packets, and keystrokes and their echoes go
+  twice.
 * About half the server CPU of mosh 1.4 for a large output flood.
 * Port forwarding (`-L`, `-R`) and ssh-agent forwarding (`-A`) that survive
   roaming and sleep like the terminal does.
