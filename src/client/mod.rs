@@ -15,10 +15,11 @@ use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetat
 use crate::channel::{Forward, Mux, Side};
 use crate::crypto::Key;
 use crate::network::connection::Connection;
-use crate::network::transport::Transport;
+use crate::network::transport::{Transport, TransportError};
 use crate::sys;
 use crate::terminal::{Complete, Display, Framebuffer};
 use crate::user::UserStream;
+use crate::wire::WireError;
 use overlay::{DisplayPreference, NotificationEngine, PredictionEngine};
 
 /// Open a new source port if nothing has round-tripped for this long (the
@@ -375,6 +376,8 @@ struct Client {
     colors: ColorReplies,
     /// The quit key was typed: (last state sent before it, when).
     quit_pending: Option<(u64, u64)>,
+    /// The server answered in this other version of the protocol.
+    server_version: Option<u8>,
 }
 
 /// Run an interactive session against `server`. Returns whether the
@@ -454,6 +457,7 @@ pub fn run(key: &Key, servers: Vec<SocketAddr>, opts: ClientOptions) -> Result<E
             until: now + ColorReplies::WINDOW_MS,
         },
         quit_pending: None,
+        server_version: None,
     };
     let init = c.display.new_frame(false, &c.local, &c.local);
     // In scrollback mode, first scroll what is on screen into the local
@@ -474,6 +478,10 @@ pub fn run(key: &Key, servers: Vec<SocketAddr>, opts: ClientOptions) -> Result<E
     let stdin = io::stdin();
     loop {
         let now = sys::now_ms();
+        if c.server_version.is_some() {
+            // Nothing it sends can be read, nor anything we send.
+            break;
+        }
         c.output_frame(now)?;
 
         let mut timeout = c.net.wait_time(now);
@@ -615,6 +623,14 @@ pub fn run(key: &Key, servers: Vec<SocketAddr>, opts: ClientOptions) -> Result<E
         leave_seq(c.opts.scrollback)
     ));
     raw.restore();
+    if let Some(theirs) = c.server_version {
+        eprintln!(
+            "\nrosh: the server speaks version {theirs} of the protocol and this client version {}.\n\
+             The session was started by another version of rosh-server: start a new one.",
+            crate::network::fragment::PROTOCOL_VERSION
+        );
+        return Ok(Exit::Unclean);
+    }
     if c.still_connecting() {
         eprintln!(
             "\nrosh did not make a successful connection to {server}.\n\
@@ -694,7 +710,11 @@ impl Client {
     fn network_input(&mut self, now: u64) {
         for sock in &self.sockets.socks {
             for d in sys::recv_all(sock, 1024) {
-                let _ = self.net.recv_ecn(&d.data, d.from, now, d.ce);
+                if let Err(TransportError::Wire(WireError::Version(v))) =
+                    self.net.recv_ecn(&d.data, d.from, now, d.ce)
+                {
+                    self.server_version = Some(v);
+                }
             }
         }
         self.notifications

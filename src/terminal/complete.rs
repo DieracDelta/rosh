@@ -271,6 +271,89 @@ impl Complete {
         false
     }
 
+    /// The scrollback lines `existing` lacks. A line that reads the same
+    /// as a row of
+    /// `existing`'s screen is named by its place there: the client holds
+    /// that screen (it is what the diff applies to) and renders the line
+    /// from it, as we would. In ordinary scrolling that is every line, so
+    /// scrollback costs a few bytes per update, not the text a second
+    /// time. (The client's copy of a row can hold a space where ours has
+    /// a no-break space, the two being one to the screen update: then so
+    /// does its scrollback.)
+    ///
+    /// Items, until the line count is reached: a varint `count << 1 | 1`
+    /// and a varint first row, for `count` consecutive rows; or a varint
+    /// `length << 1` and that many bytes of text.
+    fn write_history(&self, existing: &Self, w: &mut Writer) {
+        enum Line {
+            Row(usize),
+            Text(Arc<str>),
+        }
+        let (mut first, texts) = self.history_since(existing.history_end);
+        let screen: Vec<String> = existing.fb.rows().iter().map(|r| render_line(r)).collect();
+        let mut anywhere: Option<std::collections::HashMap<&str, usize>> = None;
+        // Rows leave the screen top to bottom: look below the last match
+        // first.
+        let mut next = 0;
+        let mut lines: Vec<Line> = texts
+            .into_iter()
+            .map(|text| {
+                let found = if screen.get(next).is_some_and(|row| **row == *text) {
+                    Some(next)
+                } else {
+                    anywhere
+                        .get_or_insert_with(|| {
+                            let mut map = std::collections::HashMap::new();
+                            for (i, row) in screen.iter().enumerate() {
+                                map.entry(row.as_str()).or_insert(i);
+                            }
+                            map
+                        })
+                        .get(&*text)
+                        .copied()
+                };
+                found.map_or(Line::Text(text), |at| {
+                    next = at + 1;
+                    Line::Row(at)
+                })
+            })
+            .collect();
+        // The same bound as for text alone, on the newest lines.
+        let mut bytes = 0;
+        let keep = lines
+            .iter()
+            .rev()
+            .take_while(|l| {
+                bytes += match l {
+                    Line::Row(_) => 2,
+                    Line::Text(t) => t.len() + 2,
+                };
+                bytes <= HISTORY_BYTES_PER_DIFF
+            })
+            .count();
+        first += (lines.len() - keep) as u64;
+        lines.drain(..lines.len() - keep);
+        w.u8(TAG_HISTORY).varint(first).varint(lines.len() as u64);
+        let mut i = 0;
+        while i < lines.len() {
+            match &lines[i] {
+                Line::Text(t) => {
+                    w.varint((t.len() as u64) << 1).raw(t.as_bytes());
+                    i += 1;
+                }
+                Line::Row(start) => {
+                    let mut count = 1;
+                    while matches!(lines.get(i + count), Some(Line::Row(r)) if *r == start + count)
+                    {
+                        count += 1;
+                    }
+                    w.varint(((count as u64) << 1) | 1).varint(*start as u64);
+                    i += count;
+                }
+            }
+        }
+    }
+
     /// Milliseconds until [`Complete::set_echo_ack`] has work to do.
     #[must_use]
     pub fn wait_time(&self, now: u64) -> Option<u64> {
@@ -287,22 +370,7 @@ impl SyncState for Complete {
             w.u8(TAG_ECHO_ACK).varint(self.echo_ack);
         }
         if self.history_end > existing.history_end {
-            let (mut first, mut lines) = self.history_since(existing.history_end);
-            let mut bytes = 0;
-            let keep = lines
-                .iter()
-                .rev()
-                .take_while(|l| {
-                    bytes += l.len() + 2;
-                    bytes <= HISTORY_BYTES_PER_DIFF
-                })
-                .count();
-            first += (lines.len() - keep) as u64;
-            lines.drain(..lines.len() - keep);
-            w.u8(TAG_HISTORY).varint(first).varint(lines.len() as u64);
-            for l in &lines {
-                w.bytes(l.as_bytes());
-            }
+            self.write_history(existing, &mut w);
         }
         if self.channel_end() > existing.channel_end() {
             let (first, evs) = self.channel_since(existing.channel_end());
@@ -346,10 +414,27 @@ impl SyncState for Complete {
                 }
                 TAG_HISTORY => {
                     let first = r.varint()?;
-                    let n = r.varint()?;
-                    let mut lines = Vec::new();
-                    for _ in 0..n {
-                        lines.push(Arc::from(String::from_utf8_lossy(r.bytes()?).as_ref()));
+                    let n = usize::try_from(r.varint()?)
+                        .map_err(|_| WireError::Invalid("history count"))?;
+                    let mut lines: Vec<Arc<str>> = Vec::new();
+                    while lines.len() < n {
+                        let v = usize::try_from(r.varint()?)
+                            .map_err(|_| WireError::Invalid("history item"))?;
+                        if v & 1 == 0 {
+                            let text = r.take(v >> 1)?;
+                            lines.push(Arc::from(String::from_utf8_lossy(text).as_ref()));
+                            continue;
+                        }
+                        // Rows of the screen as it is before this diff's
+                        // update (which comes after the history).
+                        let start = usize::try_from(r.varint()?)
+                            .map_err(|_| WireError::Invalid("history row"))?;
+                        let rows = start
+                            .checked_add(v >> 1)
+                            .and_then(|end| self.fb.rows().get(start..end))
+                            .filter(|rows| !rows.is_empty() && lines.len() + rows.len() <= n)
+                            .ok_or(WireError::Invalid("history rows out of range"))?;
+                        lines.extend(rows.iter().map(|row| Arc::from(render_line(row))));
                     }
                     if self.history_cap == 0 {
                         self.history_cap = 4096;
@@ -392,6 +477,155 @@ impl SyncState for Complete {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % n
+        }
+    }
+
+    /// Output that scrolls, and now and then does what makes a row on
+    /// screen differ from the one that later scrolls off, or scroll in
+    /// another order.
+    fn chatter(rng: &mut Rng, w: usize, h: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for _ in 0..rng.below(2 * h as u64) {
+            match rng.below(24) {
+                0 => out.extend_from_slice(b"\x1b[A\rover"),
+                1 => out.extend_from_slice(format!("\x1b[{};{}r", 2, 2 + rng.below(4)).as_bytes()),
+                2 => out.extend_from_slice(b"\x1b[r"),
+                3 => out.extend_from_slice(b"\x1b[L"),
+                4 => out.extend_from_slice(b"\x1b[M"),
+                5 => out.extend_from_slice(b"\x1b[2J"),
+                6 => out.extend_from_slice(b"\x1b[?1049h alt \r\n"),
+                7 => out.extend_from_slice(b"\x1b[?1049l"),
+                8 => out.extend_from_slice(b"\x1bM"),
+                9 => out.extend_from_slice(format!("\x1b[{}H", 1 + rng.below(h as u64)).as_bytes()),
+                10 => out.extend_from_slice("\u{754c}\u{1f600}e\u{301}".as_bytes()),
+                _ => {
+                    out.extend_from_slice(format!("\x1b[3{}m", rng.below(8)).as_bytes());
+                    for _ in 0..rng.below(w as u64 + 4) {
+                        out.push(b'a' + u8::try_from(rng.below(26)).expect("small"));
+                    }
+                    out.extend_from_slice(b"\x1b[0m \r\n");
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn scrollback_from_the_clients_own_rows_is_what_the_server_holds() {
+        for seed in 0..300 {
+            let mut rng = Rng(seed);
+            let (w, h) = (
+                usize::try_from(8 + rng.below(40)).expect("small"),
+                usize::try_from(3 + rng.below(12)).expect("small"),
+            );
+            let mut server = Complete::new(w, h);
+            server.set_scrollback(60);
+            let mut base = server.clone();
+            let mut client = Complete::new(w, h);
+            for step in 0..40 {
+                server.act_host(&chatter(&mut rng, w, h));
+                if rng.below(20) == 0 {
+                    let (w, h) = (
+                        usize::try_from(8 + rng.below(40)).expect("small"),
+                        usize::try_from(3 + rng.below(12)).expect("small"),
+                    );
+                    server.resize(w, h);
+                }
+                // Several outputs between updates, sometimes.
+                if rng.below(3) == 0 {
+                    continue;
+                }
+                client.apply_diff(&server.diff_from(&base)).expect("apply");
+                assert_eq!(
+                    client.fb().text(),
+                    server.fb().text(),
+                    "seed {seed} step {step}"
+                );
+                // Line for line what the server would have sent as text
+                // (the client may have started later, if more scrolled
+                // between two updates than the server keeps).
+                assert_eq!(client.history_end(), server.history_end());
+                let (first, lines) = server.history_since(0);
+                let (client_first, client_lines) = client.history_since(first);
+                let skip = usize::try_from(client_first - first).expect("small");
+                assert_eq!(client_lines, lines[skip..], "seed {seed} step {step}");
+                base = server.clone();
+            }
+        }
+    }
+
+    #[test]
+    fn lines_scrolling_off_the_screen_are_not_sent_again() {
+        let (w, h) = (80, 10);
+        let mut server = Complete::new(w, h);
+        server.set_scrollback(100);
+        let mut client = Complete::new(w, h);
+        let mut rng = Rng(7);
+        let mut line = |n: usize| -> String {
+            let text: String = (0..60)
+                .map(|_| char::from(b'a' + u8::try_from(rng.below(26)).expect("small")))
+                .collect();
+            format!("{n} {text}\r\n")
+        };
+        // Fill the screen.
+        let mut base = server.clone();
+        for n in 0..h {
+            server.act_host(line(n).as_bytes());
+        }
+        client.apply_diff(&server.diff_from(&base)).expect("apply");
+        // Three more lines: three leave the screen, and the client has
+        // all three on its own.
+        base = server.clone();
+        let mut fresh = 0;
+        for n in h..h + 3 {
+            let l = line(n);
+            fresh += l.len();
+            server.act_host(l.as_bytes());
+        }
+        let d = server.diff_from(&base);
+        assert!(
+            d.len() < fresh + 50,
+            "{} bytes to add {fresh} bytes of new lines",
+            d.len()
+        );
+        client.apply_diff(&d).expect("apply");
+        assert_eq!(client.fb().text(), server.fb().text());
+        assert_eq!(client.history_since(0), server.history_since(0));
+    }
+
+    #[test]
+    fn history_rows_out_of_range_are_an_error() {
+        let mut client = Complete::new(10, 4);
+        for item in [
+            // 2 rows from row 3 of a 4-row screen; 0 rows; more rows than
+            // lines announced.
+            &[(2 << 1) | 1, 3][..],
+            &[1, 0],
+            &[(3 << 1) | 1, 0],
+        ] {
+            let mut w = Writer::new();
+            w.u8(TAG_HISTORY).varint(0).varint(2);
+            for v in item {
+                w.varint(*v);
+            }
+            assert!(client.apply_diff(&w.finish()).is_err(), "{item:?}");
+        }
+        // And the same within range.
+        let mut w = Writer::new();
+        w.u8(TAG_HISTORY).varint(0).varint(2);
+        w.varint((2 << 1) | 1).varint(2);
+        client.apply_diff(&w.finish()).expect("in range");
+        assert_eq!(client.history_end(), 2);
+    }
 
     #[test]
     fn diff_roundtrip() {

@@ -19,8 +19,9 @@
 use crate::wire::{Reader, WireError, WireResult, Writer};
 
 /// Wire protocol version (4 bits). 2: truncated sequence numbers, delta
-/// state numbers, no chaff.
-pub const PROTOCOL_VERSION: u8 = 2;
+/// state numbers, no chaff. 3: scrollback lines named as rows of the
+/// client's screen.
+pub const PROTOCOL_VERSION: u8 = 3;
 /// Id given to single-packet instructions (which carry none on the wire).
 pub const SINGLE_ID: u64 = u64::MAX;
 /// Hard cap on fragments per instruction; bounds receiver memory.
@@ -70,7 +71,7 @@ impl Instruction {
         let mut r = Reader::new(buf);
         let flags = r.u8()?;
         if flags >> 4 != PROTOCOL_VERSION {
-            return Err(WireError::Invalid("protocol version mismatch"));
+            return Err(WireError::Version(flags >> 4));
         }
         let old_num = r.varint()?;
         let new_num = old_num.wrapping_add(r.varint()?);

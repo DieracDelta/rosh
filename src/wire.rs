@@ -16,6 +16,8 @@ pub enum WireError {
     VarintOverflow,
     #[error("invalid value: {0}")]
     Invalid(&'static str),
+    #[error("the peer speaks protocol version {0}, not ours")]
+    Version(u8),
 }
 
 pub type WireResult<T> = Result<T, WireError>;

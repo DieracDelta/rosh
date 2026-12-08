@@ -220,12 +220,26 @@ varint (old_num - throwaway_num)`, then the diff.
 State number `u64::MAX` is the shutdown request.
 
 Client → server diff: a sequence of `0, bytes keystrokes`,
-`1, varint width, varint height` and `2, channel event` entries.
+`1, varint width, varint height`, `2, channel event`,
+`3, varint heartbeat ms` and `4, u8 index, bytes value` (a color the
+client's terminal reported) entries.
 
-Server → client diff: `2, varint echo_ack`, `3, varint first, varint n,
-n × bytes line` (scrollback lines with SGR attributes), `4, varint first,
-varint n, n × channel event`, `1, varint width, varint height`,
-`0, bytes escape-sequences`.
+Server → client diff: `2, varint echo_ack`, `3, varint first, varint n`
+and scrollback lines (below), `4, varint first, varint n, n × channel
+event`, `1, varint width, varint height`, `0, bytes escape-sequences`.
+
+Scrollback lines (with SGR attributes) are given as items until `n` lines
+are reached: `varint (count << 1 | 1), varint row` for `count` lines that
+read the same as rows `row`.. of the screen the diff starts from, or
+`varint (length << 1)` and the text of one line. A line that scrolls off
+the screen was nearly always on the screen the client already holds, so
+in ordinary scrolling the scrollback costs a few bytes per update and no
+line is sent twice. (Under a flood, where thousands of lines pass between
+two updates, the lines kept for the scrollback were never on a screen the
+client saw, and go as text.)
+
+The version is 3 (2 sent every scrollback line as text). The two ends
+must speak the same one: a client that hears another says so and exits.
 
 Startup: `rosh-server new` prints `ROSH CONNECT <port> <base64 key> [ip]`
 on stdout and detaches (new session, stdio closed).
