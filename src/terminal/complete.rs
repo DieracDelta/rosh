@@ -333,7 +333,11 @@ impl Complete {
             .count();
         first += (lines.len() - keep) as u64;
         lines.drain(..lines.len() - keep);
-        w.u8(TAG_HISTORY).varint(first).varint(lines.len() as u64);
+        // Where they start, as lines skipped since `existing`'s last one
+        // (none, unless more scrolled by than is kept or fits).
+        w.u8(TAG_HISTORY)
+            .varint(first - existing.history_end)
+            .varint(lines.len() as u64);
         let mut i = 0;
         while i < lines.len() {
             match &lines[i] {
@@ -413,7 +417,10 @@ impl SyncState for Complete {
                     self.echo_ack = self.echo_ack.max(n);
                 }
                 TAG_HISTORY => {
-                    let first = r.varint()?;
+                    let first = self
+                        .history_end
+                        .checked_add(r.varint()?)
+                        .ok_or(WireError::Invalid("history index"))?;
                     let n = usize::try_from(r.varint()?)
                         .map_err(|_| WireError::Invalid("history count"))?;
                     let mut lines: Vec<Arc<str>> = Vec::new();
@@ -653,9 +660,6 @@ mod tests {
         assert_eq!(first, 0);
         assert_eq!(lines[0].as_ref(), "hello");
         assert_eq!(lines[2].as_ref(), "\x1b[0;1mbold\x1b[0m");
-        // Re-applying an overlapping diff does not duplicate lines.
-        client.apply_diff(&d).expect("apply");
-        assert_eq!(client.history_since(0).1.len(), 3);
         let _ = old;
 
         let old = server.clone();

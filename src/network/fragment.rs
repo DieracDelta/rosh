@@ -30,6 +30,11 @@ pub const MAX_FRAGMENTS: u64 = 8192;
 const MAX_INSTRUCTION_BYTES: usize = 32 << 20;
 /// Number of partially assembled instructions kept at once.
 const MAX_PARTIAL: usize = 4;
+/// Instruction flags: the diff is raw DEFLATE; the new state is the old
+/// one plus one; no state before the old one need be kept.
+const INST_COMPRESSED: u8 = 1;
+const INST_NEXT: u8 = 1 << 1;
+const INST_NONE_BEHIND: u8 = 1 << 2;
 /// Below this, compression is not worth the CPU.
 const COMPRESS_THRESHOLD: usize = 64;
 
@@ -44,9 +49,11 @@ pub struct Instruction {
 }
 
 impl Instruction {
-    /// Wire form: one byte (protocol version << 4 | compression), the old
-    /// state number, then the new and throwaway numbers as differences from
-    /// it (usually one byte each), then the diff, compressed when that helps.
+    /// Wire form: one byte (protocol version << 4 | flags), the old state
+    /// number, then the new and throwaway numbers as differences from it,
+    /// then the diff, compressed when that helps. The usual differences
+    /// (the next state; nothing to throw away before the old one) are
+    /// flags and take no bytes: `INST_*`.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::with_capacity(self.diff.len() + 16);
@@ -57,11 +64,26 @@ impl Instruction {
                 compressed = Some(c);
             }
         }
-        w.u8((PROTOCOL_VERSION << 4) | u8::from(compressed.is_some()))
-            .varint(self.old_num)
-            .varint(self.new_num.wrapping_sub(self.old_num))
-            .varint(self.old_num.wrapping_sub(self.throwaway_num))
-            .raw(compressed.as_deref().unwrap_or(&self.diff));
+        let next = self.new_num.wrapping_sub(self.old_num);
+        let behind = self.old_num.wrapping_sub(self.throwaway_num);
+        let mut flags = 0;
+        if compressed.is_some() {
+            flags |= INST_COMPRESSED;
+        }
+        if next == 1 {
+            flags |= INST_NEXT;
+        }
+        if behind == 0 {
+            flags |= INST_NONE_BEHIND;
+        }
+        w.u8((PROTOCOL_VERSION << 4) | flags).varint(self.old_num);
+        if next != 1 {
+            w.varint(next);
+        }
+        if behind != 0 {
+            w.varint(behind);
+        }
+        w.raw(compressed.as_deref().unwrap_or(&self.diff));
         w.finish()
     }
 
@@ -73,15 +95,28 @@ impl Instruction {
         if flags >> 4 != PROTOCOL_VERSION {
             return Err(WireError::Version(flags >> 4));
         }
+        if flags & 0x0f & !(INST_COMPRESSED | INST_NEXT | INST_NONE_BEHIND) != 0 {
+            return Err(WireError::Invalid("unknown instruction flags"));
+        }
         let old_num = r.varint()?;
-        let new_num = old_num.wrapping_add(r.varint()?);
-        let throwaway_num = old_num.wrapping_sub(r.varint()?);
+        let next = if flags & INST_NEXT == 0 {
+            r.varint()?
+        } else {
+            1
+        };
+        let behind = if flags & INST_NONE_BEHIND == 0 {
+            r.varint()?
+        } else {
+            0
+        };
+        let new_num = old_num.wrapping_add(next);
+        let throwaway_num = old_num.wrapping_sub(behind);
         let body = r.rest();
-        let diff = match flags & 0x0f {
-            0 => body.to_vec(),
-            1 => miniz_oxide::inflate::decompress_to_vec_with_limit(body, MAX_INSTRUCTION_BYTES)
-                .map_err(|_| WireError::Invalid("bad compressed instruction"))?,
-            _ => return Err(WireError::Invalid("unknown compression")),
+        let diff = if flags & INST_COMPRESSED == 0 {
+            body.to_vec()
+        } else {
+            miniz_oxide::inflate::decompress_to_vec_with_limit(body, MAX_INSTRUCTION_BYTES)
+                .map_err(|_| WireError::Invalid("bad compressed instruction"))?
         };
         Ok(Self {
             old_num,
@@ -516,6 +551,31 @@ mod tests {
             done += usize::from(asm.add(y.clone(), 0).expect("ok").is_some());
         }
         assert_eq!(done, 2);
+    }
+
+    #[test]
+    fn the_usual_state_numbers_take_no_bytes() {
+        let inst = |old_num, new_num, throwaway_num| Instruction {
+            old_num,
+            new_num,
+            throwaway_num,
+            diff: b"x".to_vec(),
+        };
+        // The next state from the acknowledged one: a keystroke, an echo.
+        assert_eq!(inst(5, 6, 5).encode().len(), 3);
+        for i in [
+            inst(5, 6, 5),
+            inst(5, 6, 3),
+            inst(5, 9, 5),
+            inst(300, 302, 200),
+            inst(7, u64::MAX, 7),
+        ] {
+            assert_eq!(Instruction::decode(&i.encode()), Ok(i));
+        }
+        // A flag this version does not know.
+        let mut bytes = inst(5, 6, 5).encode();
+        bytes[0] |= 1 << 3;
+        assert!(Instruction::decode(&bytes).is_err());
     }
 
     #[test]
