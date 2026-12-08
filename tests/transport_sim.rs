@@ -583,3 +583,100 @@ fn an_update_on_a_lost_one_is_sent_again_at_once() {
     assert_eq!(sim.server.restarts(), 1);
     assert!(took < 5 * delay, "the update took {took} ms");
 }
+
+/// Datagrams the server sends for `output`, until the client shows it.
+fn datagrams_for(sim: &mut Sim, output: &[u8]) -> usize {
+    let before = sim.down_count;
+    sim.host_output(output);
+    sim.run_until_converged(10_000);
+    sim.down_count - before
+}
+
+#[test]
+fn one_small_datagram_lost_is_enough_to_know_the_link() {
+    // The link is known to be lossy from ordinary traffic: the receiver
+    // says which datagram never came, and the sender knows it was one
+    // sent on its own, which no queue drops.
+    let (w, h) = (200, 60);
+    let mut sim = Sim::new(w, h, 40, 0.0, 3);
+    sim.run_until_converged(10_000);
+    // Nine fragments, and nothing else, while nothing has been lost.
+    let plain = datagrams_for(&mut sim, &big_screen_text(w, h, 1));
+    for _ in 0..1000 {
+        sim.step();
+    }
+    lose_update(&mut sim, b"\x1b[1;1Hx");
+    sim.run_until_converged(10_000);
+    for _ in 0..1000 {
+        sim.step();
+    }
+    // Now with repair packets behind them: two groups, two each.
+    let protected = datagrams_for(&mut sim, &big_screen_text(w, h, 2));
+    assert_eq!(protected, plain + 4, "{plain} datagrams, then {protected}");
+}
+
+#[test]
+fn typing_on_a_lossy_link_rarely_waits_for_a_timeout() {
+    // A keystroke or its echo lost used to stall typing until a
+    // retransmission timeout. Small instructions go twice once the link
+    // is known to be lossy, and what is still lost is asked for again as
+    // soon as something arrives that builds on it.
+    let delay = 40;
+    let mut sim = Sim::new(80, 24, delay, 0.10, 21);
+    sim.run_until_converged(10_000);
+    let mut slow = 0;
+    let keys = 300;
+    for i in 0..keys {
+        sim.client
+            .current_state_mut()
+            .push_bytes(&[b'a' + (i % 26) as u8]);
+        let start = sim.now;
+        while sim.received_input.len() <= i || !sim.converged() {
+            sim.step();
+            assert!(sim.now - start < 10_000, "key {i} never echoed");
+        }
+        // There and back is two trips: more than four is a timeout.
+        slow += usize::from(sim.now - start > 4 * delay);
+        for _ in 0..60 {
+            sim.step();
+        }
+    }
+    // About one keystroke in nine did, at 10% loss each way.
+    assert!(slow * 20 < keys, "{slow} of {keys} keystrokes waited");
+}
+
+#[test]
+fn a_frame_that_answers_input_does_not_wait_out_the_frame_interval() {
+    let mut sim = Sim::new(80, 24, 40, 0.0, 3);
+    sim.run_until_converged(10_000);
+    for _ in 0..1000 {
+        sim.step();
+    }
+    // How long after one frame the next one goes.
+    let gap = |sim: &mut Sim, expedite: bool| {
+        sim.host_output(b"a");
+        let sent = sim.down_count;
+        while sim.down_count == sent {
+            sim.step();
+        }
+        let first = sim.now;
+        if expedite {
+            sim.server.expedite();
+        }
+        sim.host_output(b"b");
+        let sent = sim.down_count;
+        while sim.down_count == sent {
+            sim.step();
+        }
+        let gap = sim.now - first;
+        for _ in 0..1000 {
+            sim.step();
+        }
+        gap
+    };
+    // Half the 80 ms round trip; or the least there is.
+    let paced = gap(&mut sim, false);
+    let expedited = gap(&mut sim, true);
+    assert!((38..=42).contains(&paced), "paced {paced} ms");
+    assert!(expedited <= 21, "expedited {expedited} ms");
+}

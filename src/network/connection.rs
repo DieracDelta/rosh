@@ -26,6 +26,8 @@ const TIMESTAMP_BYTES: usize = 4;
 
 pub const MIN_RTO: u64 = 50;
 pub const MAX_RTO: u64 = 1000;
+/// In how many datagrams a gap in the peer's sequence is told to it.
+pub const LOSS_NOTES: u8 = 2;
 /// How long (ms) a Congestion Experienced mark counts as congestion.
 pub const CONGESTION_MEMORY: u64 = 10_000;
 /// Penalty (ms) applied to echoed timestamps when ECN reports congestion
@@ -82,6 +84,10 @@ pub struct Connection {
     datagram_size: usize,
     /// When a datagram last arrived marked Congestion Experienced.
     last_ce: Option<u64>,
+    /// Datagrams missing from the peer's sequence, to tell it about: the
+    /// first one's number, how many, and in how many more of our
+    /// datagrams to say so.
+    loss: Option<(u64, u8, u8)>,
 }
 
 impl Connection {
@@ -114,6 +120,7 @@ impl Connection {
             is_server,
             datagram_size: DEFAULT_DATAGRAM_SIZE,
             last_ce: None,
+            loss: None,
         }
     }
 
@@ -172,6 +179,24 @@ impl Connection {
         self.last_ce
             .is_some_and(|t| now.saturating_sub(t) < CONGESTION_MEMORY)
             || (self.rtt_hit && self.srtt >= f64::from(CONGESTION_PENALTY))
+    }
+
+    /// The sequence number the next datagram sealed will have.
+    #[must_use]
+    pub const fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// Datagrams found missing from the peer's sequence, for the datagram
+    /// about to be sent: the low 16 bits of the first one's number, and
+    /// how many. Each gap is told [`LOSS_NOTES`] times (the datagram
+    /// telling it can be lost too).
+    pub fn take_loss_note(&mut self) -> Option<(u16, u8)> {
+        let (first, count, left) = self.loss?;
+        self.loss = (left > 1).then_some((first, count, left - 1));
+        // The low 16 bits are what is sent.
+        #[allow(clippy::cast_possible_truncation)]
+        Some((first as u16, count))
     }
 
     /// Retransmission timeout (RFC 6298 style).
@@ -246,6 +271,13 @@ impl Connection {
         let payload = r.rest().to_vec();
 
         if seq < self.expected_receiver_seq {
+            // Late, not lost.
+            if self
+                .loss
+                .is_some_and(|(first, count, _)| (first..first + u64::from(count)).contains(&seq))
+            {
+                self.loss = None;
+            }
             // Replayed or reordered: usable payload, but must not drive
             // timing or roaming (that would let an attacker redirect us).
             return Ok(Received {
@@ -253,6 +285,10 @@ impl Connection {
                 out_of_order: true,
                 roamed: false,
             });
+        }
+        if seq > self.expected_receiver_seq {
+            let count = u8::try_from(seq - self.expected_receiver_seq).unwrap_or(u8::MAX);
+            self.loss = Some((self.expected_receiver_seq, count, LOSS_NOTES));
         }
         self.expected_receiver_seq = seq + 1;
         if ce {

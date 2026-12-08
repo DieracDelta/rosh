@@ -461,6 +461,7 @@ impl Server<'_> {
         if had_input || resized.is_some() {
             self.terminal
                 .register_input_frame(self.last_remote_num, now);
+            self.net.expedite();
         }
         if self.pty.is_none() && !self.opts.no_pty && !self.net.shutdown_in_progress() {
             let (w, h) = self.size.unwrap_or((80, 24));

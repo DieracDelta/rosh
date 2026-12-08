@@ -83,6 +83,11 @@ struct InFlight {
 }
 
 const CULLED_BASE_RESENDS: u32 = 3;
+/// An instruction of at most this many bytes is sent twice on a lossy
+/// link.
+const SMALL_INSTRUCTION: usize = 200;
+/// Datagrams remembered for [`Sender::on_loss`].
+const SENT_LOG: usize = 256;
 
 /// How long one sign of random loss keeps repair packets behind large
 /// updates.
@@ -143,6 +148,12 @@ pub struct Sender<S: SyncState> {
     /// often it has.
     last_restart: Option<u64>,
     restarts: u64,
+    /// The next frame carries input or answers it
+    /// ([`Transport::expedite`]).
+    expedite: bool,
+    /// The datagrams sent lately: sequence number and when (ms), to tell
+    /// what a datagram the peer reports missing was.
+    sent_log: VecDeque<(u64, u64)>,
     /// The link is taken to lose datagrams at random (not from our own
     /// bursts overflowing a queue) until this time: see
     /// [`Sender::redundant`].
@@ -179,6 +190,8 @@ impl<S: SyncState> Sender<S> {
             no_base: false,
             last_restart: None,
             restarts: 0,
+            expedite: false,
+            sent_log: VecDeque::new(),
             lossy_until: 0,
         }
     }
@@ -272,8 +285,18 @@ impl<S: SyncState> Sender<S> {
         let interval = Self::send_interval(conn);
         if !self.current.same_as(&self.back().state) {
             let clock = *self.mindelay_clock.get_or_insert(now);
+            // The frame interval (half a round trip) keeps a busy screen
+            // from sending more frames than are of use. A frame that
+            // carries input, or answers it, does not wait it out: on an
+            // 80 ms link that was up to 40 ms on a keystroke's echo,
+            // whenever another frame happened to go just before.
+            let pace = if self.expedite {
+                interval.min(SEND_INTERVAL_MIN)
+            } else {
+                interval
+            };
             self.next_send_time =
-                Some((clock + self.send_mindelay).max(self.back().timestamp + interval));
+                Some((clock + self.send_mindelay).max(self.back().timestamp + pace));
         } else if !self.current.same_as(&self.sent[self.assumed].state) && heard_recently {
             let mut t = self.back().timestamp + interval;
             if let Some(clock) = self.mindelay_clock {
@@ -431,6 +454,7 @@ impl<S: SyncState> Sender<S> {
                 self.mindelay_clock = None;
             }
             if send_due {
+                self.expedite = false;
                 self.next_send_time = None;
                 self.mindelay_clock = None;
                 // Contents are identical even if `same_as` could not tell;
@@ -441,6 +465,7 @@ impl<S: SyncState> Sender<S> {
             }
         } else {
             self.send_to_receiver(diff, now, conn, out);
+            self.expedite = false;
             self.mindelay_clock = None;
         }
     }
@@ -564,12 +589,79 @@ impl<S: SyncState> Sender<S> {
             if let Some(r) = &self.report {
                 r.write(&mut w);
             }
-            f.write(&mut w, if self.no_base { FLAG_NO_BASE } else { 0 });
+            f.write(
+                &mut w,
+                if self.no_base { FLAG_NO_BASE } else { 0 },
+                conn.take_loss_note(),
+            );
             self.no_base = false;
-            out.push(conn.seal(&w.finish(), now));
+            let payload = w.finish();
+            // On a lossy link a small instruction on its own (a
+            // keystroke, its echo, an ack) goes out twice: losing it
+            // stalls typing for a retransmission timeout, and a second
+            // copy costs a few dozen bytes.
+            let copies = if frags.len() == 1
+                && f.total == 1
+                && f.data.len() <= SMALL_INSTRUCTION
+                && self.redundant(1, now, conn)
+            {
+                2
+            } else {
+                1
+            };
+            for _ in 0..copies {
+                if self.sent_log.len() == SENT_LOG {
+                    self.sent_log.pop_front();
+                }
+                self.sent_log.push_back((conn.next_seq(), now));
+                out.push(conn.seal(&payload, now));
+            }
         }
         self.last_ack_sent = self.ack_num;
         self.pending_data_ack = false;
+    }
+
+    /// The peer found `count` datagrams missing from our sequence,
+    /// starting at the one whose number ends in `first`. Whether that is
+    /// the link losing datagrams at random depends on what they were:
+    ///
+    /// * a datagram sent on its own (a keystroke, an echo, a heartbeat):
+    ///   yes, no queue overflows from one small datagram;
+    /// * datagrams from inside a burst, with a later one of the same burst
+    ///   arrived: yes, a full queue drops the end of a burst, not the
+    ///   middle;
+    /// * the end of a burst, or datagrams sent at different times (an
+    ///   outage): no.
+    ///
+    /// So the link is known to be lossy from ordinary traffic, before a
+    /// large update loses anything, and stays known while it lasts.
+    fn on_loss(&mut self, first: u16, count: u8, now: u64) {
+        // The low 16 bits are what was sent.
+        #[allow(clippy::cast_possible_truncation)]
+        let Some(&(first, at)) = self
+            .sent_log
+            .iter()
+            .rev()
+            .find(|(seq, _)| *seq as u16 == first)
+        else {
+            return;
+        };
+        let end = first + u64::from(count);
+        let mut burst = 0;
+        let mut lost_together = 0;
+        let mut later = false;
+        for &(seq, sent) in &self.sent_log {
+            if sent == at {
+                burst += 1;
+                later |= seq >= end;
+            }
+            if (first..end).contains(&seq) && sent == at {
+                lost_together += 1;
+            }
+        }
+        if lost_together == u64::from(count) && (burst == 1 || later) {
+            self.lossy_until = now + LOSSY_HOLD;
+        }
     }
 
     /// The peer does not hold the state our last instruction builds on:
@@ -849,9 +941,12 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
                 inf.missing = Some(report.missing().collect());
             }
         }
-        let (frag, flags) = Fragment::read(&mut r)?;
+        let (frag, flags, loss) = Fragment::read(&mut r)?;
         if flags & FLAG_NO_BASE != 0 {
             self.sender.restart_from_acked(now, &self.conn);
+        }
+        if let Some((first, count)) = loss {
+            self.sender.on_loss(first, count, now);
         }
         let last = frag.ends_burst();
         let multi = frag.id != SINGLE_ID;
@@ -931,6 +1026,13 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
         }
         outcome.new_state = true;
         Ok(outcome)
+    }
+
+    /// The next frame carries the user's input, or answers it: it goes
+    /// after the minimum frame interval, not after the one the round trip
+    /// sets.
+    pub const fn expedite(&mut self) {
+        self.sender.expedite = true;
     }
 
     /// How often the peer could not apply an instruction of ours for lack

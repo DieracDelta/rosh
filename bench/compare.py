@@ -12,6 +12,8 @@ and a bandwidth limit (with a small drop-tail queue).
 Workloads (terminal 160x50):
   typing   200 keystrokes at 20/s into `cat`, prediction off: bytes and
            datagrams per keystroke, and echo latency (key to echo on screen)
+  typing_lossy
+           the same over 80 ms of round trip with 10% of datagrams lost
   flood    `seq 1 1000000`: time until the last line shows, server CPU
   redraw   a full-screen, colored, htop-like display redrawn every 50 ms
            for 6 s: bytes, server CPU
@@ -274,8 +276,9 @@ def traffic(s):
 
 # ---------------------------------------------------------------- workloads
 
-def w_typing(tool, bins, tmp, delay=0.0, predict="never"):
-    s = Session(tool, bins, ["sh", "-c", "stty -icanon; exec cat >/dev/null"], {"delay": delay}, predict=predict)
+def w_typing(tool, bins, tmp, delay=0.0, predict="never", loss=0.0):
+    s = Session(tool, bins, ["sh", "-c", "stty -icanon; exec cat >/dev/null"],
+                {"delay": delay, "loss": loss, "seed": 3}, predict=predict)
     s.wait_for(b"\x1b", 10)
     settle(s, 1.0)
     s.proxy.reset()
@@ -299,6 +302,7 @@ def w_typing(tool, bins, tmp, delay=0.0, predict="never"):
     return {
         "echo_ms_median": round(lat[len(lat) // 2], 2) if lat else None,
         "echo_ms_p95": round(lat[int(len(lat) * 0.95)], 2) if lat else None,
+        "echo_ms_worst": round(lat[-1], 2) if len(lat) == 200 else None,
         "up_bytes_per_key": round(st["up_bytes"] / 200, 1),
         "down_bytes_per_key": round(st["down_bytes"] / 200, 1),
         "up_pkts_per_key": round(st["up_pkts"] / 200, 2),
@@ -534,6 +538,12 @@ def w_ecn_noscroll(tool, bins, tmp):
     return w_ecn(tool, bins, tmp, ("--scrollback", "0"))
 
 
+def w_typing_lossy(tool, bins, tmp):
+    """80 ms round trip and 10% of datagrams lost each way, local echo off:
+    how long a keystroke's echo takes when either can be the one lost."""
+    return w_typing(tool, bins, tmp, delay=0.04, loss=0.10)
+
+
 def w_typing_wan(tool, bins, tmp):
     """60 ms round trip, local echo on (adaptive, both tools' default):
     what the user sees."""
@@ -543,6 +553,7 @@ def w_typing_wan(tool, bins, tmp):
 WORKLOADS = {
     "typing": w_typing,
     "typing_wan": w_typing_wan,
+    "typing_lossy": w_typing_lossy,
     "flood": w_flood,
     "redraw": w_redraw,
     "paging": w_paging,

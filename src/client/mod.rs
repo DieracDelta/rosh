@@ -893,6 +893,7 @@ impl Client {
             // rosh's own escape commands).
             self.last_input = now;
             self.adjust_keepalive(now);
+            self.net.expedite();
         }
         self.net.current_state_mut().push_bytes(&out);
         Ok(true)

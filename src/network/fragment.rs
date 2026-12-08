@@ -132,8 +132,17 @@ impl Instruction {
 /// receiver does not hold (the instruction that made that state was
 /// lost): send from the acknowledged state.
 pub const FLAG_NO_BASE: u8 = 1 << 2;
+/// Packet flag: a note of datagrams that did not arrive follows the
+/// fragment header.
+const FLAG_LOSS: u8 = 1 << 3;
 /// The packet's own flags.
-const FLAGS: u8 = FLAG_NO_BASE;
+const FLAGS: u8 = FLAG_NO_BASE | FLAG_LOSS;
+
+/// Datagrams the receiver found missing from the sequence: the low 16
+/// bits of the first one's sequence number, and how many. The sender
+/// knows what those were and so what kind of loss it was
+/// (`Sender::on_loss`).
+pub type LossNote = (u16, u8);
 /// Repair packets follow the fragments of this send (the fragment's own
 /// flag, in the same bits).
 const FLAG_REPAIRS: u8 = 1 << 1;
@@ -181,23 +190,32 @@ impl Fragment {
 
     /// The fragment's data runs to the end of the packet. A whole
     /// instruction in one packet (keystrokes, echoes) carries no id and
-    /// no count: it needs no reassembly. `flags` (`FLAG_*`) are the
-    /// packet's own and ride in the same byte.
-    pub fn write(&self, w: &mut Writer, flags: u8) {
+    /// no count: it needs no reassembly. `flags` (`FLAG_NO_BASE`) and
+    /// `loss` are the packet's own and ride with the header.
+    pub fn write(&self, w: &mut Writer, flags: u8, loss: Option<LossNote>) {
         let single = self.total == 1;
-        let repairs = if self.repairs { FLAG_REPAIRS } else { 0 };
-        w.varint((self.index << 4) | u64::from(flags & FLAGS | repairs) | u64::from(single));
+        let mut bits = flags & FLAG_NO_BASE;
+        if self.repairs {
+            bits |= FLAG_REPAIRS;
+        }
+        if loss.is_some() {
+            bits |= FLAG_LOSS;
+        }
+        w.varint((self.index << 4) | u64::from(bits) | u64::from(single));
         if !single {
             w.varint(self.id).varint(self.total);
+        }
+        if let Some((first, count)) = loss {
+            w.u16(first).u8(count);
         }
         w.raw(&self.data);
     }
 
-    /// The fragment and the packet's flags.
+    /// The fragment, the packet's flags and its loss note.
     ///
     /// # Errors
     /// Fails on malformed input.
-    pub fn read(r: &mut Reader<'_>) -> WireResult<(Self, u8)> {
+    pub fn read(r: &mut Reader<'_>) -> WireResult<(Self, u8, Option<LossNote>)> {
         let v = r.varint()?;
         let single = v & 1 == 1;
         // The mask keeps it within a byte.
@@ -212,6 +230,11 @@ impl Fragment {
         if total > MAX_FRAGMENTS || (total == 1) != single {
             return Err(WireError::Invalid("bad fragment header"));
         }
+        let loss = if bits & FLAG_LOSS == 0 {
+            None
+        } else {
+            Some((r.u16()?, r.u8()?))
+        };
         let data = std::mem::replace(r, Reader::new(&[])).rest().to_vec();
         let frag = Self {
             id,
@@ -224,12 +247,12 @@ impl Fragment {
         if index >= total && (!frag.repairs || index > total + MAX_REPAIRS) {
             return Err(WireError::Invalid("bad fragment header"));
         }
-        Ok((frag, bits & FLAGS))
+        Ok((frag, bits & FLAGS, loss))
     }
 
     /// Worst-case header bytes added by [`Fragment::write`], and by a
     /// repair packet before its data.
-    pub const MAX_HEADER: usize = 10 + 3 + 2 + 2;
+    pub const MAX_HEADER: usize = 10 + 3 + 2 + 3 + 2;
 }
 
 /// More repair packets than any instruction has (two for every six
@@ -768,17 +791,18 @@ mod tests {
         assert!(frags.len() > 5);
         for fr in &frags {
             let mut w = Writer::new();
-            fr.write(&mut w, FLAG_NO_BASE);
+            let note = Some((0xbeef, 3));
+            fr.write(&mut w, FLAG_NO_BASE, note);
             assert_eq!(
                 Fragment::read(&mut Reader::new(&w.finish())),
-                Ok((fr.clone(), FLAG_NO_BASE))
+                Ok((fr.clone(), FLAG_NO_BASE | FLAG_LOSS, note))
             );
         }
         assert!(frags.last().expect("some").last() && !frags[0].last());
         // A whole instruction in one packet: one byte of header.
         let one = f.fragment(&inst(5, 10), 500);
         let mut w = Writer::new();
-        one[0].write(&mut w, 0);
+        one[0].write(&mut w, 0, None);
         assert_eq!(w.finish().len(), one[0].data.len() + 1);
     }
 
@@ -834,7 +858,7 @@ mod tests {
         // Each as it goes on the wire and comes off it.
         let wire = |fr: &Fragment| {
             let mut w = Writer::new();
-            fr.write(&mut w, 0);
+            fr.write(&mut w, 0, None);
             Fragment::read(&mut Reader::new(&w.finish()))
                 .expect("read")
                 .0
