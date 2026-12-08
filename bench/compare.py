@@ -102,6 +102,7 @@ class Proxy:
         self.last_at = {"up": 0.0, "down": 0.0}
         self.inflight = {"up": 0, "down": 0}
         self.heap = []
+        self.order = 0
         self.lock = threading.Condition()
         self.stop = False
         threading.Thread(target=self._recv, daemon=True).start()
@@ -187,7 +188,10 @@ class Proxy:
                 at = max(at + self.jitter_rng.uniform(0, self.jitter), self.last_at[d])
                 self.last_at[d] = at
             self.inflight[d] += 1
-            heapq.heappush(self.heap, (at, id(data), d, data))
+            # In arrival order among datagrams due at the same moment
+            # (as jitter makes them): a link does not reorder.
+            self.order += 1
+            heapq.heappush(self.heap, (at, self.order, d, data))
             self.lock.notify()
 
     def _send(self):
