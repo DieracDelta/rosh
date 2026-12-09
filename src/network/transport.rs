@@ -155,6 +155,9 @@ pub struct Sender<S: SyncState> {
     expedite: bool,
     /// The instruction being sent has an empty diff: an ack, a heartbeat.
     ack_only: bool,
+    /// The instruction being sent carries nothing that was not sent
+    /// before.
+    again: bool,
     /// The datagrams sent lately: sequence number and when (ms), to tell
     /// what a datagram the peer reports missing was.
     sent_log: VecDeque<(u64, u64)>,
@@ -196,6 +199,7 @@ impl<S: SyncState> Sender<S> {
             restarts: 0,
             expedite: false,
             ack_only: false,
+            again: false,
             sent_log: VecDeque::new(),
             lossy_until: 0,
         }
@@ -454,7 +458,15 @@ impl<S: SyncState> Sender<S> {
         }
 
         let mut diff = self.current.diff_from(&self.sent[self.assumed].state);
-        self.attempt_prospective_resend_optimization(&mut diff);
+        // On a lossy link a frame that carries input or answers it stands
+        // on its own: built on a state only assumed delivered (a frame
+        // that went out once, where this one goes twice), it would be
+        // lost with that one.
+        let alone = self.expedite && self.redundant(1, now, conn);
+        self.attempt_prospective_resend_optimization(&mut diff, alone);
+        // Nothing new to say: this is what was sent before, again,
+        // because no ack came for it.
+        self.again = self.current.same_as(&self.back().state);
         // A large update builds on what the receiver is known to hold,
         // never on a state only assumed delivered: if that one was lost,
         // every fragment of this one would be for nothing.
@@ -485,15 +497,16 @@ impl<S: SyncState> Sender<S> {
         }
     }
 
-    fn attempt_prospective_resend_optimization(&mut self, proposed: &mut Vec<u8>) {
+    fn attempt_prospective_resend_optimization(&mut self, proposed: &mut Vec<u8>, alone: bool) {
         if self.assumed == 0 {
             return;
         }
         let resend = self.current.diff_from(&self.sent[0].state);
         // Resend from the known state if that is no bigger, or bigger by at
-        // most 100 bytes while still under 1000 bytes.
+        // most 100 bytes while still under 1000 bytes; or, under 1000
+        // bytes, whenever the frame should stand `alone`.
         if resend.len() <= proposed.len()
-            || (resend.len() < 1000 && resend.len() - proposed.len() < 100)
+            || (resend.len() < 1000 && (alone || resend.len() - proposed.len() < 100))
         {
             self.assumed = 0;
             *proposed = resend;
@@ -606,15 +619,15 @@ impl<S: SyncState> Sender<S> {
             self.no_base = false;
             let payload = w.finish();
             // On a lossy link a small instruction that carries input or
-            // answers it (a keystroke, its echo), and an ack, go out
-            // twice: losing one stalls typing for a retransmission
-            // timeout, and a second copy costs a few dozen bytes. Not a
-            // frame of a screen that keeps changing: the next frame makes
-            // a lost one good.
+            // answers it (a keystroke, its echo), an ack, and anything
+            // sent again for want of an ack go out twice: losing one
+            // stalls typing for a retransmission timeout, and a second
+            // copy costs a few dozen bytes. Not a frame of a screen that
+            // keeps changing: the next frame makes a lost one good.
             let copies = if frags.len() == 1
                 && f.total == 1
                 && f.data.len() <= SMALL_INSTRUCTION
-                && (self.expedite || self.ack_only)
+                && (self.expedite || self.ack_only || self.again)
                 && self.redundant(1, now, conn)
             {
                 2
