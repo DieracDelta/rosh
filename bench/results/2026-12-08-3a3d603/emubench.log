@@ -1,0 +1,3 @@
+emulate 16 MB (scrollback 0): 430.35619ms = 39 MB/s
+emulate 16 MB (scrollback 500): 743.657736ms = 23 MB/s
+2000 full-screen diffs: 413.9541ms (16511 KB)

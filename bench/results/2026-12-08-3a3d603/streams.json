@@ -62,36 +62,36 @@
   "rosh": [
    {
     "arrives_ms": {
-     "median": 62.0,
-     "p95": 220.0,
-     "worst": 470.0
+     "median": 56.0,
+     "p95": 128.0,
+     "worst": 185.0
     },
     "never": 0,
     "sent_kbytes_per_s": 64.2,
-    "wire_kbytes_per_s": 71.2,
-    "wire_pkts_per_s": 67.5
+    "wire_kbytes_per_s": 66.8,
+    "wire_pkts_per_s": 63.2
    },
    {
     "arrives_ms": {
-     "median": 58.0,
-     "p95": 215.0,
-     "worst": 501.0
+     "median": 56.0,
+     "p95": 133.0,
+     "worst": 278.0
     },
     "never": 0,
     "sent_kbytes_per_s": 64.2,
-    "wire_kbytes_per_s": 74.3,
-    "wire_pkts_per_s": 70.0
+    "wire_kbytes_per_s": 67.7,
+    "wire_pkts_per_s": 64.1
    },
    {
     "arrives_ms": {
-     "median": 60.0,
-     "p95": 168.0,
-     "worst": 470.0
+     "median": 56.0,
+     "p95": 127.0,
+     "worst": 186.0
     },
     "never": 0,
     "sent_kbytes_per_s": 64.2,
-    "wire_kbytes_per_s": 70.1,
-    "wire_pkts_per_s": 66.6
+    "wire_kbytes_per_s": 67.1,
+    "wire_pkts_per_s": 63.5
    }
   ]
  },
@@ -110,36 +110,36 @@
   "rosh": [
    {
     "arrives_ms": {
-     "median": 41091.0,
-     "p95": 48340.0,
-     "worst": 49090.0
+     "median": 19942.0,
+     "p95": 27210.0,
+     "worst": 29044.0
     },
     "never": 0,
     "sent_kbytes_per_s": 64.2,
-    "wire_kbytes_per_s": 379.4,
-    "wire_pkts_per_s": 315.0
+    "wire_kbytes_per_s": 189.6,
+    "wire_pkts_per_s": 157.6
    },
    {
     "arrives_ms": {
-     "median": 43485.0,
-     "p95": 49734.0,
-     "worst": 50484.0
+     "median": 18932.0,
+     "p95": 27345.0,
+     "worst": 29284.0
     },
     "never": 0,
     "sent_kbytes_per_s": 64.2,
-    "wire_kbytes_per_s": 337.1,
-    "wire_pkts_per_s": 279.9
+    "wire_kbytes_per_s": 188.6,
+    "wire_pkts_per_s": 156.7
    },
    {
     "arrives_ms": {
-     "median": 42209.0,
-     "p95": 48458.0,
-     "worst": 49208.0
+     "median": 17884.0,
+     "p95": 28387.0,
+     "worst": 29677.0
     },
     "never": 0,
     "sent_kbytes_per_s": 64.2,
-    "wire_kbytes_per_s": 368.2,
-    "wire_pkts_per_s": 305.7
+    "wire_kbytes_per_s": 197.7,
+    "wire_pkts_per_s": 164.2
    }
   ]
  },
@@ -158,36 +158,36 @@
   "rosh": [
    {
     "arrives_ms": {
-     "median": 65.0,
-     "p95": 157.0,
-     "worst": 262.0
+     "median": 64.0,
+     "p95": 80.0,
+     "worst": 336.0
     },
     "never": 0,
     "sent_kbytes_per_s": 64.2,
-    "wire_kbytes_per_s": 71.2,
-    "wire_pkts_per_s": 67.5
+    "wire_kbytes_per_s": 68.6,
+    "wire_pkts_per_s": 65.4
    },
    {
     "arrives_ms": {
      "median": 64.0,
-     "p95": 78.0,
-     "worst": 180.0
+     "p95": 117.0,
+     "worst": 367.0
     },
     "never": 0,
     "sent_kbytes_per_s": 64.2,
-    "wire_kbytes_per_s": 69.3,
-    "wire_pkts_per_s": 65.8
+    "wire_kbytes_per_s": 68.9,
+    "wire_pkts_per_s": 65.7
    },
    {
     "arrives_ms": {
-     "median": 65.0,
-     "p95": 157.0,
-     "worst": 262.0
+     "median": 64.0,
+     "p95": 116.0,
+     "worst": 366.0
     },
     "never": 0,
     "sent_kbytes_per_s": 64.2,
-    "wire_kbytes_per_s": 71.2,
-    "wire_pkts_per_s": 67.5
+    "wire_kbytes_per_s": 68.9,
+    "wire_pkts_per_s": 65.7
    }
   ]
  },
@@ -206,36 +206,36 @@
   "rosh": [
    {
     "arrives_ms": {
-     "median": 42.0,
+     "median": 41.0,
      "p95": 50.0,
-     "worst": 278.0
+     "worst": 293.0
     },
     "never": 0,
     "sent_kbytes_per_s": 4.0,
-    "wire_kbytes_per_s": 4.8,
-    "wire_pkts_per_s": 16.7
+    "wire_kbytes_per_s": 6.1,
+    "wire_pkts_per_s": 16.9
    },
    {
     "arrives_ms": {
-     "median": 42.0,
+     "median": 41.0,
      "p95": 50.0,
-     "worst": 278.0
+     "worst": 293.0
     },
     "never": 0,
     "sent_kbytes_per_s": 4.0,
-    "wire_kbytes_per_s": 4.8,
-    "wire_pkts_per_s": 16.7
+    "wire_kbytes_per_s": 6.1,
+    "wire_pkts_per_s": 16.9
    },
    {
     "arrives_ms": {
-     "median": 42.0,
+     "median": 41.0,
      "p95": 50.0,
-     "worst": 278.0
+     "worst": 293.0
     },
     "never": 0,
     "sent_kbytes_per_s": 4.0,
-    "wire_kbytes_per_s": 4.8,
-    "wire_pkts_per_s": 16.7
+    "wire_kbytes_per_s": 6.2,
+    "wire_pkts_per_s": 16.9
    }
   ]
  },
@@ -254,36 +254,36 @@
   "rosh": [
    {
     "arrives_ms": {
-     "median": 756.0,
-     "p95": 2080.0,
-     "worst": 2403.0
+     "median": 249.0,
+     "p95": 706.0,
+     "worst": 1306.0
     },
     "never": 0,
     "sent_kbytes_per_s": 4.0,
-    "wire_kbytes_per_s": 3.9,
-    "wire_pkts_per_s": 4.1
+    "wire_kbytes_per_s": 6.2,
+    "wire_pkts_per_s": 18.0
    },
    {
     "arrives_ms": {
-     "median": 756.0,
-     "p95": 2081.0,
-     "worst": 2405.0
+     "median": 249.0,
+     "p95": 706.0,
+     "worst": 1306.0
     },
     "never": 0,
     "sent_kbytes_per_s": 4.0,
-    "wire_kbytes_per_s": 3.9,
-    "wire_pkts_per_s": 4.1
+    "wire_kbytes_per_s": 6.3,
+    "wire_pkts_per_s": 18.0
    },
    {
     "arrives_ms": {
-     "median": 759.0,
-     "p95": 2083.0,
-     "worst": 2406.0
+     "median": 249.0,
+     "p95": 706.0,
+     "worst": 1306.0
     },
     "never": 0,
     "sent_kbytes_per_s": 4.0,
-    "wire_kbytes_per_s": 3.9,
-    "wire_pkts_per_s": 4.1
+    "wire_kbytes_per_s": 6.3,
+    "wire_pkts_per_s": 18.1
    }
   ]
  }

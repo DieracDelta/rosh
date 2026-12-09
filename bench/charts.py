@@ -96,8 +96,11 @@ def pairs(title, subtitle, rows, first="mosh 1.4", gain=None):
         ratio = mosh / rosh
         said = (gain(mosh, rosh) if gain
                 else rf"{ratio:.1f}$\times$" if ratio >= 1.15
-                else rf"{(1 - rosh / mosh) * 100:.0f}\% less")
-        out.append(rf"\node[anchor=east,inner sep=0,font=\Large\bfseries,text=rosh] at ({width},{y - 0.22:.2f}) {{{said}}};")
+                else rf"{(1 - rosh / mosh) * 100:.0f}\% less" if ratio >= 1.005
+                else "level" if ratio > 0.995
+                else rf"{(rosh / mosh - 1) * 100:.0f}\% more")
+        color = "rosh" if gain or ratio >= 1.005 else "soft"
+        out.append(rf"\node[anchor=east,inner sep=0,font=\Large\bfseries,text={color}] at ({width},{y - 0.22:.2f}) {{{said}}};")
     out.append(r"\end{tikzpicture}")
     return "\n".join(out)
 
@@ -234,12 +237,12 @@ def more(run, out):
             "Key to echo, local echo off, on links that fade as radio does. "
             "Each row on its own scale.",
             [
+                ("Good LTE", "typical keystroke (median)",
+                 e("typing_lte", "mosh", "median"), e("typing_lte", "rosh", "median"), "ms"),
                 ("Good LTE", "slow keystrokes (95th percentile)",
                  e("typing_lte", "mosh", "p95"), e("typing_lte", "rosh", "p95"), "ms"),
                 ("Two bars", "typical keystroke (median)",
                  e("typing_bad", "mosh", "median"), e("typing_bad", "rosh", "median"), "ms"),
-                ("Two bars", "slow keystrokes (95th percentile)",
-                 e("typing_bad", "mosh", "p95"), e("typing_bad", "rosh", "p95"), "ms"),
             ]))
     if streams:
         a = lambda w, part: nested(streams, w, "rosh", "arrives_ms", part)  # noqa: E731
@@ -247,8 +250,7 @@ def more(run, out):
         # jitter (compare.py's LINKS).
         write(out, "audio", pairs(
             "Audio arrives as fast as the link can carry it",
-            "60 ms frames of speech through a forwarded connection: when the typical frame "
-            "arrives, against the link's own delay.",
+            "60 ms frames of speech through a forwarded connection: when the typical frame arrives.",
             [
                 ("Good LTE", "60 to 100 ms round trip, short fades",
                  40, a("codec_up_lte", "median"), "ms"),
