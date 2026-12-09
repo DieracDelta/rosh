@@ -86,6 +86,8 @@ const CULLED_BASE_RESENDS: u32 = 3;
 /// An instruction of at most this many bytes is sent twice on a lossy
 /// link.
 const SMALL_INSTRUCTION: usize = 200;
+/// Instructions kept for a state still arriving, at most.
+const WAITING_MAX: usize = 64;
 /// Datagrams remembered for [`Sender::on_loss`].
 const SENT_LOG: usize = 256;
 
@@ -151,6 +153,8 @@ pub struct Sender<S: SyncState> {
     /// The next frame carries input or answers it
     /// ([`Transport::expedite`]).
     expedite: bool,
+    /// The instruction being sent has an empty diff: an ack, a heartbeat.
+    ack_only: bool,
     /// The datagrams sent lately: sequence number and when (ms), to tell
     /// what a datagram the peer reports missing was.
     sent_log: VecDeque<(u64, u64)>,
@@ -191,6 +195,7 @@ impl<S: SyncState> Sender<S> {
             last_restart: None,
             restarts: 0,
             expedite: false,
+            ack_only: false,
             sent_log: VecDeque::new(),
             lossy_until: 0,
         }
@@ -314,10 +319,16 @@ impl<S: SyncState> Sender<S> {
                 self.in_flight = None;
             } else if inf.missing.is_some() {
                 self.next_send_time = Some(Self::report_due(inf, conn));
-            } else if self.next_send_time.is_some() {
-                // Hold new diffs until the large one is acknowledged or
-                // times out.
-                self.next_send_time = Some(inf.sent_at + conn.rto() + ACK_DELAY);
+            } else if let Some(t) = self.next_send_time {
+                // Another large diff waits until this one is acknowledged
+                // or times out; a small one goes behind it when it is
+                // due (`send_behind`).
+                let timeout = inf.sent_at + conn.rto() + ACK_DELAY;
+                self.next_send_time = Some(if self.current.same_as(&self.back().state) {
+                    timeout
+                } else {
+                    t.min(timeout)
+                });
             }
         }
 
@@ -393,9 +404,13 @@ impl<S: SyncState> Sender<S> {
                 return;
             }
             if !timed_out {
+                let last = inf.fragments.last().cloned();
+                if send_due && self.send_behind(now, conn, out) {
+                    return;
+                }
                 if ack_due {
                     // Acks ride on instructions: repeat the last fragment.
-                    if let Some(last) = inf.fragments.last().cloned() {
+                    if let Some(last) = last {
                         self.emit(&[last], now, conn, out);
                     }
                     if let Some(f) = &mut self.in_flight {
@@ -529,6 +544,7 @@ impl<S: SyncState> Sender<S> {
         conn: &mut Connection,
         out: &mut Vec<Vec<u8>>,
     ) {
+        self.ack_only = diff.is_empty();
         let inst = Instruction {
             old_num,
             new_num,
@@ -589,13 +605,16 @@ impl<S: SyncState> Sender<S> {
             );
             self.no_base = false;
             let payload = w.finish();
-            // On a lossy link a small instruction on its own (a
-            // keystroke, its echo, an ack) goes out twice: losing it
-            // stalls typing for a retransmission timeout, and a second
-            // copy costs a few dozen bytes.
+            // On a lossy link a small instruction that carries input or
+            // answers it (a keystroke, its echo), and an ack, go out
+            // twice: losing one stalls typing for a retransmission
+            // timeout, and a second copy costs a few dozen bytes. Not a
+            // frame of a screen that keeps changing: the next frame makes
+            // a lost one good.
             let copies = if frags.len() == 1
                 && f.total == 1
                 && f.data.len() <= SMALL_INSTRUCTION
+                && (self.expedite || self.ack_only)
                 && self.redundant(1, now, conn)
             {
                 2
@@ -678,6 +697,35 @@ impl<S: SyncState> Sender<S> {
         }
     }
 
+    /// Sends what has changed since the last state sent, if that fits a
+    /// datagram, behind a large instruction still in flight; the
+    /// receiver keeps it until the large one is whole.
+    ///
+    /// Everything used to wait for the large one's acknowledgment. For a
+    /// screen that cost a frame or two. For a stream (a forwarded
+    /// connection) it was a trap: what piled up during the wait made the
+    /// next instruction large as well, and the stream went on in one
+    /// batch per round trip for good, each piece late by up to a round
+    /// trip and more.
+    fn send_behind(&mut self, now: u64, conn: &mut Connection, out: &mut Vec<Vec<u8>>) -> bool {
+        let last = self.sent.len() - 1;
+        if self.current.same_as(&self.sent[last].state) {
+            return false;
+        }
+        let diff = self.current.diff_from(&self.sent[last].state);
+        if diff.is_empty() {
+            return false;
+        }
+        self.assumed = last;
+        if self.is_large(&diff, conn) {
+            return false;
+        }
+        self.send_to_receiver(diff, now, conn, out);
+        self.expedite = false;
+        self.mindelay_clock = None;
+        true
+    }
+
     /// The number of the state a send now would make.
     fn next_num(&self) -> u64 {
         if self.shutdown_in_progress {
@@ -750,6 +798,9 @@ pub struct Transport<L: SyncState, R: SyncState> {
     assembler: Assembler,
     receiver_quench_timer: u64,
     last_receiver_state: R,
+    /// Instructions that arrived before the state they build on, which a
+    /// large instruction still arriving will make.
+    waiting: Vec<Instruction>,
 }
 
 impl<L: SyncState, R: SyncState> Transport<L, R> {
@@ -767,6 +818,7 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
             assembler: Assembler::default(),
             receiver_quench_timer: 0,
             last_receiver_state: remote,
+            waiting: Vec::new(),
         }
     }
 
@@ -997,15 +1049,53 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
         }
         // Need the reference state (security-sensitive: this is how
         // idempotency is enforced).
-        let Some(reference) = self.received.iter().find(|s| s.num == inst.old_num) else {
-            // What made that state never arrived: say so at once. (Not
-            // for an instruction from the past, whose states we have let
-            // go of: that is a datagram late or played back.)
-            if fresh && self.received.back().is_some_and(|s| inst.new_num > s.num) {
-                self.sender.no_base = true;
-                self.sender.next_ack_time = now;
+        let mut next = Some(inst);
+        while let Some(inst) = next.take() {
+            if !self.apply(inst, multi, fresh, now, &mut outcome)? {
+                break;
             }
-            return Ok(outcome);
+            // What was waiting for this state can be applied now.
+            let newest = self.received.back().map_or(0, |s| s.num);
+            self.waiting.retain(|w| w.new_num > newest);
+            if let Some(at) = self.waiting.iter().position(|w| w.old_num == newest) {
+                next = Some(self.waiting.swap_remove(at));
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Applies `inst` to the state it builds on. Returns whether that made
+    /// the newest state.
+    fn apply(
+        &mut self,
+        inst: Instruction,
+        multi: bool,
+        fresh: bool,
+        now: u64,
+        outcome: &mut RecvOutcome,
+    ) -> Result<bool, TransportError> {
+        let Some(reference) = self.received.iter().find(|s| s.num == inst.old_num) else {
+            // An instruction from the past, whose states we have let go
+            // of: a datagram late or played back. Nothing to say to it.
+            if !fresh || !self.received.back().is_some_and(|s| inst.new_num > s.num) {
+                return Ok(false);
+            }
+            // A large instruction is still arriving: most likely that is
+            // what makes the state this one builds on (small instructions
+            // are sent behind a large one, not held back for it). Keep
+            // this one until then.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let recent = 2 * self.conn.srtt() as u64 + 200;
+            if self.assembler.in_progress(now, recent) && self.waiting.len() < WAITING_MAX {
+                if !self.waiting.iter().any(|w| w.new_num == inst.new_num) {
+                    self.waiting.push(inst);
+                }
+                return Ok(false);
+            }
+            // What made that state never arrived: say so at once.
+            self.sender.no_base = true;
+            self.sender.next_ack_time = now;
+            return Ok(false);
         };
         let mut new_state = reference.state.clone();
         if !inst.diff.is_empty() {
@@ -1019,7 +1109,7 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
         }
         if self.received.len() > MAX_RECEIVED_STATES {
             if now < self.receiver_quench_timer {
-                return Ok(outcome);
+                return Ok(false);
             }
             self.receiver_quench_timer = now + 15_000;
         }
@@ -1032,7 +1122,7 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
         if let Some(pos) = self.received.iter().position(|s| s.num > ts.num) {
             // Out-of-order arrival: insert, but do not ack or announce.
             self.received.insert(pos, ts);
-            return Ok(outcome);
+            return Ok(false);
         }
         self.received.push_back(ts);
         self.sender.ack_num = inst.new_num;
@@ -1040,13 +1130,13 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
         if !inst.diff.is_empty() {
             self.sender.pending_data_ack = true;
             if multi {
-                // The sender holds newer updates back until a large one
-                // is acknowledged: tell it now, not after ACK_DELAY.
+                // The sender holds other large updates back until this
+                // one is acknowledged: tell it now, not after ACK_DELAY.
                 self.sender.next_ack_time = self.sender.next_ack_time.min(now + REPORT_DELAY);
             }
         }
         outcome.new_state = true;
-        Ok(outcome)
+        Ok(true)
     }
 
     /// The next frame carries the user's input, or answers it: it goes

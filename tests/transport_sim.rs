@@ -154,10 +154,12 @@ impl Sim {
                         UserEvent::Channel(_) | UserEvent::Color { .. } => {}
                     }
                 }
-                // Like the real server: only input frames get echo acks.
+                // Like the real server: only input frames get echo acks,
+                // and the frame that answers input does not wait.
                 if had_input {
                     let n = self.server.remote_state_num();
                     self.terminal.register_input_frame(n, now);
+                    self.server.expedite();
                 }
                 self.server.set_current_state(self.terminal.clone());
             }
@@ -610,9 +612,13 @@ fn one_small_datagram_lost_is_enough_to_know_the_link() {
     for _ in 0..1000 {
         sim.step();
     }
-    // Now with repair packets behind them: two groups, two each.
+    // Now with repair packets behind them: two groups, two each (and an
+    // ack more or less, as it falls).
     let protected = datagrams_for(&mut sim, &big_screen_text(w, h, 2));
-    assert_eq!(protected, plain + 4, "{plain} datagrams, then {protected}");
+    assert!(
+        (plain + 3..=plain + 5).contains(&protected),
+        "{plain} datagrams, then {protected}"
+    );
 }
 
 #[test]
@@ -630,6 +636,7 @@ fn typing_on_a_lossy_link_rarely_waits_for_a_timeout() {
         sim.client
             .current_state_mut()
             .push_bytes(&[b'a' + (i % 26) as u8]);
+        sim.client.expedite();
         let start = sim.now;
         while sim.received_input.len() <= i || !sim.converged() {
             sim.step();
@@ -679,6 +686,147 @@ fn a_frame_that_answers_input_does_not_wait_out_the_frame_interval() {
     let expedited = gap(&mut sim, true);
     assert!((38..=42).contains(&paced), "paced {paced} ms");
     assert!(expedited <= 21, "expedited {expedited} ms");
+}
+
+/// A stream through the server: one record of `size` bytes that do not
+/// compress every `period` ms, for `count` records. `stall` drops
+/// everything on its way to the client for a while (from, to, in ms).
+/// Returns how long each record took to arrive.
+fn stream(sim: &mut Sim, size: u64, period: u64, count: u64, stall: (u64, u64)) -> Vec<u64> {
+    use rosh::channel::ChanEvent;
+    let start = sim.now;
+    let mut rng = Rng(77);
+    let mut sent_at = Vec::new();
+    let mut took = Vec::new();
+    while (took.len() as u64) < count {
+        let t = sim.now - start;
+        if t.is_multiple_of(period) && (sent_at.len() as u64) < count {
+            let data: Vec<u8> = (0..size).map(|_| rng.next() as u8).collect();
+            sim.terminal.push_channel(ChanEvent::Data {
+                id: 3,
+                data: data.into(),
+            });
+            sim.server.set_current_state(sim.terminal.clone());
+            sim.server.expedite();
+            sent_at.push(sim.now);
+        }
+        sim.step();
+        if (stall.0..stall.1).contains(&t) {
+            sim.down.queue.clear();
+        }
+        let arrived = sim.client.latest_remote().state.channel_end();
+        while (took.len() as u64) < arrived {
+            took.push(sim.now - sent_at[took.len()]);
+        }
+        sim.client.rationalize_remote();
+        let acked = sim.server.acked_state().channel_end();
+        sim.terminal.trim_channel(acked);
+        assert!(t < 120_000, "the stream stopped: {took:?}");
+    }
+    took
+}
+
+#[test]
+fn a_stream_arrives_as_fast_as_the_link_carries_it() {
+    // A record every 60 ms over 450 ms of round trip: each arrives one
+    // trip later, not at the next frame the round trip allows (225 ms
+    // apart).
+    let delay = 225;
+    let mut sim = Sim::new(80, 24, delay, 0.0, 3);
+    sim.run_until_converged(10_000);
+    for _ in 0..3000 {
+        sim.step();
+    }
+    let took = stream(&mut sim, 200, 60, 50, (0, 0));
+    assert!(
+        took.iter().all(|&t| t <= delay + 30),
+        "records took {took:?}"
+    );
+}
+
+#[test]
+fn a_stream_gets_back_to_its_pace_after_a_stall() {
+    // The link stalls for most of a second. What piled up takes several
+    // datagrams, and used to make every record after it wait for that
+    // instruction's ack: what piled up during that wait was several
+    // datagrams again, and so on for good, a batch per round trip.
+    let delay = 225;
+    let mut sim = Sim::new(80, 24, delay, 0.0, 3);
+    sim.run_until_converged(10_000);
+    for _ in 0..3000 {
+        sim.step();
+    }
+    let took = stream(&mut sim, 200, 60, 150, (1000, 1800));
+    let late = &took[100..];
+    assert!(
+        late.iter().all(|&t| t <= delay + 30),
+        "long after the stall records took {late:?}"
+    );
+}
+
+#[test]
+fn small_updates_follow_a_large_one_without_waiting_for_its_ack() {
+    let (w, h) = (200, 60);
+    let delay = 200;
+    let mut sim = Sim::new(w, h, delay, 0.0, 3);
+    sim.run_until_converged(10_000);
+    for _ in 0..3000 {
+        sim.step();
+    }
+    // A full redraw, and a small change 20 ms behind it: on screen one
+    // trip later, not after the redraw's ack has made the trip back.
+    sim.host_output(&big_screen_text(w, h, 5));
+    for _ in 0..20 {
+        sim.step();
+    }
+    sim.host_output(b"\x1b[1;1Hsmall");
+    let took = sim.run_until_converged(10_000);
+    assert!(took <= delay + 40, "the small change took {took} ms");
+
+    // The same with a fragment of the redraw lost: the small change
+    // waits at the client for the fragment to be sent again, and nothing
+    // starts over.
+    for _ in 0..3000 {
+        sim.step();
+    }
+    sim.host_output(&big_screen_text(w, h, 6));
+    let sent = sim.down_count;
+    while sim.down_count == sent {
+        sim.step();
+    }
+    sim.down.queue.remove(3);
+    for _ in 0..20 {
+        sim.step();
+    }
+    sim.host_output(b"\x1b[2;1Hsmall again");
+    let took = sim.run_until_converged(10_000);
+    // The report makes the trip back, the fragment the trip out.
+    assert!(took <= 3 * delay + 60, "with a fragment lost: {took} ms");
+    assert_eq!(sim.server.restarts(), 0);
+}
+
+#[test]
+fn only_what_answers_input_goes_twice_on_a_lossy_link() {
+    let mut sim = Sim::new(80, 24, 40, 0.0, 3);
+    sim.run_until_converged(10_000);
+    for _ in 0..1000 {
+        sim.step();
+    }
+    lose_update(&mut sim, b"\x1b[1;1Hx");
+    sim.run_until_converged(10_000);
+    for _ in 0..1000 {
+        sim.step();
+    }
+    // The link is known to be lossy now. A frame of a screen that keeps
+    // changing goes once: the next frame makes a lost one good.
+    let once = datagrams_for(&mut sim, b"\x1b[3;1Hscreen");
+    for _ in 0..1000 {
+        sim.step();
+    }
+    // One that answers input goes twice.
+    sim.server.expedite();
+    let twice = datagrams_for(&mut sim, b"\x1b[4;1Hecho");
+    assert_eq!((once, twice), (1, 2));
 }
 
 #[test]

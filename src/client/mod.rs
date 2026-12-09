@@ -791,6 +791,7 @@ impl Client {
         }
         for ev in self.mux.take_outgoing() {
             self.net.current_state_mut().push_channel(ev);
+            self.net.expedite();
         }
     }
 
