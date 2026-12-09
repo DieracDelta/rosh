@@ -28,6 +28,19 @@ pub fn session_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
+/// Whether `dir` is a directory of ours that nobody else can put anything
+/// in. A socket anywhere else may be another user's: answering `ATTACH`
+/// with a server of their own, they would have our client typing into
+/// their program.
+fn trusted(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(dir).is_ok_and(|meta| {
+        meta.is_dir()
+            && meta.uid() == rustix::process::getuid().as_raw()
+            && meta.mode() & 0o022 == 0
+    })
+}
+
 /// Status line of a session, as returned by `INFO`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
@@ -155,6 +168,7 @@ pub fn list_sessions() -> Vec<(PathBuf, SessionInfo)> {
     let mut out = Vec::new();
     let entries = session_dirs()
         .into_iter()
+        .filter(|d| trusted(d))
         .filter_map(|d| std::fs::read_dir(d).ok())
         .flatten();
     for e in entries.flatten() {
@@ -244,6 +258,31 @@ pub fn attach(path: &Path) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_our_own_closed_directories_hold_sessions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rosh-trust-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).expect("mkdir");
+        let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m));
+        mode(0o700).expect("chmod");
+        assert!(trusted(&dir));
+        // Anyone could have put a socket in these.
+        for open in [0o777, 0o770, 0o702] {
+            mode(open).expect("chmod");
+            assert!(!trusted(&dir), "{open:o}");
+        }
+        mode(0o700).expect("chmod");
+        // Not through a link either (someone else's directory behind it).
+        let link = dir.with_extension("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&dir, &link).expect("symlink");
+        assert!(!trusted(&link));
+        assert!(!trusted(&dir.join("missing")));
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn info_roundtrip_and_choice() {

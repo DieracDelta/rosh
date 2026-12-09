@@ -275,8 +275,17 @@ fn keep_stderr(
         .ok()
 }
 
+/// A host that ssh would read as an option (`-oProxyCommand=...`): refused,
+/// whoever put it together.
+fn option_like(host: &str) -> bool {
+    host.starts_with('-')
+}
+
 /// `ssh -G host`: ssh's effective configuration for the host.
 fn ssh_g(o: &BootstrapOptions) -> Option<String> {
+    if option_like(&o.host) {
+        return None;
+    }
     let (prog, args) = o.ssh.split_first()?;
     let out = Command::new(prog)
         .args(args)
@@ -328,6 +337,9 @@ impl ServerMissing {
 /// Fails if ssh fails, the server does not start, or the address cannot be
 /// determined.
 pub fn start(o: &BootstrapOptions) -> Result<Connect> {
+    if option_like(&o.host) {
+        bail!("not a host name: {}", o.host);
+    }
     let (prog, args) = o
         .ssh
         .split_first()
@@ -438,6 +450,27 @@ pub fn start(o: &BootstrapOptions) -> Result<Connect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_that_reads_as_an_ssh_option_is_refused() {
+        let o = BootstrapOptions {
+            // Would run on this machine, were it handed to ssh.
+            ssh: vec!["false".into()],
+            server: "rosh-server".into(),
+            host: "-oProxyCommand=touch /tmp/rosh-must-not-exist".into(),
+            port: None,
+            command: Vec::new(),
+            remote_ip: RemoteIp::Ssh,
+            addr: None,
+            family: None,
+            scrollback: true,
+            attach: None,
+            no_pty: false,
+        };
+        let err = start(&o).err().expect("refused").to_string();
+        assert!(err.contains("not a host name"), "{err}");
+        assert!(ssh_g(&o).is_none());
+    }
 
     #[test]
     fn quoting() {

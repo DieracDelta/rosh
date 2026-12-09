@@ -164,13 +164,20 @@ impl Session {
         let mut out = Vec::with_capacity(plaintext.len() + OVERHEAD);
         out.extend_from_slice(&header.to_be_bytes());
         out.extend_from_slice(plaintext);
-        // Encrypting a buffer that fits in memory cannot fail for this AEAD.
-        let tag = self
-            .cipher
-            .encrypt_in_place_detached(&Self::nonce(direction, seq), &[], &mut out[HEADER_LEN..])
-            .unwrap_or_default();
-        out.extend_from_slice(&tag);
-        out
+        // Encrypting a buffer that fits in memory cannot fail for this
+        // AEAD; if it ever did, nothing goes out (an empty datagram is
+        // dropped by the peer), least of all the plaintext.
+        match self.cipher.encrypt_in_place_detached(
+            &Self::nonce(direction, seq),
+            &[],
+            &mut out[HEADER_LEN..],
+        ) {
+            Ok(tag) => {
+                out.extend_from_slice(&tag);
+                out
+            }
+            Err(_) => Vec::new(),
+        }
     }
 
     /// Authenticate and decrypt a datagram. `expected_seq` is the next

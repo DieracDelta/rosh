@@ -15,7 +15,7 @@ use rosh::crypto::Key;
     name = "rosh",
     version,
     about = "Mobile shell: a roaming, loss-tolerant remote terminal with local echo",
-    after_help = "Examples:\n  rosh user@host\n  rosh --ssh 'ssh -p 2222' host -- tmux attach\n  ROSH_KEY=... rosh --connect 203.0.113.5:60001\n  env $(rosh --bootstrap host) rosh host    # start the server first, then connect"
+    after_help = "Examples:\n  rosh user@host\n  rosh --ssh 'ssh -p 2222' host -- tmux attach\n  ROSH_KEY=... rosh --connect 203.0.113.5:60001\n  (export $(rosh --bootstrap host); rosh host)    # start the server first, then connect\n\nA session key is for one run of the client: to connect again (the client\nwas killed, the machine rebooted) use --attach, which gets a new one."
 )]
 struct Cli {
     /// [user@]host to connect to (anything ssh accepts, including aliases).

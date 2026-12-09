@@ -914,12 +914,20 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
             new_state: false,
             roamed: rx.roamed,
         };
+        // What a datagram says about our own sending (its ack, its
+        // report, its flags) counts once, in order. One that arrives
+        // again or late has nothing new to say, and someone who recorded
+        // a "send that again" could otherwise replay it for as long as
+        // they liked. (What it carries is still applied if it is of use:
+        // that is idempotent.)
+        let fresh = !rx.out_of_order;
         let mut r = Reader::new(&rx.payload);
         let ack_field = r.varint()?;
         let ack_num = decode_ack(ack_field >> 1);
         if ack_field & 1 == 1 {
             let report = Report::read(&mut r)?;
-            if let Some(inf) = &mut self.sender.in_flight
+            if fresh
+                && let Some(inf) = &mut self.sender.in_flight
                 && inf.fragments.first().is_some_and(|f| f.id == report.id)
                 && report.have.len() == inf.fragments.len()
             {
@@ -949,15 +957,17 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
             }
         }
         let (frag, flags, loss) = Fragment::read(&mut r)?;
-        if flags & FLAG_NO_BASE != 0 {
-            self.sender.restart_from_acked(now, &self.conn);
-        }
-        if let Some((first, count)) = loss {
-            self.sender.on_loss(first, count, now);
+        if fresh {
+            if flags & FLAG_NO_BASE != 0 {
+                self.sender.restart_from_acked(now, &self.conn);
+            }
+            if let Some((first, count)) = loss {
+                self.sender.on_loss(first, count, now);
+            }
+            self.sender.process_acknowledgment_through(ack_num);
         }
         let last = frag.ends_burst();
         let multi = frag.id != SINGLE_ID;
-        self.sender.process_acknowledgment_through(ack_num);
 
         // A resend of something we already have means our ack was lost:
         // repeat it soon rather than at the next heartbeat.
@@ -971,7 +981,7 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
         }
         self.sender.report = report;
         let Some(inst) = assembled? else {
-            if reack {
+            if reack && fresh {
                 self.sender.schedule_reack(now);
             }
             return Ok(outcome);
@@ -980,7 +990,7 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
         // Already have it?
         if self.received.iter().any(|s| s.num == inst.new_num) {
             reack |= !inst.diff.is_empty();
-            if reack {
+            if reack && fresh {
                 self.sender.schedule_reack(now);
             }
             return Ok(outcome);
@@ -988,9 +998,13 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
         // Need the reference state (security-sensitive: this is how
         // idempotency is enforced).
         let Some(reference) = self.received.iter().find(|s| s.num == inst.old_num) else {
-            // What made that state never arrived: say so at once.
-            self.sender.no_base = true;
-            self.sender.next_ack_time = now;
+            // What made that state never arrived: say so at once. (Not
+            // for an instruction from the past, whose states we have let
+            // go of: that is a datagram late or played back.)
+            if fresh && self.received.back().is_some_and(|s| inst.new_num > s.num) {
+                self.sender.no_base = true;
+                self.sender.next_ack_time = now;
+            }
             return Ok(outcome);
         };
         let mut new_state = reference.state.clone();

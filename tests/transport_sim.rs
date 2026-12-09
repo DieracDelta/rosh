@@ -680,3 +680,49 @@ fn a_frame_that_answers_input_does_not_wait_out_the_frame_interval() {
     assert!((38..=42).contains(&paced), "paced {paced} ms");
     assert!(expedited <= 21, "expedited {expedited} ms");
 }
+
+#[test]
+fn a_datagram_played_back_says_nothing_twice() {
+    // Someone on the path records what the client sends, among it the
+    // datagram that says "I cannot apply that, send it again", and plays
+    // it all back, over and over. It all authenticates. It must not make
+    // the server send anything again.
+    let (w, h) = (80, 24);
+    let mut sim = Sim::new(w, h, 40, 0.0, 3);
+    sim.run_until_converged(10_000);
+    for _ in 0..1000 {
+        sim.step();
+    }
+    lose_update(&mut sim, &noise_rows(w, 0..5, 1));
+    sim.host_output(b"\x1b[10;1Hnext");
+    let mut recorded: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..2000 {
+        for (_, d) in &sim.up.queue {
+            if !recorded.contains(d) {
+                recorded.push(d.clone());
+            }
+        }
+        sim.step();
+    }
+    assert!(sim.converged());
+    assert_eq!(sim.server.restarts(), 1);
+    assert!(!recorded.is_empty());
+
+    let sent = sim.down_count;
+    for round in 0..20 {
+        for d in &recorded {
+            sim.up.queue.push_back((sim.now + 1, d.clone()));
+        }
+        for _ in 0..100 {
+            sim.step();
+        }
+        assert_eq!(sim.server.restarts(), 1, "round {round}");
+    }
+    assert!(sim.converged());
+    // Two seconds of heartbeats at most, not answers to what was played.
+    assert!(
+        sim.down_count - sent <= 2,
+        "{} datagrams",
+        sim.down_count - sent
+    );
+}
