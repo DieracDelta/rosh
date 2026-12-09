@@ -1,6 +1,5 @@
 # NixOS module: `programs.rosh.enable = true;` installs rosh and rosh-server
 # and opens the UDP ports rosh-server listens on.
-self:
 {
   config,
   lib,
@@ -16,8 +15,10 @@ in
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-      defaultText = lib.literalExpression "rosh.packages.\${system}.default";
+      # Built by the system's own nixpkgs (or taken from it, where the
+      # overlay is applied).
+      default = pkgs.rosh or (pkgs.callPackage ./package.nix { });
+      defaultText = lib.literalExpression "pkgs.rosh or (pkgs.callPackage ./package.nix { })";
       description = "The rosh package (provides `rosh` and `rosh-server`).";
     };
 

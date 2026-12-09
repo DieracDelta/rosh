@@ -119,20 +119,34 @@ ROSH CONNECT 60001 ab3...Kq
 client$ ROSH_KEY=ab3...Kq rosh --connect 203.0.113.5:60001
 ```
 
-## NixOS
+## Nix
+
+Add the overlay to your nixpkgs: `pkgs.rosh` (both programs) is then built
+by your nixpkgs, with its Rust. None of this flake's own inputs is used or
+fetched for that; `inputs.rosh.inputs.nixpkgs.follows = "nixpkgs"` keeps
+them out of your lock file as well.
 
 ```nix
 {
   inputs.rosh.url = "git+https://forgejo.desktop.restivo.me/jrestivo/rosh.git";
+  # nixpkgs.overlays = [ rosh.overlays.default ];
+  # environment.systemPackages = [ pkgs.rosh ];
+}
+```
+
+On NixOS the module does that and opens the firewall:
+
+```nix
   # in a nixosSystem's modules:
   #   rosh.nixosModules.default
   #   { programs.rosh.enable = true; }   # installs rosh + rosh-server, opens UDP 60001-60999
-}
 ```
 
 `programs.rosh.openFirewall` (default true), `programs.rosh.firewallInterfaces`
 (e.g. `[ "tailscale0" ]`; empty means all interfaces) and
-`programs.rosh.portRange` control the firewall; `overlays.default` adds `pkgs.rosh`.
+`programs.rosh.portRange` control the firewall. The module builds rosh from
+the system's own `pkgs` too (it uses `pkgs.rosh` where the overlay is
+applied).
 
 ## Building
 

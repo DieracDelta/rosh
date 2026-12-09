@@ -1,39 +1,62 @@
 {
   description = "rosh: a mobile shell (mosh-style) in Rust";
 
+  # To use rosh, add `overlays.default` to your nixpkgs' overlays: `pkgs.rosh`
+  # is then built by your nixpkgs, with its Rust, and none of the inputs
+  # below is fetched. (`nixosModules.default` does the same from the
+  # system's pkgs.) The inputs are for working on rosh: `packages`, the dev
+  # shell, the checks.
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    oxalica-overlay.url = "github:oxalica/rust-overlay";
-    flake-parts = {
-      url = "github:hercules-ci/flake-parts";
-      inputs.nixpkgs-lib.follows = "nixpkgs";
+    oxalica-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
     };
   };
 
   outputs =
-    inputs@{ flake-parts, ... }:
-    flake-parts.lib.mkFlake { inherit inputs; } {
+    {
+      self,
+      nixpkgs,
+      oxalica-overlay,
+    }:
+    let
       systems = [
         "aarch64-darwin"
         "aarch64-linux"
         "x86_64-darwin"
         "x86_64-linux"
       ];
-
-      flake = {
-        nixosModules.default = import ./nixos-module.nix inputs.self;
-        overlays.default = final: _prev: {
-          rosh = inputs.self.packages.${final.stdenv.hostPlatform.system}.default;
-        };
+      perSystem =
+        f:
+        nixpkgs.lib.genAttrs systems (
+          system:
+          f (
+            import nixpkgs {
+              inherit system;
+              overlays = [
+                self.overlays.default
+                oxalica-overlay.overlays.default
+              ];
+            }
+          )
+        );
+    in
+    {
+      overlays.default = final: _prev: {
+        rosh = final.callPackage ./package.nix { };
       };
 
-      perSystem =
-        { system, ... }:
+      nixosModules.default = ./nixos-module.nix;
+
+      # What the overlay gives, on this flake's nixpkgs.
+      packages = perSystem (pkgs: {
+        default = pkgs.rosh;
+      });
+
+      devShells = perSystem (
+        pkgs:
         let
-          pkgs = import inputs.nixpkgs {
-            inherit system;
-            overlays = [ inputs.oxalica-overlay.overlays.default ];
-          };
           rust = pkgs.rust-bin.stable.latest.minimal.override {
             extensions = [
               "clippy"
@@ -43,11 +66,7 @@
           };
         in
         {
-          packages.default = pkgs.callPackage ./package.nix {
-            inherit rust;
-          };
-
-          devShells.default = pkgs.mkShell {
+          default = pkgs.mkShell {
             packages = [
               rust
               pkgs.git
@@ -55,17 +74,25 @@
             ];
             RUST_SRC_PATH = "${rust}/lib/rustlib/src/rust/library";
           };
+        }
+      );
 
-          formatter = pkgs.nixfmt;
+      formatter = perSystem (pkgs: pkgs.nixfmt);
 
-          checks = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            # The module evaluates and installs both programs.
-            nixos-module =
-              let
-                machine = inputs.nixpkgs.lib.nixosSystem {
+      checks = perSystem (
+        pkgs:
+        nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          # The module evaluates and installs both programs, built by the
+          # system's own nixpkgs.
+          nixos-module =
+            let
+              system = pkgs.stdenv.hostPlatform.system;
+              machine =
+                extra:
+                (nixpkgs.lib.nixosSystem {
                   inherit system;
                   modules = [
-                    inputs.self.nixosModules.default
+                    self.nixosModules.default
                     {
                       programs.rosh.enable = true;
                       boot.loader.grub.enable = false;
@@ -75,47 +102,24 @@
                       };
                       system.stateVersion = "25.05";
                     }
+                    extra
                   ];
-                };
-                cfg = machine.config;
-              in
-              assert builtins.elem inputs.self.packages.${system}.default cfg.environment.systemPackages;
-              assert
-                cfg.networking.firewall.allowedUDPPortRanges == [
-                  {
-                    from = 60001;
-                    to = 60999;
-                  }
-                ];
-              let
-                vpnOnly =
-                  (inputs.nixpkgs.lib.nixosSystem {
-                    inherit system;
-                    modules = [
-                      inputs.self.nixosModules.default
-                      {
-                        programs.rosh.enable = true;
-                        programs.rosh.firewallInterfaces = [ "tailscale0" ];
-                        boot.loader.grub.enable = false;
-                        fileSystems."/" = {
-                          device = "/dev/null";
-                          fsType = "ext4";
-                        };
-                        system.stateVersion = "25.05";
-                      }
-                    ];
-                  }).config.networking.firewall;
-              in
-              assert vpnOnly.allowedUDPPortRanges == [ ];
-              assert
-                vpnOnly.interfaces.tailscale0.allowedUDPPortRanges == [
-                  {
-                    from = 60001;
-                    to = 60999;
-                  }
-                ];
-              pkgs.runCommand "rosh-nixos-module-check" { } "touch $out";
-          };
-        };
+                }).config;
+              cfg = machine { };
+              vpnOnly = (machine { programs.rosh.firewallInterfaces = [ "tailscale0" ]; }).networking.firewall;
+              ports = [
+                {
+                  from = 60001;
+                  to = 60999;
+                }
+              ];
+            in
+            assert builtins.any (p: (p.pname or "") == "rosh") cfg.environment.systemPackages;
+            assert cfg.networking.firewall.allowedUDPPortRanges == ports;
+            assert vpnOnly.allowedUDPPortRanges == [ ];
+            assert vpnOnly.interfaces.tailscale0.allowedUDPPortRanges == ports;
+            pkgs.runCommand "rosh-nixos-module-check" { } "touch $out";
+        }
+      );
     };
 }

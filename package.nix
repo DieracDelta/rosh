@@ -1,15 +1,9 @@
+# Built with the Rust of whichever nixpkgs calls it: `pkgs.callPackage
+# ./package.nix { }`, which is what the flake's overlay does.
 {
   lib,
-  makeRustPlatform,
-  removeReferencesTo,
-  rust,
+  rustPlatform,
 }:
-let
-  rustPlatform = makeRustPlatform {
-    cargo = rust;
-    rustc = rust;
-  };
-in
 rustPlatform.buildRustPackage {
   pname = "rosh";
   version = "0.1.0";
@@ -24,13 +18,6 @@ rustPlatform.buildRustPackage {
   };
 
   cargoLock.lockFile = ./Cargo.lock;
-
-  nativeBuildInputs = [ removeReferencesTo ];
-  postFixup = ''
-    for b in $out/bin/*; do
-      remove-references-to -t ${rust} "$b"
-    done
-  '';
 
   meta = {
     description = "Mobile shell with roaming and local echo prediction (mosh rewrite in Rust)";
