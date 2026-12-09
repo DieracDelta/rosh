@@ -689,6 +689,16 @@ LINKS = {
 }
 
 
+def patterns(link):
+    """`link` several times over, if what it does is drawn at random: one
+    pattern of fades says as little as one pattern of loss does (and the
+    pattern a tool meets depends on how many datagrams it sends), so
+    these workloads pool several."""
+    if any(link.get(k) for k in ("fade", "loss", "jitter")):
+        return [dict(link, seed=seed) for seed in (5, 6, 7, 8)]
+    return [link]
+
+
 # ------------------------------------------------- mosh's own evaluation
 
 def w_typing_loss29(tool, bins, tmp):
@@ -902,32 +912,39 @@ time.sleep(60)
 
 
 def w_agent(tool, bins, tmp, link=None):
-    seconds = 20
-    command, stamps = agent(tmp, seconds)
-    s = Session(tool, bins, command, link or {})
-    s.wait_match(rb"M\d+\.", 30)
-    s.proxy.reset()
-    began = time.monotonic()
-    time.sleep(seconds + 4)
-    st = traffic(s)
-    seconds = min(seconds, time.monotonic() - began)
-    wall = time.time() - time.monotonic()
-    with open(stamps) as fh:
-        written = {int(n): float(t) - wall for n, t in (line.split() for line in fh)}
-    with s.lock:
-        buf, events = bytes(s.buf), list(s.events)
-    s.close()
-    stale = {}
-    for m in re.finditer(rb"M(\d+)\.", buf):
-        n = int(m.group(1))
-        if n in written and n not in stale:
-            shown = next(t for t, off in reversed(events) if off <= m.start())
-            stale[n] = shown - written[n]
+    links = patterns(link or {})
+    seconds = 20 if len(links) == 1 else 12
+    behind, never, kbytes, pkts = [], 0, [], []
+    for one in links:
+        command, stamps = agent(tmp, seconds)
+        s = Session(tool, bins, command, one)
+        s.wait_match(rb"M\d+\.", 30)
+        s.proxy.reset()
+        began = time.monotonic()
+        time.sleep(seconds + 4)
+        st = traffic(s)
+        took = min(seconds, time.monotonic() - began)
+        wall = time.time() - time.monotonic()
+        with open(stamps) as fh:
+            written = {int(n): float(t) - wall for n, t in (line.split() for line in fh)}
+        with s.lock:
+            buf, events = bytes(s.buf), list(s.events)
+        s.close()
+        stale = {}
+        for m in re.finditer(rb"M(\d+)\.", buf):
+            n = int(m.group(1))
+            if n in written and n not in stale:
+                shown = next(t for t, off in reversed(events) if off <= m.start())
+                stale[n] = shown - written[n]
+        behind += [stale[n] for n in written if n > 2 and n in stale]
+        never += sum(n not in stale for n in written if n > 2)
+        kbytes.append(st["down_bytes"] / 1000 / took)
+        pkts.append(st["down_pkts"] / took)
     return {
-        "behind_ms": spread([stale.get(n) for n in written if n > 2]),
-        "marks_never_shown": sum(n not in stale for n in written if n > 2),
-        "down_kbytes_per_s": round(st["down_bytes"] / 1000 / seconds, 1),
-        "down_pkts_per_s": round(st["down_pkts"] / seconds, 1),
+        "behind_ms": spread(behind),
+        "marks_never_shown": never,
+        "down_kbytes_per_s": round(sum(kbytes) / len(kbytes), 1),
+        "down_pkts_per_s": round(sum(pkts) / len(pkts), 1),
     }
 
 
@@ -955,27 +972,32 @@ def typing_on(tool, bins, link):
     """Key to echo on `link`, local echo off: what the far end and the
     link add, with every key that waits for a retransmission in the
     tail."""
-    s = Session(tool, bins, ["sh", "-c", "stty -icanon; exec cat >/dev/null"], link)
-    s.wait_for(b"\x1b", 15)
-    settle(s, 1.0)
-    s.proxy.reset()
-    lat = []
+    links = patterns(link)
+    keys = 200 // len(links)
     chars = [ch.encode() for ch in "ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞß"]
-    for i in range(200):
-        c = chars[i % len(chars)]
-        off = s.size()
-        t0 = time.monotonic()
-        s.send(c)
-        t = s.wait_for(c, 10.0, since=off)
-        lat.append(t - t0 if t is not None else None)
-        time.sleep(max(0.0, 0.15 - (time.monotonic() - t0)))
-    st = traffic(s)
-    s.close()
+    lat, up, down = [], 0, 0
+    for one in links:
+        s = Session(tool, bins, ["sh", "-c", "stty -icanon; exec cat >/dev/null"], one)
+        s.wait_for(b"\x1b", 15)
+        settle(s, 1.0)
+        s.proxy.reset()
+        for i in range(keys):
+            c = chars[i % len(chars)]
+            off = s.size()
+            t0 = time.monotonic()
+            s.send(c)
+            t = s.wait_for(c, 10.0, since=off)
+            lat.append(t - t0 if t is not None else None)
+            time.sleep(max(0.0, 0.15 - (time.monotonic() - t0)))
+        st = traffic(s)
+        s.close()
+        up += st["up_bytes"]
+        down += st["down_bytes"]
     return {
         "echo_ms": spread(lat),
         "never": sum(v is None for v in lat),
-        "up_bytes_per_key": round(st["up_bytes"] / 200, 1),
-        "down_bytes_per_key": round(st["down_bytes"] / 200, 1),
+        "up_bytes_per_key": round(up / len(lat), 1),
+        "down_bytes_per_key": round(down / len(lat), 1),
     }
 
 
@@ -1000,7 +1022,7 @@ def speech(seconds, rate=24000, seed=6):
     return bytes(out)
 
 
-def w_stream(tool, bins, tmp, link, record, period, seconds=20, up=True):
+def w_stream(tool, bins, tmp, link, record, period, up=True):
     """Records through a forwarded connection, as Oxbow sends a microphone
     to the machine that transcribes it (`up`: client to server) or speech
     back to be played: one record of `record(n)` bytes every `period`
@@ -1009,6 +1031,26 @@ def w_stream(tool, bins, tmp, link, record, period, seconds=20, up=True):
     comparison: the least possible is the link's own delay."""
     if tool != "rosh":
         return {"skipped": "mosh has no forwarding"}
+    links = patterns(link)
+    seconds = 20 if len(links) == 1 else 12
+    took_ms, never, sent, wire, pkts = [], 0, [], [], []
+    for one in links:
+        r = stream(bins, one, record, period, seconds, up)
+        took_ms += r["took"]
+        never += r["never"]
+        sent.append(r["sent"])
+        wire.append(r["wire"])
+        pkts.append(r["pkts"])
+    return {
+        "arrives_ms": spread(took_ms, digits=0),
+        "never": never,
+        "sent_kbytes_per_s": round(sum(sent) / len(sent), 1),
+        "wire_kbytes_per_s": round(sum(wire) / len(wire), 1),
+        "wire_pkts_per_s": round(sum(pkts) / len(pkts), 1),
+    }
+
+
+def stream(bins, link, record, period, seconds, up):
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
@@ -1017,7 +1059,7 @@ def w_stream(tool, bins, tmp, link, record, period, seconds=20, up=True):
     local = probe.getsockname()[1]
     probe.close()
     spec = f"{local}:127.0.0.1:{listener.getsockname()[1]}"
-    s = Session(tool, bins, ["sh", "-c", "sleep 600"], link, client_args=("-L", spec))
+    s = Session("rosh", bins, ["sh", "-c", "sleep 600"], link, client_args=("-L", spec))
     s.wait_for(b"\x1b", 15)
     time.sleep(1.0)
     near = socket.create_connection(("127.0.0.1", local), timeout=10)
@@ -1061,11 +1103,11 @@ def w_stream(tool, bins, tmp, link, record, period, seconds=20, up=True):
     s.close()
     d = "up" if up else "down"
     return {
-        "arrives_ms": spread([got[n] - sent[n] if n in got else None for n in sent], digits=0),
+        "took": [got[n] - sent[n] for n in sent if n in got],
         "never": sum(n not in got for n in sent),
-        "sent_kbytes_per_s": round(payload / 1000 / seconds, 1),
-        "wire_kbytes_per_s": round(st[d + "_bytes"] / 1000 / took, 1),
-        "wire_pkts_per_s": round(st[d + "_pkts"] / took, 1),
+        "sent": payload / 1000 / seconds,
+        "wire": st[d + "_bytes"] / 1000 / took,
+        "pkts": st[d + "_pkts"] / took,
     }
 
 
