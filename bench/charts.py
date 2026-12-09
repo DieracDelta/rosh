@@ -29,12 +29,17 @@ import sys
 import tempfile
 from decimal import ROUND_HALF_UP, Decimal
 
-PREAMBLE = r"""\documentclass[tikz,border=8pt]{standalone}
+PREAMBLE = r"""\documentclass[tikz,border=0pt]{standalone}
 \usepackage[T1]{fontenc}
 \usepackage{lmodern}
 \usepackage{textcomp}
 \usepackage{pgfplots}
 \pgfplotsset{compat=1.18}
+\usetikzlibrary{backgrounds}
+% On white, whatever the page behind is: without it the charts are dark
+% text on nothing, unreadable on a dark page.
+\tikzset{chart/.style={show background rectangle, inner frame sep=16pt,
+  background rectangle/.style={fill=white, rounded corners=6pt}}}
 \definecolor{mosh}{RGB}{154,163,173}
 \definecolor{rosh}{RGB}{232,89,12}
 \definecolor{soft}{RGB}{82,96,109}
@@ -60,7 +65,7 @@ def tex(s):
 
 def heading(title, subtitle, width, first="mosh 1.4"):
     """The title, what is measured, and which colour is which."""
-    return rf"""\begin{{tikzpicture}}[x=1cm,y=1cm]
+    return rf"""\begin{{tikzpicture}}[chart,x=1cm,y=1cm]
 \node[anchor=north west,inner sep=0,font=\large\bfseries] at (0,0) {{{tex(title)}}};
 \node[anchor=north west,inner sep=0,font=\small,text=soft,text width={width}cm] at (0,-0.62) {{{tex(subtitle)}}};
 \node[anchor=north east,inner sep=0,font=\small] at ({width},-0.02)
@@ -133,7 +138,7 @@ def distribution(title, subtitle, mosh, rosh, x_max, x_label):
         return (f"{name}: 9 in 10 within {number(done[int(len(done) * 0.9)])} s, "
                 f"slowest {number(done[-1])} s")
 
-    return rf"""\begin{{tikzpicture}}
+    return rf"""\begin{{tikzpicture}}[chart]
 \begin{{axis}}[
   width=16cm, height=8.2cm,
   xmin=0, xmax={x_max}, ymin=0, ymax=104,

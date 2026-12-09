@@ -1,15 +1,20 @@
-\documentclass[tikz,border=8pt]{standalone}
+\documentclass[tikz,border=0pt]{standalone}
 \usepackage[T1]{fontenc}
 \usepackage{lmodern}
 \usepackage{textcomp}
 \usepackage{pgfplots}
 \pgfplotsset{compat=1.18}
+\usetikzlibrary{backgrounds}
+% On white, whatever the page behind is: without it the charts are dark
+% text on nothing, unreadable on a dark page.
+\tikzset{chart/.style={show background rectangle, inner frame sep=16pt,
+  background rectangle/.style={fill=white, rounded corners=6pt}}}
 \definecolor{mosh}{RGB}{154,163,173}
 \definecolor{rosh}{RGB}{232,89,12}
 \definecolor{soft}{RGB}{82,96,109}
 \definecolor{rule}{RGB}{214,219,224}
 \begin{document}
-\begin{tikzpicture}[x=1cm,y=1cm]
+\begin{tikzpicture}[chart,x=1cm,y=1cm]
 \node[anchor=north west,inner sep=0,font=\large\bfseries] at (0,0) {The same work in fewer bytes};
 \node[anchor=north west,inner sep=0,font=\small,text=soft,text width=16.0cm] at (0,-0.62) {Bytes on the wire, IP and UDP headers included, as a share of mosh's.};
 \node[anchor=north east,inner sep=0,font=\small] at (16.0,-0.02)

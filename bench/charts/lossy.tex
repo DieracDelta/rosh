@@ -1,15 +1,20 @@
-\documentclass[tikz,border=8pt]{standalone}
+\documentclass[tikz,border=0pt]{standalone}
 \usepackage[T1]{fontenc}
 \usepackage{lmodern}
 \usepackage{textcomp}
 \usepackage{pgfplots}
 \pgfplotsset{compat=1.18}
+\usetikzlibrary{backgrounds}
+% On white, whatever the page behind is: without it the charts are dark
+% text on nothing, unreadable on a dark page.
+\tikzset{chart/.style={show background rectangle, inner frame sep=16pt,
+  background rectangle/.style={fill=white, rounded corners=6pt}}}
 \definecolor{mosh}{RGB}{154,163,173}
 \definecolor{rosh}{RGB}{232,89,12}
 \definecolor{soft}{RGB}{82,96,109}
 \definecolor{rule}{RGB}{214,219,224}
 \begin{document}
-\begin{tikzpicture}
+\begin{tikzpicture}[chart]
 \begin{axis}[
   width=16cm, height=8.2cm,
   xmin=0, xmax=1.6, ymin=0, ymax=104,
