@@ -461,6 +461,14 @@ fn run(seed: u64) {
     while !sim.converged() && sim.now - start < 120_000 {
         sim.step();
     }
+    // A client that roamed at the very end, with nothing left to send,
+    // is found again at its next heartbeat.
+    let settled = sim.now;
+    while sim.server.connection().remote_addr() != Some(sim.client_addr)
+        && sim.now - settled < 4_000
+    {
+        sim.step();
+    }
     assert_eq!(
         String::from_utf8_lossy(&sim.received_input),
         String::from_utf8_lossy(&sim.typed),

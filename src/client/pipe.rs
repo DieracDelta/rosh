@@ -145,6 +145,7 @@ pub fn run(
         if !net.shutdown_in_progress() {
             for ev in mux.take_outgoing() {
                 net.current_state_mut().push_channel(ev);
+                net.expedite();
             }
         }
 

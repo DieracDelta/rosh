@@ -145,15 +145,19 @@ peer's socket (`Window` events report bytes written). Memory is bounded on
 both ends and backpressure is end to end. Half-close is propagated
 (`Eof` → `shutdown(SHUT_WR)`).
 
-Large diffs (more than one fragment) are never "assumed delivered": no new
-diff is built on top of one until it is acknowledged; it is resent verbatim
-after a timeout while its base is acknowledged, and otherwise recomputed
-from the acknowledged state. Without this, a lost fragment of a big state
-followed by small diffs based on it formed a chain the receiver could never
-apply.
+One large diff (more than one fragment) is in flight at a time: another
+waits until it is acknowledged; it is resent verbatim after a timeout
+while its base is acknowledged, and otherwise recomputed from the
+acknowledged state. Small diffs do not wait: they go out behind it, built
+on it, and the receiver keeps them until the large one is whole (a lost
+fragment of it is reported and sent again; nothing starts over). When
+they did wait, a stream fell into a trap after any stall: what had piled
+up took several datagrams, what piled up while that was acknowledged
+took several again, and the stream went on in one batch per round trip
+for good.
 
 Measured through `-L` to a TCP echo server, 16 MB each way at once: about
-39 MB/s on loopback and 3.5 MB/s with 50 ms RTT
+59 MB/s on loopback and 13 MB/s with 50 ms RTT
 (`tests/client_pty.rs: forwarding_throughput`). This is adequate for
 agents, web UIs, databases and modest file copies; it is not a bulk
 transfer protocol (no congestion control; a timed-out window is resent
@@ -205,7 +209,7 @@ what it asked for, was lost. Behind all this is the sender's own timeout,
 which first resends just the last fragment as a probe, then everything;
 it has to allow for an ack the receiver holds back, so it is slow. A
 completed multi-fragment instruction is acknowledged after 5 ms (not the
-usual 100), since the sender holds newer diffs back until then.
+usual 100), since the sender holds other large diffs back until then.
 
 An instruction is a diff from a state the receiver is taken to hold, and
 a state just sent is assumed delivered for a while. Two rules keep a lost
@@ -237,8 +241,9 @@ lasts, rosh spends a few more bytes:
   more bytes, and nothing changes when nothing is lost: the instruction
   is complete when its fragments are.
 * Fragments sent again in answer to a report go out twice.
-* An instruction of at most 200 bytes that is a datagram on its own (a
-  keystroke, an echo, an ack) goes out twice.
+* An instruction of at most 200 bytes that carries input or answers it
+  (a keystroke, its echo), and an ack, go out twice. A frame of a screen
+  that keeps changing does not: the next frame makes a lost one good.
 
 The link is known to be lossy for 30 s after a sign of random loss, of
 which there are two. The receiver tells the sender which datagrams never
@@ -259,7 +264,8 @@ busy screen sends no more frames than are of use. A frame that carries
 input, and the first frame that answers input, wait only the minimum (20
 ms) after the frame before: on an 80 ms link an echo otherwise waited up
 to 40 ms behind whatever frame happened to go just before the keystroke
-arrived.
+arrived. Nor does the data of a forwarded connection wait: every piece of
+a stream is wanted, as soon as it can be had.
 
 Reassembled instruction: `u8 (version << 4 | flags)`, `varint old_num`,
 `varint (new_num - old_num)` unless flag 2 is set (it is 1), `varint

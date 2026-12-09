@@ -491,6 +491,14 @@ impl Assembler {
         id != SINGLE_ID && self.completed.contains(&id)
     }
 
+    /// Whether a fragment of an instruction not yet whole arrived within
+    /// the last `recent` ms.
+    #[must_use]
+    pub fn in_progress(&self, now: u64, recent: u64) -> bool {
+        self.latest()
+            .is_some_and(|p| now.saturating_sub(p.last_arrival) < recent)
+    }
+
     fn latest(&self) -> Option<&Partial> {
         self.partial.iter().max_by_key(|p| p.touched)
     }

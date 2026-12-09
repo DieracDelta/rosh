@@ -530,6 +530,9 @@ impl Server<'_> {
         for ev in evs {
             self.terminal.push_channel(ev);
         }
+        // A stream is not a screen: every piece of it is wanted, as soon
+        // as it can be had.
+        self.net.expedite();
         self.urgent = true;
         if !self.net.shutdown_in_progress() {
             self.net.set_current_state(self.terminal.clone());
