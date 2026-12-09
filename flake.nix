@@ -2,24 +2,14 @@
   description = "rosh: a mobile shell (mosh-style) in Rust";
 
   # To use rosh, add `overlays.default` to your nixpkgs' overlays: `pkgs.rosh`
-  # is then built by your nixpkgs, with its Rust, and none of the inputs
-  # below is fetched. (`nixosModules.default` does the same from the
-  # system's pkgs.) The inputs are for working on rosh: `packages`, the dev
-  # shell, the checks.
-  inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    oxalica-overlay = {
-      url = "github:oxalica/rust-overlay";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-  };
+  # is then built by your nixpkgs, with its Rust, and the input below is not
+  # fetched. (`nixosModules.default` does the same from the system's pkgs.)
+  # nixpkgs is here for working on rosh: `packages`, the dev shell, the
+  # checks, all with its own Rust as well.
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs =
-    {
-      self,
-      nixpkgs,
-      oxalica-overlay,
-    }:
+    { self, nixpkgs }:
     let
       systems = [
         "aarch64-darwin"
@@ -34,10 +24,7 @@
           f (
             import nixpkgs {
               inherit system;
-              overlays = [
-                self.overlays.default
-                oxalica-overlay.overlays.default
-              ];
+              overlays = [ self.overlays.default ];
             }
           )
         );
@@ -54,28 +41,19 @@
         default = pkgs.rosh;
       });
 
-      devShells = perSystem (
-        pkgs:
-        let
-          rust = pkgs.rust-bin.stable.latest.minimal.override {
-            extensions = [
-              "clippy"
-              "rust-src"
-              "rustfmt"
-            ];
-          };
-        in
-        {
-          default = pkgs.mkShell {
-            packages = [
-              rust
-              pkgs.git
-              pkgs.openssh
-            ];
-            RUST_SRC_PATH = "${rust}/lib/rustlib/src/rust/library";
-          };
-        }
-      );
+      # The toolchain rosh is built with, and what goes with it.
+      devShells = perSystem (pkgs: {
+        default = pkgs.mkShell {
+          inputsFrom = [ pkgs.rosh ];
+          packages = [
+            pkgs.clippy
+            pkgs.rustfmt
+            pkgs.git
+            pkgs.openssh
+          ];
+          RUST_SRC_PATH = pkgs.rustPlatform.rustLibSrc;
+        };
+      });
 
       formatter = perSystem (pkgs: pkgs.nixfmt);
 

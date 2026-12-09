@@ -122,9 +122,9 @@ client$ ROSH_KEY=ab3...Kq rosh --connect 203.0.113.5:60001
 ## Nix
 
 Add the overlay to your nixpkgs: `pkgs.rosh` (both programs) is then built
-by your nixpkgs, with its Rust. None of this flake's own inputs is used or
-fetched for that; `inputs.rosh.inputs.nixpkgs.follows = "nixpkgs"` keeps
-them out of your lock file as well.
+by your nixpkgs, with its Rust. This flake's own nixpkgs (its only input)
+is not used or fetched for that; `inputs.rosh.inputs.nixpkgs.follows =
+"nixpkgs"` keeps it out of your lock file as well.
 
 ```nix
 {
