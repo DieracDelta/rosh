@@ -1,0 +1,47 @@
+\documentclass[tikz,border=8pt]{standalone}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{textcomp}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\definecolor{mosh}{RGB}{154,163,173}
+\definecolor{rosh}{RGB}{232,89,12}
+\definecolor{soft}{RGB}{82,96,109}
+\definecolor{rule}{RGB}{214,219,224}
+\begin{document}
+\begin{tikzpicture}[x=1cm,y=1cm]
+\node[anchor=north west,inner sep=0,font=\large\bfseries] at (0,0) {The same work in fewer bytes};
+\node[anchor=north west,inner sep=0,font=\small,text=soft,text width=16.0cm] at (0,-0.62) {Bytes on the wire, IP and UDP headers included, as a share of mosh's.};
+\node[anchor=north east,inner sep=0,font=\small] at (16.0,-0.02)
+  {\tikz\fill[mosh] (0,0) rectangle (0.28,0.28);\; mosh 1.4\quad
+    \tikz\fill[rosh] (0,0) rectangle (0.28,0.28);\; rosh};
+
+\node[anchor=west,inner sep=0,font=\bfseries] at (0,-1.97) {A keystroke and its echo};
+\fill[rule] (6.1,-2.19) rectangle (12.0,-1.75);
+\fill[rosh] (6.1,-2.19) rectangle (9.468,-1.75);
+\node[anchor=west,inner sep=0,font=\bfseries] at (9.618,-1.97) {57\%};
+\node[anchor=east,inner sep=0,font=\small,text=soft] at (16.0,-1.97) {125 vs 219\,bytes};
+\node[anchor=west,inner sep=0,font=\bfseries] at (0,-2.82) {Full-screen redraws (htop-like)};
+\fill[rule] (6.1,-3.04) rectangle (12.0,-2.60);
+\fill[rosh] (6.1,-3.04) rectangle (9.444,-2.60);
+\node[anchor=west,inner sep=0,font=\bfseries] at (9.594,-2.82) {57\%};
+\node[anchor=east,inner sep=0,font=\small,text=soft] at (16.0,-2.82) {111 vs 196\,kB};
+\node[anchor=west,inner sep=0,font=\bfseries] at (0,-3.67) {Paging through a file};
+\fill[rule] (6.1,-3.89) rectangle (12.0,-3.45);
+\fill[rosh] (6.1,-3.89) rectangle (9.517,-3.45);
+\node[anchor=west,inner sep=0,font=\bfseries] at (9.667,-3.67) {58\%};
+\node[anchor=east,inner sep=0,font=\small,text=soft] at (16.0,-3.67) {65.5 vs 113\,kB};
+\node[anchor=west,inner sep=0,font=\bfseries] at (0,-4.52) {Redraws on a link losing 10\%};
+\fill[rule] (6.1,-4.74) rectangle (12.0,-4.30);
+\fill[rosh] (6.1,-4.74) rectangle (7.949,-4.30);
+\node[anchor=west,inner sep=0,font=\bfseries] at (8.099,-4.52) {31\%};
+\node[anchor=east,inner sep=0,font=\small,text=soft] at (16.0,-4.52) {29.3 vs 93.4\,kB};
+\node[anchor=west,inner sep=0,font=\bfseries] at (0,-5.37) {A minute of nothing happening};
+\fill[rule] (6.1,-5.59) rectangle (12.0,-5.15);
+\fill[rosh] (6.1,-5.59) rectangle (7.135,-5.15);
+\node[anchor=west,inner sep=0,font=\bfseries] at (7.285,-5.37) {18\%};
+\node[anchor=east,inner sep=0,font=\small,text=soft] at (16.0,-5.37) {0.67 vs 3.8\,kB};
+\draw[mosh,dashed,thick] (12.0,-1.60) -- (12.0,-5.80);
+\node[anchor=north east,inner sep=0,font=\small,text=soft] at (12.0,-5.90) {mosh = 100\%};
+\end{tikzpicture}
+\end{document}

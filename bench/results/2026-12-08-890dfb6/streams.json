@@ -1,0 +1,290 @@
+{
+ "voice_up_wan": {
+  "mosh": [
+   {
+    "skipped": "mosh has no forwarding"
+   },
+   {
+    "skipped": "mosh has no forwarding"
+   },
+   {
+    "skipped": "mosh has no forwarding"
+   }
+  ],
+  "rosh": [
+   {
+    "arrives_ms": {
+     "median": 41.0,
+     "p95": 41.0,
+     "worst": 41.0
+    },
+    "never": 0,
+    "sent_kbytes_per_s": 64.2,
+    "wire_kbytes_per_s": 50.8,
+    "wire_pkts_per_s": 47.7
+   },
+   {
+    "arrives_ms": {
+     "median": 41.0,
+     "p95": 41.0,
+     "worst": 41.0
+    },
+    "never": 0,
+    "sent_kbytes_per_s": 64.2,
+    "wire_kbytes_per_s": 50.8,
+    "wire_pkts_per_s": 47.7
+   },
+   {
+    "arrives_ms": {
+     "median": 41.0,
+     "p95": 41.0,
+     "worst": 41.0
+    },
+    "never": 0,
+    "sent_kbytes_per_s": 64.2,
+    "wire_kbytes_per_s": 50.8,
+    "wire_pkts_per_s": 47.7
+   }
+  ]
+ },
+ "voice_up_lte": {
+  "mosh": [
+   {
+    "skipped": "mosh has no forwarding"
+   },
+   {
+    "skipped": "mosh has no forwarding"
+   },
+   {
+    "skipped": "mosh has no forwarding"
+   }
+  ],
+  "rosh": [
+   {
+    "arrives_ms": {
+     "median": 62.0,
+     "p95": 220.0,
+     "worst": 470.0
+    },
+    "never": 0,
+    "sent_kbytes_per_s": 64.2,
+    "wire_kbytes_per_s": 71.2,
+    "wire_pkts_per_s": 67.5
+   },
+   {
+    "arrives_ms": {
+     "median": 58.0,
+     "p95": 215.0,
+     "worst": 501.0
+    },
+    "never": 0,
+    "sent_kbytes_per_s": 64.2,
+    "wire_kbytes_per_s": 74.3,
+    "wire_pkts_per_s": 70.0
+   },
+   {
+    "arrives_ms": {
+     "median": 60.0,
+     "p95": 168.0,
+     "worst": 470.0
+    },
+    "never": 0,
+    "sent_kbytes_per_s": 64.2,
+    "wire_kbytes_per_s": 70.1,
+    "wire_pkts_per_s": 66.6
+   }
+  ]
+ },
+ "voice_up_bad": {
+  "mosh": [
+   {
+    "skipped": "mosh has no forwarding"
+   },
+   {
+    "skipped": "mosh has no forwarding"
+   },
+   {
+    "skipped": "mosh has no forwarding"
+   }
+  ],
+  "rosh": [
+   {
+    "arrives_ms": {
+     "median": 41091.0,
+     "p95": 48340.0,
+     "worst": 49090.0
+    },
+    "never": 0,
+    "sent_kbytes_per_s": 64.2,
+    "wire_kbytes_per_s": 379.4,
+    "wire_pkts_per_s": 315.0
+   },
+   {
+    "arrives_ms": {
+     "median": 43485.0,
+     "p95": 49734.0,
+     "worst": 50484.0
+    },
+    "never": 0,
+    "sent_kbytes_per_s": 64.2,
+    "wire_kbytes_per_s": 337.1,
+    "wire_pkts_per_s": 279.9
+   },
+   {
+    "arrives_ms": {
+     "median": 42209.0,
+     "p95": 48458.0,
+     "worst": 49208.0
+    },
+    "never": 0,
+    "sent_kbytes_per_s": 64.2,
+    "wire_kbytes_per_s": 368.2,
+    "wire_pkts_per_s": 305.7
+   }
+  ]
+ },
+ "voice_down_lte": {
+  "mosh": [
+   {
+    "skipped": "mosh has no forwarding"
+   },
+   {
+    "skipped": "mosh has no forwarding"
+   },
+   {
+    "skipped": "mosh has no forwarding"
+   }
+  ],
+  "rosh": [
+   {
+    "arrives_ms": {
+     "median": 65.0,
+     "p95": 157.0,
+     "worst": 262.0
+    },
+    "never": 0,
+    "sent_kbytes_per_s": 64.2,
+    "wire_kbytes_per_s": 71.2,
+    "wire_pkts_per_s": 67.5
+   },
+   {
+    "arrives_ms": {
+     "median": 64.0,
+     "p95": 78.0,
+     "worst": 180.0
+    },
+    "never": 0,
+    "sent_kbytes_per_s": 64.2,
+    "wire_kbytes_per_s": 69.3,
+    "wire_pkts_per_s": 65.8
+   },
+   {
+    "arrives_ms": {
+     "median": 65.0,
+     "p95": 157.0,
+     "worst": 262.0
+    },
+    "never": 0,
+    "sent_kbytes_per_s": 64.2,
+    "wire_kbytes_per_s": 71.2,
+    "wire_pkts_per_s": 67.5
+   }
+  ]
+ },
+ "codec_up_lte": {
+  "mosh": [
+   {
+    "skipped": "mosh has no forwarding"
+   },
+   {
+    "skipped": "mosh has no forwarding"
+   },
+   {
+    "skipped": "mosh has no forwarding"
+   }
+  ],
+  "rosh": [
+   {
+    "arrives_ms": {
+     "median": 42.0,
+     "p95": 50.0,
+     "worst": 278.0
+    },
+    "never": 0,
+    "sent_kbytes_per_s": 4.0,
+    "wire_kbytes_per_s": 4.8,
+    "wire_pkts_per_s": 16.7
+   },
+   {
+    "arrives_ms": {
+     "median": 42.0,
+     "p95": 50.0,
+     "worst": 278.0
+    },
+    "never": 0,
+    "sent_kbytes_per_s": 4.0,
+    "wire_kbytes_per_s": 4.8,
+    "wire_pkts_per_s": 16.7
+   },
+   {
+    "arrives_ms": {
+     "median": 42.0,
+     "p95": 50.0,
+     "worst": 278.0
+    },
+    "never": 0,
+    "sent_kbytes_per_s": 4.0,
+    "wire_kbytes_per_s": 4.8,
+    "wire_pkts_per_s": 16.7
+   }
+  ]
+ },
+ "codec_up_bad": {
+  "mosh": [
+   {
+    "skipped": "mosh has no forwarding"
+   },
+   {
+    "skipped": "mosh has no forwarding"
+   },
+   {
+    "skipped": "mosh has no forwarding"
+   }
+  ],
+  "rosh": [
+   {
+    "arrives_ms": {
+     "median": 756.0,
+     "p95": 2080.0,
+     "worst": 2403.0
+    },
+    "never": 0,
+    "sent_kbytes_per_s": 4.0,
+    "wire_kbytes_per_s": 3.9,
+    "wire_pkts_per_s": 4.1
+   },
+   {
+    "arrives_ms": {
+     "median": 756.0,
+     "p95": 2081.0,
+     "worst": 2405.0
+    },
+    "never": 0,
+    "sent_kbytes_per_s": 4.0,
+    "wire_kbytes_per_s": 3.9,
+    "wire_pkts_per_s": 4.1
+   },
+   {
+    "arrives_ms": {
+     "median": 759.0,
+     "p95": 2083.0,
+     "worst": 2406.0
+    },
+    "never": 0,
+    "sent_kbytes_per_s": 4.0,
+    "wire_kbytes_per_s": 3.9,
+    "wire_pkts_per_s": 4.1
+   }
+  ]
+ }
+}

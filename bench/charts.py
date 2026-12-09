@@ -1,25 +1,185 @@
 #!/usr/bin/env python3
-"""Charts of a bench/compare.py run, as SVG, for BENCHMARKS.md.
+"""Charts of a bench/run.sh run, as TikZ, for BENCHMARKS.md.
 
-    python3 -I bench/charts.py bench/results/2026-12-08-c4ac8ad.json bench/charts
+    python3 -I bench/charts.py bench/results/RUN bench/charts
+
+writes one .tex per chart (standalone TikZ and pgfplots: they can go into
+a paper as they are) and, if pdflatex and pdftocairo are on PATH, the .svg
+of each for the web:
+
+    nix shell --impure --expr 'with import <nixpkgs> {}; [
+      (texliveSmall.withPackages (ps: [ ps.pgfplots ps.standalone ])) poppler-utils ]' \\
+      -c python3 -I bench/charts.py bench/results/RUN bench/charts
+
+RUN holds what bench/run.sh leaves: core.json and, for the charts of the
+other suites, mosh.json, network.json, streams.json and the two
+predictbench logs.
 
 Every bar starts at zero and carries its number; every value is the median
 of the run's repeats (the loss chart shows every redraw of every repeat).
-No plotting library: the charts are a few rectangles and lines.
 """
 
 import json
+import os
+import re
+import shutil
 import statistics
+import subprocess
 import sys
+import tempfile
 from decimal import ROUND_HALF_UP, Decimal
-from xml.sax.saxutils import escape
 
-MOSH = "#9aa3ad"
-ROSH = "#e8590c"
-INK = "#1f2933"
-SOFT = "#52606d"
-GRID = "#e4e7eb"
-FONT = "font-family=\"-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif\""
+PREAMBLE = r"""\documentclass[tikz,border=8pt]{standalone}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{textcomp}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\definecolor{mosh}{RGB}{154,163,173}
+\definecolor{rosh}{RGB}{232,89,12}
+\definecolor{soft}{RGB}{82,96,109}
+\definecolor{rule}{RGB}{214,219,224}
+\begin{document}
+"""
+
+
+def number(v):
+    """A value as it reads best: 0.43, 1.4, 89.8, 273 (halves round up)."""
+    places = 0 if v >= 100 else 1 if v >= 1 else 2
+    q = Decimal(repr(v)).quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+    return format(q.normalize(), "f")
+
+
+def tex(s):
+    """`s` as LaTeX text."""
+    for a, b in (("\\", r"\textbackslash{}"), ("%", r"\%"), ("&", r"\&"), ("#", r"\#"),
+                 ("_", r"\_"), ("$", r"\$"), ("µ", r"\textmu{}")):
+        s = s.replace(a, b)
+    return s
+
+
+def heading(title, subtitle, width, first="mosh 1.4"):
+    """The title, what is measured, and which colour is which."""
+    return rf"""\begin{{tikzpicture}}[x=1cm,y=1cm]
+\node[anchor=north west,inner sep=0,font=\large\bfseries] at (0,0) {{{tex(title)}}};
+\node[anchor=north west,inner sep=0,font=\small,text=soft,text width={width}cm] at (0,-0.62) {{{tex(subtitle)}}};
+\node[anchor=north east,inner sep=0,font=\small] at ({width},-0.02)
+  {{\tikz\fill[mosh] (0,0) rectangle (0.28,0.28);\; {tex(first)}\quad
+    \tikz\fill[rosh] (0,0) rectangle (0.28,0.28);\; rosh}};
+"""
+
+
+def pairs(title, subtitle, rows, first="mosh 1.4", gain=None):
+    """Rows of two bars, mosh (or `first`) over rosh, each row on its own
+    scale from zero (the rows measure different things); the gain at the
+    right, or what `gain` makes of the two values."""
+    width, x0, bar_w, row_h = 16.0, 5.3, 6.6, 1.55
+    out = [heading(title, subtitle, width, first)]
+    for i, (label, note, mosh, rosh, unit) in enumerate(rows):
+        y = -1.9 - i * row_h
+        if i:
+            out.append(rf"\draw[rule] (0,{y + 0.42:.2f}) -- ({width},{y + 0.42:.2f});")
+        out.append(rf"\node[anchor=west,inner sep=0,font=\bfseries] at (0,{y:.2f}) {{{tex(label)}}};")
+        out.append(rf"\node[anchor=west,inner sep=0,font=\small,text=soft] at (0,{y - 0.45:.2f}) {{{tex(note)}}};")
+        scale = bar_w / max(mosh, rosh)
+        for j, (value, color) in enumerate(((mosh, "mosh"), (rosh, "rosh"))):
+            by = y + 0.18 - j * 0.5
+            bold = r"\bfseries" if color == "rosh" else ""
+            out.append(rf"\fill[{color}] ({x0},{by - 0.4:.2f}) rectangle ({x0 + value * scale:.3f},{by:.2f});")
+            out.append(rf"\node[anchor=west,inner sep=0,font=\small{bold}] at ({x0 + value * scale + 0.15:.3f},{by - 0.2:.2f})"
+                       rf" {{{number(value)}\,{tex(unit)}}};")
+        ratio = mosh / rosh
+        said = (gain(mosh, rosh) if gain
+                else rf"{ratio:.1f}$\times$" if ratio >= 1.15
+                else rf"{(1 - rosh / mosh) * 100:.0f}\% less")
+        out.append(rf"\node[anchor=east,inner sep=0,font=\Large\bfseries,text=rosh] at ({width},{y - 0.22:.2f}) {{{said}}};")
+    out.append(r"\end{tikzpicture}")
+    return "\n".join(out)
+
+
+def shares(title, subtitle, rows):
+    """rosh as a share of mosh (mosh is the full width)."""
+    width, x0, bar_w, row_h = 16.0, 6.1, 5.9, 0.85
+    out = [heading(title, subtitle, width)]
+    top = -1.75
+    for i, (label, mosh, rosh, unit) in enumerate(rows):
+        y = top - i * row_h
+        share = rosh / mosh
+        out.append(rf"\node[anchor=west,inner sep=0,font=\bfseries] at (0,{y - 0.22:.2f}) {{{tex(label)}}};")
+        out.append(rf"\fill[rule] ({x0},{y - 0.44:.2f}) rectangle ({x0 + bar_w},{y:.2f});")
+        out.append(rf"\fill[rosh] ({x0},{y - 0.44:.2f}) rectangle ({x0 + bar_w * share:.3f},{y:.2f});")
+        out.append(rf"\node[anchor=west,inner sep=0,font=\bfseries] at ({x0 + bar_w * share + 0.15:.3f},{y - 0.22:.2f})"
+                   rf" {{{share * 100:.0f}\%}};")
+        out.append(rf"\node[anchor=east,inner sep=0,font=\small,text=soft] at ({width},{y - 0.22:.2f})"
+                   rf" {{{number(rosh)} vs {number(mosh)}\,{tex(unit)}}};")
+    bottom = top - len(rows) * row_h + 0.2
+    out.append(rf"\draw[mosh,dashed,thick] ({x0 + bar_w},{top + 0.15:.2f}) -- ({x0 + bar_w},{bottom:.2f});")
+    out.append(rf"\node[anchor=north east,inner sep=0,font=\small,text=soft] at ({x0 + bar_w},{bottom - 0.1:.2f}) {{mosh = 100\%}};")
+    out.append(r"\end{tikzpicture}")
+    return "\n".join(out)
+
+
+def distribution(title, subtitle, mosh, rosh, x_max, x_label):
+    """How many of the samples were done within each time: every sample
+    of both tools, nothing summarized away."""
+    def steps(values):
+        values = sorted(values)
+        points = ["(0,0)"] + [f"({min(v, x_max):.3f},{(i + 1) * 100 / len(values):.2f})"
+                               for i, v in enumerate(values)] + [f"({x_max},100)"]
+        return " ".join(points)
+
+    def said(name, values):
+        done = sorted(values)
+        return (f"{name}: 9 in 10 within {number(done[int(len(done) * 0.9)])} s, "
+                f"slowest {number(done[-1])} s")
+
+    return rf"""\begin{{tikzpicture}}
+\begin{{axis}}[
+  width=16cm, height=8.2cm,
+  xmin=0, xmax={x_max}, ymin=0, ymax=104,
+  xlabel={{{tex(x_label)}}}, ylabel={{share of redraws on screen}},
+  ytick={{0,25,50,75,100}}, yticklabel={{\pgfmathprintnumber{{\tick}}\%}},
+  ymajorgrids, grid style={{rule}}, axis lines=left, axis line style={{soft}},
+  tick style={{soft}}, tick label style={{font=\small}}, label style={{font=\small}},
+  legend style={{draw=none, fill=none, font=\small, at={{(0.99,0.27)}}, anchor=south east,
+                 legend columns=2, /tikz/every even column/.append style={{column sep=1em}}}},
+  clip=false,
+]
+\node[anchor=south west,inner sep=0,font=\large\bfseries] at (rel axis cs:-0.085,1.17) {{{tex(title)}}};
+\node[anchor=south west,inner sep=0,font=\small,text=soft] at (rel axis cs:-0.085,1.08) {{{tex(subtitle)}}};
+\addplot[const plot, mosh, line width=1.4pt] coordinates {{{steps(mosh)}}};
+\addlegendentry{{mosh 1.4}}
+\addplot[const plot, rosh, line width=1.8pt] coordinates {{{steps(rosh)}}};
+\addlegendentry{{rosh}}
+\node[anchor=south east,font=\small,text=soft] at (rel axis cs:0.99,0.16) {{{tex(said("mosh", mosh))}}};
+\node[anchor=south east,font=\small\bfseries,text=rosh] at (rel axis cs:0.99,0.07) {{{tex(said("rosh", rosh))}}};
+\end{{axis}}
+\end{{tikzpicture}}"""
+
+
+def write(out, name, picture):
+    """The chart's .tex, and its .svg where LaTeX is at hand."""
+    path = os.path.join(out, name + ".tex")
+    with open(path, "w") as fh:
+        fh.write(PREAMBLE + picture + "\n\\end{document}\n")
+    if not (shutil.which("pdflatex") and shutil.which("pdftocairo")):
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        done = subprocess.run(
+            ["pdflatex", "-interaction=nonstopmode", "-halt-on-error", "-output-directory", tmp, path],
+            capture_output=True, text=True)
+        if done.returncode:
+            sys.exit(f"{path}:\n{done.stdout[-2000:]}")
+        subprocess.run(["pdftocairo", "-svg", os.path.join(tmp, name + ".pdf"),
+                        os.path.join(out, name + ".svg")], check=True)
+
+
+def load(run, name):
+    try:
+        with open(os.path.join(run, name + ".json")) as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return {}
 
 
 def median(runs, key):
@@ -30,202 +190,129 @@ def mean(runs, key):
     return statistics.mean(r[key] for r in runs)
 
 
-def number(v):
-    """A value as it reads best: 0.43, 1.4, 89.8, 273 (halves round up)."""
-    places = 0 if v >= 100 else 1 if v >= 1 else 2
-    q = Decimal(repr(v)).quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
-    return format(q.normalize(), "f")
+def nested(results, workload, tool, key, part):
+    """The median over repeats of a value inside a value: echo_ms.p95."""
+    return statistics.median(r[key][part] for r in results[workload][tool])
 
 
-class Svg:
-    def __init__(self, width, height, title, subtitle):
-        self.width, self.height = width, height
-        self.parts = [
-            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
-            f'width="{width}" height="{height}" role="img" aria-label="{escape(title)}">',
-            f'<rect width="{width}" height="{height}" rx="10" fill="#ffffff"/>',
-        ]
-        self.text(28, 38, title, size=19, weight=700)
-        self.text(28, 60, subtitle, size=13, fill=SOFT)
-
-    def text(self, x, y, s, size=13, fill=INK, weight=400, anchor="start"):
-        self.parts.append(
-            f'<text x="{x:.1f}" y="{y:.1f}" {FONT} font-size="{size}" font-weight="{weight}" '
-            f'fill="{fill}" text-anchor="{anchor}">{escape(s)}</text>')
-
-    def rect(self, x, y, w, h, fill, rx=3):
-        self.parts.append(
-            f'<rect x="{x:.1f}" y="{y:.1f}" width="{max(w, 0):.1f}" height="{h:.1f}" rx="{rx}" fill="{fill}"/>')
-
-    def line(self, x1, y1, x2, y2, stroke=GRID, width=1, dash=None):
-        extra = f' stroke-dasharray="{dash}"' if dash else ""
-        self.parts.append(
-            f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="{stroke}" '
-            f'stroke-width="{width}"{extra}/>')
-
-    def path(self, points, stroke, width=2.5):
-        d = "M" + " L".join(f"{x:.1f},{y:.1f}" for x, y in points)
-        self.parts.append(
-            f'<path d="{d}" fill="none" stroke="{stroke}" stroke-width="{width}" '
-            f'stroke-linejoin="round" stroke-linecap="round"/>')
-
-    def legend(self, x, y):
-        for name, color in (("mosh 1.4", MOSH), ("rosh", ROSH)):
-            self.rect(x, y - 10, 12, 12, color)
-            self.text(x + 18, y, name, fill=SOFT)
-            x += 96
-
-    def save(self, path):
-        with open(path, "w") as fh:
-            fh.write("\n".join(self.parts + ["</svg>"]) + "\n")
+def per_keystroke_us(run, tool):
+    """Microseconds per keystroke from a predictbench log: the best of its
+    runs (the others had more of the machine against them)."""
+    with open(os.path.join(run, f"predictbench-{tool}.log")) as fh:
+        text = fh.read()
+    each = [float(x) for x in re.findall(r"\(([\d.]+) us each", text)]
+    total = [float(x) * 10 for x in re.findall(r"100000 keystrokes[^:]*: ([\d.]+) s", text)]
+    return min(each or total)
 
 
-def pairs(path, title, subtitle, rows):
-    """Rows of two bars, mosh over rosh, each row on its own scale from
-    zero (the rows measure different things); the gain at the right."""
-    left, top, row_h = 28, 96, 86
-    svg = Svg(860, top + row_h * len(rows) + 10, title, subtitle)
-    svg.legend(svg.width - 220, 38)
-    # Room at the right for a bar's number and the gain.
-    bar_w = svg.width - left - 230 - 210
-    for i, (label, note, mosh, rosh, unit) in enumerate(rows):
-        y = top + i * row_h
-        svg.text(left, y + 20, label, size=14, weight=600)
-        svg.text(left, y + 38, note, size=12, fill=SOFT)
-        x0 = left + 230
-        scale = bar_w / max(mosh, rosh)
-        for j, (value, color) in enumerate(((mosh, MOSH), (rosh, ROSH))):
-            by = y + 6 + j * 24
-            svg.rect(x0, by, value * scale, 19, color)
-            svg.text(x0 + value * scale + 8, by + 14, f"{number(value)} {unit}",
-                     size=13, weight=600 if color == ROSH else 400)
-        gain = mosh / rosh
-        svg.text(svg.width - 28, y + 36,
-                 f"{gain:.1f}x" if gain >= 1.15 else f"{(1 - rosh / mosh) * 100:.0f}% less",
-                 size=22, weight=700, fill=ROSH, anchor="end")
-        if i:
-            svg.line(left, y - 12, svg.width - 28, y - 12)
-    svg.save(path)
-
-
-def shares(path, title, subtitle, rows):
-    """rosh as a share of mosh (mosh is the full width)."""
-    left, top, row_h = 28, 96, 46
-    svg = Svg(860, top + row_h * len(rows) + 34, title, subtitle)
-    svg.legend(svg.width - 220, 38)
-    x0, bar_w = left + 250, svg.width - left - 250 - 150
-    for i, (label, mosh, rosh, unit) in enumerate(rows):
-        y = top + i * row_h
-        svg.text(left, y + 20, label, size=14, weight=600)
-        svg.rect(x0, y + 4, bar_w, 24, GRID)
-        svg.rect(x0, y + 4, bar_w * rosh / mosh, 24, ROSH)
-        svg.text(x0 + bar_w * rosh / mosh + 8, y + 21, f"{rosh / mosh * 100:.0f}%",
-                 size=14, weight=700)
-        svg.text(svg.width - 28, y + 21, f"{number(rosh)} vs {number(mosh)} {unit}",
-                 size=12, fill=SOFT, anchor="end")
-    y = top + row_h * len(rows) + 8
-    svg.line(x0 + bar_w, top - 4, x0 + bar_w, y - 14, stroke=MOSH, width=1.5, dash="4 3")
-    svg.text(x0 + bar_w, y + 2, "mosh = 100%", size=12, fill=SOFT, anchor="end")
-    svg.save(path)
-
-
-def distribution(path, title, subtitle, mosh, rosh, x_max, x_label):
-    """How many of the samples were done within each time: every sample
-    of both tools, nothing summarized away."""
-    left, top, w, h = 70, 112, 740, 300
-    svg = Svg(860, top + h + 70, title, subtitle)
-    svg.legend(svg.width - 220, 38)
-    for pct in (0, 25, 50, 75, 100):
-        y = top + h - h * pct / 100
-        svg.line(left, y, left + w, y)
-        svg.text(left - 10, y + 4, f"{pct}%", size=12, fill=SOFT, anchor="end")
-    ticks = [i * x_max / 8 for i in range(9)]
-    for t in ticks:
-        x = left + w * t / x_max
-        svg.line(x, top + h, x, top + h + 5, stroke=SOFT)
-        svg.text(x, top + h + 20, number(t) if t else "0", size=12, fill=SOFT, anchor="middle")
-    svg.text(left + w / 2, top + h + 46, x_label, size=13, fill=SOFT, anchor="middle")
-    svg.text(left - 42, top - 16, "share of redraws on screen", size=12, fill=SOFT)
-
-    def steps(values):
-        values = sorted(values)
-        points = [(left, top + h)]
-        for i, v in enumerate(values):
-            x = left + w * min(v, x_max) / x_max
-            points.append((x, top + h - h * i / len(values)))
-            points.append((x, top + h - h * (i + 1) / len(values)))
-        points.append((left + w, top))
-        return points
-
-    svg.path(steps(mosh), MOSH)
-    svg.path(steps(rosh), ROSH, width=3)
-    for values, color, dy in ((mosh, SOFT, 0), (rosh, ROSH, 22)):
-        done = sorted(values)
-        p90 = done[int(len(done) * 0.9)]
-        name = "rosh" if color == ROSH else "mosh"
-        svg.text(left + w - 6, top + h - 60 + dy,
-                 f"{name}: 9 in 10 within {number(p90)} s, slowest {number(done[-1])} s",
-                 size=13, weight=700 if color == ROSH else 400, fill=color, anchor="end")
-    svg.save(path)
+def more(run, out):
+    """The charts of the other suites, for what of them `run` has."""
+    tests, net, streams = load(run, "mosh"), load(run, "network"), load(run, "streams")
+    if tests and os.path.exists(os.path.join(run, "predictbench-mosh.log")):
+        write(out, "mosh-tests", pairs(
+            "Ahead on mosh's own tests",
+            "mosh's benchmark program and the mosh paper's loss test (29% lost each way).",
+            [
+                ("mosh's benchmark", "client work per keystroke",
+                 per_keystroke_us(run, "mosh"), per_keystroke_us(run, "rosh"), "µs"),
+                ("The paper's loss test", "typical keystroke (median)",
+                 nested(tests, "typing_loss29", "mosh", "response_ms", "median"),
+                 nested(tests, "typing_loss29", "rosh", "response_ms", "median"), "ms"),
+                ("The paper's loss test", "slow keystrokes (95th percentile)",
+                 nested(tests, "typing_loss29", "mosh", "response_ms", "p95"),
+                 nested(tests, "typing_loss29", "rosh", "response_ms", "p95"), "ms"),
+            ]))
+    if net:
+        e = lambda w, tool, part: nested(net, w, tool, "echo_ms", part)  # noqa: E731
+        write(out, "cellular", pairs(
+            "Typing over a phone's connection",
+            "Key to echo, local echo off, on links that fade as radio does. "
+            "Each row on its own scale.",
+            [
+                ("Good LTE", "slow keystrokes (95th percentile)",
+                 e("typing_lte", "mosh", "p95"), e("typing_lte", "rosh", "p95"), "ms"),
+                ("Two bars", "typical keystroke (median)",
+                 e("typing_bad", "mosh", "median"), e("typing_bad", "rosh", "median"), "ms"),
+                ("Two bars", "slow keystrokes (95th percentile)",
+                 e("typing_bad", "mosh", "p95"), e("typing_bad", "rosh", "p95"), "ms"),
+            ]))
+    if streams:
+        a = lambda w, part: nested(streams, w, "rosh", "arrives_ms", part)  # noqa: E731
+        # What the link itself takes, one way: its delay and half its
+        # jitter (compare.py's LINKS).
+        write(out, "audio", pairs(
+            "Audio arrives as fast as the link can carry it",
+            "60 ms frames of speech through a forwarded connection: when the typical frame "
+            "arrives, against the link's own delay.",
+            [
+                ("Good LTE", "60 to 100 ms round trip, short fades",
+                 40, a("codec_up_lte", "median"), "ms"),
+                ("Two bars", "300 to 600 ms round trip, fades",
+                 225, a("codec_up_bad", "median"), "ms"),
+            ],
+            first="the link's own delay",
+            gain=lambda link, rosh: rf"+{number(max(rosh - link, 0))}\,ms"))
 
 
 def main():
-    results_path, out = sys.argv[1], sys.argv[2]
-    with open(results_path) as fh:
-        r = json.load(fh)
+    run, out = sys.argv[1], sys.argv[2]
+    more(run, out)
+    r = load(run, "core")
+    if not r:
+        return
     m = lambda w, k: median(r[w]["mosh"], k)  # noqa: E731
     o = lambda w, k: median(r[w]["rosh"], k)  # noqa: E731
 
-    pairs(f"{out}/typing.svg",
-          "A keystroke's echo comes back sooner",
-          "Time from pressing a key to seeing it, local echo off. Each row on its own scale.",
-          [
-              ("Fast link", "typical keystroke (median)",
-               m("typing", "echo_ms_median"), o("typing", "echo_ms_median"), "ms"),
-              ("80 ms link", "typical keystroke (median)",
-               m("typing_far", "echo_ms_median"), o("typing_far", "echo_ms_median"), "ms"),
-              ("80 ms link losing 10%", "slow keystrokes (95th percentile)",
-               m("typing_lossy", "echo_ms_p95"), o("typing_lossy", "echo_ms_p95"), "ms"),
-          ])
+    write(out, "typing", pairs(
+        "A keystroke's echo comes back sooner",
+        "Time from pressing a key to seeing it, local echo off. Each row on its own scale.",
+        [
+            ("Fast link", "typical keystroke (median)",
+             m("typing", "echo_ms_median"), o("typing", "echo_ms_median"), "ms"),
+            ("80 ms link", "typical keystroke (median)",
+             m("typing_far", "echo_ms_median"), o("typing_far", "echo_ms_median"), "ms"),
+            ("80 ms link losing 10%", "slow keystrokes (95th percentile)",
+             m("typing_lossy", "echo_ms_p95"), o("typing_lossy", "echo_ms_p95"), "ms"),
+        ]))
 
-    pairs(f"{out}/speed.svg",
-          "Faster to start, faster through a flood of output",
-          "Each row on its own scale.",
-          [
-              ("Startup", "connect to first screen, 40 ms link",
-               m("startup", "ms"), o("startup", "ms"), "ms"),
-              ("Output flood", "a million lines: time to the last one",
-               m("flood", "seconds"), o("flood", "seconds"), "s"),
-              ("Output flood", "server CPU time",
-               m("flood", "server_cpu_s"), o("flood", "server_cpu_s"), "s"),
-          ])
+    write(out, "speed", pairs(
+        "Faster to start, faster through a flood of output",
+        "Each row on its own scale.",
+        [
+            ("Startup", "connect to first screen, 40 ms link",
+             m("startup", "ms"), o("startup", "ms"), "ms"),
+            ("Output flood", "a million lines: time to the last one",
+             m("flood", "seconds"), o("flood", "seconds"), "s"),
+            ("Output flood", "server CPU time",
+             m("flood", "server_cpu_s"), o("flood", "server_cpu_s"), "s"),
+        ]))
 
-    shares(f"{out}/bytes.svg",
-           "The same work in fewer bytes",
-           "Bytes on the wire, IP and UDP headers included, as a share of mosh's.",
-           [
-               ("A keystroke and its echo",
-                m("typing", "up_bytes_per_key") + m("typing", "down_bytes_per_key"),
-                o("typing", "up_bytes_per_key") + o("typing", "down_bytes_per_key"), "bytes"),
-               ("Full-screen redraws (htop-like)",
-                m("redraw", "down_kbytes"), o("redraw", "down_kbytes"), "kB"),
-               ("Paging through a file",
-                m("paging", "down_kbytes"), o("paging", "down_kbytes"), "kB"),
-               # Each repeat is 8 other patterns of loss: all 24, not the
-               # middle repeat.
-               ("Redraws on a link losing 10%",
-                mean(r["lossy"]["mosh"], "down_kbytes_per_pattern"),
-                mean(r["lossy"]["rosh"], "down_kbytes_per_pattern"), "kB"),
-               ("A minute of nothing happening",
-                m("idle", "bytes_per_min") / 1000, o("idle", "bytes_per_min") / 1000, "kB"),
-           ])
+    write(out, "bytes", shares(
+        "The same work in fewer bytes",
+        "Bytes on the wire, IP and UDP headers included, as a share of mosh's.",
+        [
+            ("A keystroke and its echo",
+             m("typing", "up_bytes_per_key") + m("typing", "down_bytes_per_key"),
+             o("typing", "up_bytes_per_key") + o("typing", "down_bytes_per_key"), "bytes"),
+            ("Full-screen redraws (htop-like)",
+             m("redraw", "down_kbytes"), o("redraw", "down_kbytes"), "kB"),
+            ("Paging through a file",
+             m("paging", "down_kbytes"), o("paging", "down_kbytes"), "kB"),
+            # Each repeat is 8 other patterns of loss: all 24, not the
+            # middle repeat.
+            ("Redraws on a link losing 10%",
+             mean(r["lossy"]["mosh"], "down_kbytes_per_pattern"),
+             mean(r["lossy"]["rosh"], "down_kbytes_per_pattern"), "kB"),
+            ("A minute of nothing happening",
+             m("idle", "bytes_per_min") / 1000, o("idle", "bytes_per_min") / 1000, "kB"),
+        ]))
 
-    frames = lambda tool: [t for run in r["lossy"][tool] for t in run["frame_s"]]  # noqa: E731
-    distribution(f"{out}/lossy.svg",
-                 "On a link losing 10% of packets, the screen keeps up",
-                 f"Time to draw a full-screen redraw: all {len(frames('rosh'))} redraws of the run, "
-                 "over 24 patterns of loss.",
-                 frames("mosh"), frames("rosh"), 1.6, "seconds until the redraw is on screen")
+    frames = lambda tool: [t for run_ in r["lossy"][tool] for t in run_["frame_s"]]  # noqa: E731
+    write(out, "lossy", distribution(
+        "On a link losing 10% of packets, the screen keeps up",
+        f"Time to draw a full-screen redraw: all {len(frames('rosh'))} redraws of the run, "
+        "over 24 patterns of loss.",
+        frames("mosh"), frames("rosh"), 1.6, "seconds until the redraw is on screen"))
 
 
 if __name__ == "__main__":

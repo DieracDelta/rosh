@@ -1,0 +1,43 @@
+\documentclass[tikz,border=8pt]{standalone}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{textcomp}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\definecolor{mosh}{RGB}{154,163,173}
+\definecolor{rosh}{RGB}{232,89,12}
+\definecolor{soft}{RGB}{82,96,109}
+\definecolor{rule}{RGB}{214,219,224}
+\begin{document}
+\begin{tikzpicture}[x=1cm,y=1cm]
+\node[anchor=north west,inner sep=0,font=\large\bfseries] at (0,0) {Faster to start, faster through a flood of output};
+\node[anchor=north west,inner sep=0,font=\small,text=soft,text width=16.0cm] at (0,-0.62) {Each row on its own scale.};
+\node[anchor=north east,inner sep=0,font=\small] at (16.0,-0.02)
+  {\tikz\fill[mosh] (0,0) rectangle (0.28,0.28);\; mosh 1.4\quad
+    \tikz\fill[rosh] (0,0) rectangle (0.28,0.28);\; rosh};
+
+\node[anchor=west,inner sep=0,font=\bfseries] at (0,-1.90) {Startup};
+\node[anchor=west,inner sep=0,font=\small,text=soft] at (0,-2.35) {connect to first screen, 40 ms link};
+\fill[mosh] (5.3,-2.12) rectangle (11.900,-1.72);
+\node[anchor=west,inner sep=0,font=\small] at (12.050,-1.92) {203\,ms};
+\fill[rosh] (5.3,-2.62) rectangle (7.379,-2.22);
+\node[anchor=west,inner sep=0,font=\small\bfseries] at (7.529,-2.42) {63.9\,ms};
+\node[anchor=east,inner sep=0,font=\Large\bfseries,text=rosh] at (16.0,-2.12) {3.2$\times$};
+\draw[rule] (0,-3.03) -- (16.0,-3.03);
+\node[anchor=west,inner sep=0,font=\bfseries] at (0,-3.45) {Output flood};
+\node[anchor=west,inner sep=0,font=\small,text=soft] at (0,-3.90) {a million lines: time to the last one};
+\fill[mosh] (5.3,-3.67) rectangle (11.900,-3.27);
+\node[anchor=west,inner sep=0,font=\small] at (12.050,-3.47) {0.83\,s};
+\fill[rosh] (5.3,-4.17) rectangle (8.719,-3.77);
+\node[anchor=west,inner sep=0,font=\small\bfseries] at (8.869,-3.97) {0.43\,s};
+\node[anchor=east,inner sep=0,font=\Large\bfseries,text=rosh] at (16.0,-3.67) {1.9$\times$};
+\draw[rule] (0,-4.58) -- (16.0,-4.58);
+\node[anchor=west,inner sep=0,font=\bfseries] at (0,-5.00) {Output flood};
+\node[anchor=west,inner sep=0,font=\small,text=soft] at (0,-5.45) {server CPU time};
+\fill[mosh] (5.3,-5.22) rectangle (11.900,-4.82);
+\node[anchor=west,inner sep=0,font=\small] at (12.050,-5.02) {0.81\,s};
+\fill[rosh] (5.3,-5.72) rectangle (8.722,-5.32);
+\node[anchor=west,inner sep=0,font=\small\bfseries] at (8.872,-5.52) {0.42\,s};
+\node[anchor=east,inner sep=0,font=\Large\bfseries,text=rosh] at (16.0,-5.22) {1.9$\times$};
+\end{tikzpicture}
+\end{document}

@@ -1,0 +1,128 @@
+{
+ "typing_loss29": {
+  "mosh": [
+   {
+    "response_ms": {
+     "median": 151.8,
+     "p95": 514.5,
+     "worst": 950.9
+    },
+    "mean_ms": 222.7,
+    "stddev_ms": 153.8,
+    "never": 0
+   },
+   {
+    "response_ms": {
+     "median": 151.8,
+     "p95": 558.3,
+     "worst": 948.8
+    },
+    "mean_ms": 226.1,
+    "stddev_ms": 161.0,
+    "never": 0
+   },
+   {
+    "response_ms": {
+     "median": 152.8,
+     "p95": 616.3,
+     "worst": 970.6
+    },
+    "mean_ms": 235.8,
+    "stddev_ms": 166.7,
+    "never": 0
+   }
+  ],
+  "rosh": [
+   {
+    "response_ms": {
+     "median": 101.6,
+     "p95": 303.9,
+     "worst": 504.0
+    },
+    "mean_ms": 132.1,
+    "stddev_ms": 69.2,
+    "never": 0
+   },
+   {
+    "response_ms": {
+     "median": 101.6,
+     "p95": 304.8,
+     "worst": 507.9
+    },
+    "mean_ms": 132.8,
+    "stddev_ms": 70.3,
+    "never": 0
+   },
+   {
+    "response_ms": {
+     "median": 101.6,
+     "p95": 304.8,
+     "worst": 507.9
+    },
+    "mean_ms": 128.3,
+    "stddev_ms": 66.3,
+    "never": 0
+   }
+  ]
+ },
+ "typing_predict": {
+  "mosh": [
+   {
+    "shown_at_once": 0.95,
+    "response_ms": {
+     "median": 0.1,
+     "p95": 0.5,
+     "worst": 618.5
+    },
+    "mean_ms": 19.6
+   },
+   {
+    "shown_at_once": 0.95,
+    "response_ms": {
+     "median": 0.1,
+     "p95": 0.5,
+     "worst": 616.6
+    },
+    "mean_ms": 19.6
+   },
+   {
+    "shown_at_once": 0.95,
+    "response_ms": {
+     "median": 0.1,
+     "p95": 5.2,
+     "worst": 616.6
+    },
+    "mean_ms": 19.7
+   }
+  ],
+  "rosh": [
+   {
+    "shown_at_once": 0.95,
+    "response_ms": {
+     "median": 0.1,
+     "p95": 2.8,
+     "worst": 505.2
+    },
+    "mean_ms": 18.3
+   },
+   {
+    "shown_at_once": 0.95,
+    "response_ms": {
+     "median": 0.1,
+     "p95": 0.4,
+     "worst": 501.6
+    },
+    "mean_ms": 18.3
+   },
+   {
+    "shown_at_once": 0.95,
+    "response_ms": {
+     "median": 0.1,
+     "p95": 0.3,
+     "worst": 501.6
+    },
+    "mean_ms": 18.3
+   }
+  ]
+ }
+}

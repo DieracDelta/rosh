@@ -14,9 +14,10 @@ python3 -I bench/compare.py --mosh /nix/store/...-mosh-1.4.0/bin \
 
 Results: median of 3 runs, rosh at `c4ac8ad`, mosh 1.4.0 (nixpkgs), on an
 AMD Ryzen 9 5950X running Linux 7.3, with 8 CPUs reserved for the
-benchmark while it ran. The run is in
+benchmark while it ran (`bench/run.sh`). The run is in
 [`bench/results`](bench/results), and `bench/charts.py` draws the charts
-from it.
+from it, as TikZ (the `.tex` of each is beside its `.svg` in
+[`bench/charts`](bench/charts)).
 
 ![Time from a key to its echo](bench/charts/typing.svg)
 
@@ -145,8 +146,23 @@ tail drops cheaply).
 above does not: the tests of mosh's own paper, links modelled on cellular
 ones (loss in fades, delay that varies, a rate limit), the link gone for
 seconds, the client's address changing, an agent's output, and records
-through a forwarded connection as Oxbow sends a microphone. Their results
-are not in this document yet.
+through a forwarded connection as Oxbow sends a microphone. From the
+same machine and the same code (`890dfb6`), median of 3 runs:
+
+![mosh's benchmark program and the loss test of the mosh paper](bench/charts/mosh-tests.svg)
+
+![Typing on links that fade as radio does](bench/charts/cellular.svg)
+
+mosh has one benchmark program (`src/examples/benchmark.cc`: for each
+keystroke, predict its echo, lay it over the screen, compute the output);
+`examples/predictbench.rs` is the same loop on rosh's client. The mosh
+paper tested loss with 100 ms of round trip and 29% of datagrams lost
+each way, no local echo; its other result, how many keystrokes show at
+once over half a second of round trip, comes out the same for both here
+(95%; its traces of real typing are not published, so the typing is made
+up). The link gone for 2, 10 and 30 s and the client's address changing
+are ties: both show a fresh screen within about a tenth of a second of
+the link coming back.
 
 ## Caveats
 

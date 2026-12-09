@@ -1,0 +1,43 @@
+\documentclass[tikz,border=8pt]{standalone}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{textcomp}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\definecolor{mosh}{RGB}{154,163,173}
+\definecolor{rosh}{RGB}{232,89,12}
+\definecolor{soft}{RGB}{82,96,109}
+\definecolor{rule}{RGB}{214,219,224}
+\begin{document}
+\begin{tikzpicture}[x=1cm,y=1cm]
+\node[anchor=north west,inner sep=0,font=\large\bfseries] at (0,0) {Ahead on mosh's own tests};
+\node[anchor=north west,inner sep=0,font=\small,text=soft,text width=16.0cm] at (0,-0.62) {mosh's benchmark program and the mosh paper's loss test (29\% lost each way).};
+\node[anchor=north east,inner sep=0,font=\small] at (16.0,-0.02)
+  {\tikz\fill[mosh] (0,0) rectangle (0.28,0.28);\; mosh 1.4\quad
+    \tikz\fill[rosh] (0,0) rectangle (0.28,0.28);\; rosh};
+
+\node[anchor=west,inner sep=0,font=\bfseries] at (0,-1.90) {mosh's benchmark};
+\node[anchor=west,inner sep=0,font=\small,text=soft] at (0,-2.35) {client work per keystroke};
+\fill[mosh] (5.3,-2.12) rectangle (11.900,-1.72);
+\node[anchor=west,inner sep=0,font=\small] at (12.050,-1.92) {38.1\,\textmu{}s};
+\fill[rosh] (5.3,-2.62) rectangle (8.737,-2.22);
+\node[anchor=west,inner sep=0,font=\small\bfseries] at (8.887,-2.42) {19.9\,\textmu{}s};
+\node[anchor=east,inner sep=0,font=\Large\bfseries,text=rosh] at (16.0,-2.12) {1.9$\times$};
+\draw[rule] (0,-3.03) -- (16.0,-3.03);
+\node[anchor=west,inner sep=0,font=\bfseries] at (0,-3.45) {The paper's loss test};
+\node[anchor=west,inner sep=0,font=\small,text=soft] at (0,-3.90) {typical keystroke (median)};
+\fill[mosh] (5.3,-3.67) rectangle (11.900,-3.27);
+\node[anchor=west,inner sep=0,font=\small] at (12.050,-3.47) {152\,ms};
+\fill[rosh] (5.3,-4.17) rectangle (9.717,-3.77);
+\node[anchor=west,inner sep=0,font=\small\bfseries] at (9.867,-3.97) {102\,ms};
+\node[anchor=east,inner sep=0,font=\Large\bfseries,text=rosh] at (16.0,-3.67) {1.5$\times$};
+\draw[rule] (0,-4.58) -- (16.0,-4.58);
+\node[anchor=west,inner sep=0,font=\bfseries] at (0,-5.00) {The paper's loss test};
+\node[anchor=west,inner sep=0,font=\small,text=soft] at (0,-5.45) {slow keystrokes (95th percentile)};
+\fill[mosh] (5.3,-5.22) rectangle (11.900,-4.82);
+\node[anchor=west,inner sep=0,font=\small] at (12.050,-5.02) {558\,ms};
+\fill[rosh] (5.3,-5.72) rectangle (8.903,-5.32);
+\node[anchor=west,inner sep=0,font=\small\bfseries] at (9.053,-5.52) {305\,ms};
+\node[anchor=east,inner sep=0,font=\Large\bfseries,text=rosh] at (16.0,-5.22) {1.8$\times$};
+\end{tikzpicture}
+\end{document}
