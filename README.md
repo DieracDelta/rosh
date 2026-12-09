@@ -10,6 +10,12 @@ mosh 1.4.
 
 rosh is not wire-compatible with mosh: both ends must be rosh.
 
+![Time from a key to its echo: mosh 9.7 ms, rosh 1.4 ms on a fast link; on a link losing 10% of packets, 95th percentile 273 ms against 89 ms](bench/charts/typing.svg)
+
+![On a link losing 10% of packets, 9 full-screen redraws in 10 are on screen within 0.17 s with rosh, 0.9 s with mosh](bench/charts/lossy.svg)
+
+More in [BENCHMARKS.md](BENCHMARKS.md).
+
 Platforms: Linux (client and server, tested) and macOS (client and server;
 builds for aarch64/x86_64-apple-darwin, waits with `select` there because
 macOS `poll` does not support terminals; ECN is Linux-only).

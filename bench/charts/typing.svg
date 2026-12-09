@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 364" width="860" height="364" role="img" aria-label="A keystroke's echo comes back sooner">
+<rect width="860" height="364" rx="10" fill="#ffffff"/>
+<text x="28.0" y="38.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#1f2933" text-anchor="start">A keystroke's echo comes back sooner</text>
+<text x="28.0" y="60.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#52606d" text-anchor="start">Time from pressing a key to seeing it, local echo off. Each row on its own scale.</text>
+<rect x="640.0" y="28.0" width="12.0" height="12.0" rx="3" fill="#9aa3ad"/>
+<text x="658.0" y="38.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#52606d" text-anchor="start">mosh 1.4</text>
+<rect x="736.0" y="28.0" width="12.0" height="12.0" rx="3" fill="#e8590c"/>
+<text x="754.0" y="38.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#52606d" text-anchor="start">rosh</text>
+<text x="28.0" y="116.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#1f2933" text-anchor="start">Fast link</text>
+<text x="28.0" y="134.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#52606d" text-anchor="start">typical keystroke (median)</text>
+<rect x="258.0" y="102.0" width="392.0" height="19.0" rx="3" fill="#9aa3ad"/>
+<text x="658.0" y="116.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#1f2933" text-anchor="start">9.7 ms</text>
+<rect x="258.0" y="126.0" width="57.3" height="19.0" rx="3" fill="#e8590c"/>
+<text x="323.3" y="140.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1f2933" text-anchor="start">1.4 ms</text>
+<text x="832.0" y="132.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="700" fill="#e8590c" text-anchor="end">6.8x</text>
+<text x="28.0" y="202.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#1f2933" text-anchor="start">80 ms link</text>
+<text x="28.0" y="220.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#52606d" text-anchor="start">typical keystroke (median)</text>
+<rect x="258.0" y="188.0" width="392.0" height="19.0" rx="3" fill="#9aa3ad"/>
+<text x="658.0" y="202.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#1f2933" text-anchor="start">89.8 ms</text>
+<rect x="258.0" y="212.0" width="368.9" height="19.0" rx="3" fill="#e8590c"/>
+<text x="634.9" y="226.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1f2933" text-anchor="start">84.5 ms</text>
+<text x="832.0" y="218.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="700" fill="#e8590c" text-anchor="end">6% less</text>
+<line x1="28.0" y1="170.0" x2="832.0" y2="170.0" stroke="#e4e7eb" stroke-width="1"/>
+<text x="28.0" y="288.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#1f2933" text-anchor="start">80 ms link losing 10%</text>
+<text x="28.0" y="306.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#52606d" text-anchor="start">slow keystrokes (95th percentile)</text>
+<rect x="258.0" y="274.0" width="392.0" height="19.0" rx="3" fill="#9aa3ad"/>
+<text x="658.0" y="288.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#1f2933" text-anchor="start">273 ms</text>
+<rect x="258.0" y="298.0" width="127.2" height="19.0" rx="3" fill="#e8590c"/>
+<text x="393.2" y="312.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1f2933" text-anchor="start">88.6 ms</text>
+<text x="832.0" y="304.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="700" fill="#e8590c" text-anchor="end">3.1x</text>
+<line x1="28.0" y1="256.0" x2="832.0" y2="256.0" stroke="#e4e7eb" stroke-width="1"/>
+</svg>

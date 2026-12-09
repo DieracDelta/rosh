@@ -14,7 +14,17 @@ python3 -I bench/compare.py --mosh /nix/store/...-mosh-1.4.0/bin \
 
 Results: median of 3 runs, rosh at `c4ac8ad`, mosh 1.4.0 (nixpkgs), on an
 AMD Ryzen 9 5950X running Linux 7.3, with 8 CPUs reserved for the
-benchmark while it ran.
+benchmark while it ran. The run is in
+[`bench/results`](bench/results), and `bench/charts.py` draws the charts
+from it.
+
+![Time from a key to its echo](bench/charts/typing.svg)
+
+![Time to draw a full-screen redraw on a link losing 10% of packets, all 72 redraws](bench/charts/lossy.svg)
+
+![Bytes on the wire as a share of mosh's](bench/charts/bytes.svg)
+
+![Startup and output flood](bench/charts/speed.svg)
 
 ## Summary
 

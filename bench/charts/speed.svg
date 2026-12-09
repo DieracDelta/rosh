@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 364" width="860" height="364" role="img" aria-label="Faster to start, faster through a flood of output">
+<rect width="860" height="364" rx="10" fill="#ffffff"/>
+<text x="28.0" y="38.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#1f2933" text-anchor="start">Faster to start, faster through a flood of output</text>
+<text x="28.0" y="60.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#52606d" text-anchor="start">Each row on its own scale.</text>
+<rect x="640.0" y="28.0" width="12.0" height="12.0" rx="3" fill="#9aa3ad"/>
+<text x="658.0" y="38.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#52606d" text-anchor="start">mosh 1.4</text>
+<rect x="736.0" y="28.0" width="12.0" height="12.0" rx="3" fill="#e8590c"/>
+<text x="754.0" y="38.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#52606d" text-anchor="start">rosh</text>
+<text x="28.0" y="116.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#1f2933" text-anchor="start">Startup</text>
+<text x="28.0" y="134.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#52606d" text-anchor="start">connect to first screen, 40 ms link</text>
+<rect x="258.0" y="102.0" width="392.0" height="19.0" rx="3" fill="#9aa3ad"/>
+<text x="658.0" y="116.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#1f2933" text-anchor="start">203 ms</text>
+<rect x="258.0" y="126.0" width="123.5" height="19.0" rx="3" fill="#e8590c"/>
+<text x="389.5" y="140.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1f2933" text-anchor="start">63.9 ms</text>
+<text x="832.0" y="132.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="700" fill="#e8590c" text-anchor="end">3.2x</text>
+<text x="28.0" y="202.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#1f2933" text-anchor="start">Output flood</text>
+<text x="28.0" y="220.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#52606d" text-anchor="start">a million lines: time to the last one</text>
+<rect x="258.0" y="188.0" width="392.0" height="19.0" rx="3" fill="#9aa3ad"/>
+<text x="658.0" y="202.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#1f2933" text-anchor="start">0.83 s</text>
+<rect x="258.0" y="212.0" width="203.1" height="19.0" rx="3" fill="#e8590c"/>
+<text x="469.1" y="226.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1f2933" text-anchor="start">0.43 s</text>
+<text x="832.0" y="218.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="700" fill="#e8590c" text-anchor="end">1.9x</text>
+<line x1="28.0" y1="170.0" x2="832.0" y2="170.0" stroke="#e4e7eb" stroke-width="1"/>
+<text x="28.0" y="288.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#1f2933" text-anchor="start">Output flood</text>
+<text x="28.0" y="306.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#52606d" text-anchor="start">server CPU time</text>
+<rect x="258.0" y="274.0" width="392.0" height="19.0" rx="3" fill="#9aa3ad"/>
+<text x="658.0" y="288.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#1f2933" text-anchor="start">0.81 s</text>
+<rect x="258.0" y="298.0" width="203.3" height="19.0" rx="3" fill="#e8590c"/>
+<text x="469.3" y="312.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1f2933" text-anchor="start">0.42 s</text>
+<text x="832.0" y="304.0" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="700" fill="#e8590c" text-anchor="end">1.9x</text>
+<line x1="28.0" y1="256.0" x2="832.0" y2="256.0" stroke="#e4e7eb" stroke-width="1"/>
+</svg>
