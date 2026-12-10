@@ -813,55 +813,72 @@ def shown_ticks(s, stamps):
     return out
 
 
-def w_outage(tool, bins, tmp, seconds=10.0):
+def w_outage(tool, bins, tmp, seconds=10.0, times=4):
     """The link goes away for a while (a tunnel, a lift) under a screen
     that keeps changing, and comes back: how long until the client shows
-    something written after it came back, and how long until a keystroke
-    typed at that moment is echoed."""
+    something written after it came back. Several times over, each a
+    little longer than the last by an odd amount: the answer depends on
+    where in a tool's rhythm of frames the link happens to return."""
+    rng = random.Random(9)
     command, stamps = ticker(tmp)
     s = Session(tool, bins, command, {"delay": 0.04})
     s.wait_match(rb"T\d\d+\.", 20)
-    time.sleep(1.0)
-    s.proxy.blackout(seconds)
-    time.sleep(seconds)
-    back = time.monotonic()
-    time.sleep(8.0)
-    fresh = [shown for written, shown in shown_ticks(s, stamps) if written >= back]
-    first_down = next((t for t, d in s.proxy.delivered if t >= back and d == "down"), None)
+    backs = []
+    for _ in range(times):
+        time.sleep(rng.uniform(2.0, 2.2))
+        gone = seconds + rng.uniform(0, 0.2)
+        s.proxy.blackout(gone)
+        backs.append(s.proxy.blackout_until)
+        time.sleep(gone + 4.0)
+    shown = shown_ticks(s, stamps)
+    delivered = list(s.proxy.delivered)
     s.close()
+    fresh, first = [], []
+    for back in backs:
+        after = [t for written, t in shown if written >= back]
+        down = next((t for t, d in delivered if t >= back and d == "down"), None)
+        fresh.append(min(after) - back if after else None)
+        first.append(down - back if down else None)
     return {
-        "fresh_screen_ms": round((min(fresh) - back) * 1000) if fresh else None,
-        "first_datagram_down_ms": round((first_down - back) * 1000) if first_down else None,
+        "fresh_screen_ms": spread(fresh, digits=0),
+        "first_datagram_down_ms": spread(first, digits=0),
     }
 
 
 def w_outage_short(tool, bins, tmp):
-    return w_outage(tool, bins, tmp, 2.0)
+    return w_outage(tool, bins, tmp, 2.0, times=6)
 
 
 def w_outage_long(tool, bins, tmp):
-    return w_outage(tool, bins, tmp, 30.0)
+    return w_outage(tool, bins, tmp, 30.0, times=2)
 
 
 def w_roam(tool, bins, tmp):
     """The client's address changes (Wi-Fi to cellular) under a changing
-    screen: the longest the screen stood still around the change. The
-    server keeps sending to the old address until it hears from the new
-    one."""
+    screen: the longest the screen stood still around the change, six
+    times over. The server keeps sending to the old address until it
+    hears from the new one."""
+    rng = random.Random(9)
     command, stamps = ticker(tmp)
     s = Session(tool, bins, command, {"delay": 0.04})
     s.wait_match(rb"T\d\d+\.", 20)
-    time.sleep(2.0)
-    moved = time.monotonic()
-    s.proxy.roam()
-    time.sleep(5.0)
+    moves = []
+    for _ in range(6):
+        time.sleep(rng.uniform(3.0, 3.3))
+        moves.append(time.monotonic())
+        s.proxy.roam()
+    time.sleep(3.0)
     shown = sorted(t for _, t in shown_ticks(s, stamps))
     s.close()
-    before = [b - a for a, b in zip(shown, shown[1:]) if b < moved]
-    around = [b - a for a, b in zip(shown, shown[1:]) if a <= moved + 3.0 and b >= moved]
+    gaps = list(zip(shown, shown[1:]))
+    usual = sorted(b - a for a, b in gaps if b < moves[0])
+    still = []
+    for moved in moves:
+        around = [b - a for a, b in gaps if a <= moved + 2.0 and b >= moved]
+        still.append(max(around) if around else None)
     return {
-        "longest_still_ms": round(max(around) * 1000) if around else None,
-        "usual_still_ms": round(sorted(before)[len(before) // 2] * 1000) if before else None,
+        "longest_still_ms": spread(still, digits=0),
+        "usual_still_ms": round(usual[len(usual) // 2] * 1000) if usual else None,
     }
 
 
@@ -914,7 +931,7 @@ time.sleep(60)
 def w_agent(tool, bins, tmp, link=None):
     links = patterns(link or {})
     seconds = 20 if len(links) == 1 else 12
-    behind, never, kbytes, pkts = [], 0, [], []
+    behind, age, never, kbytes, pkts = [], [], 0, [], []
     for one in links:
         command, stamps = agent(tmp, seconds)
         s = Session(tool, bins, command, one)
@@ -938,9 +955,20 @@ def w_agent(tool, bins, tmp, link=None):
                 stale[n] = shown - written[n]
         behind += [stale[n] for n in written if n > 2 and n in stale]
         never += sum(n not in stale for n in written if n > 2)
+        # How old what the screen shows is, as time goes by: between two
+        # marks shown, the first of them keeps ageing. (How long a mark
+        # shown took to arrive says less: a mark that is skipped counts
+        # for nothing there, and it is the stalest of all.)
+        timeline = sorted((stale[n] + written[n], written[n]) for n in stale if n > 2)
+        for (at, was), (until, _) in zip(timeline, timeline[1:]):
+            t = at
+            while t < until:
+                age.append(t - was)
+                t += 0.01
         kbytes.append(st["down_bytes"] / 1000 / took)
         pkts.append(st["down_pkts"] / took)
     return {
+        "screen_age_ms": spread(age),
         "behind_ms": spread(behind),
         "marks_never_shown": never,
         "down_kbytes_per_s": round(sum(kbytes) / len(kbytes), 1),
