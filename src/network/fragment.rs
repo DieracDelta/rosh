@@ -30,7 +30,7 @@ pub const MAX_FRAGMENTS: u64 = 8192;
 /// Hard cap on decompressed instruction size (zip-bomb guard).
 const MAX_INSTRUCTION_BYTES: usize = 32 << 20;
 /// Number of partially assembled instructions kept at once.
-const MAX_PARTIAL: usize = 4;
+const MAX_PARTIAL: usize = 8;
 /// Instruction flags: the diff is raw DEFLATE; the new state is the old
 /// one plus one; no state before the old one need be kept.
 const INST_COMPRESSED: u8 = 1;
@@ -495,40 +495,36 @@ impl Assembler {
     /// the last `recent` ms.
     #[must_use]
     pub fn in_progress(&self, now: u64, recent: u64) -> bool {
-        self.latest()
-            .is_some_and(|p| now.saturating_sub(p.last_arrival) < recent)
+        self.partial
+            .iter()
+            .any(|p| now.saturating_sub(p.last_arrival) < recent)
     }
 
-    fn latest(&self) -> Option<&Partial> {
-        self.partial.iter().max_by_key(|p| p.touched)
+    /// Drop any incomplete instruction older than `id`: a newer one has
+    /// been applied directly, so those are no longer needed.
+    pub fn discard_before(&mut self, id: u64) {
+        self.partial.retain(|p| p.id >= id);
     }
 
-    /// What we hold of the most recent incomplete instruction, once its
-    /// gaps can be believed: its last fragment has arrived (fragments go
-    /// out in order, so the gaps are losses, or reordering, which the
-    /// sender allows for), or nothing of it has arrived for long enough
-    /// that the rest of the burst must be lost
-    /// ([`Assembler::quiet_deadline`]).
+    /// What we hold of the oldest incomplete instruction whose gaps can
+    /// be believed: its last fragment has arrived (fragments go out in
+    /// order, so the gaps are losses, or reordering, which the sender
+    /// allows for), or nothing of it has arrived for long enough that the
+    /// rest of the burst must be lost ([`Assembler::quiet_deadline`]).
     #[must_use]
     pub fn report(&self) -> Option<Report> {
-        let p = self.latest()?;
-        (p.ended || p.quiet_reports > 0).then(|| Report {
+        let p = self
+            .partial
+            .iter()
+            .filter(|p| p.ended || p.quiet_reports > 0)
+            .min_by_key(|p| p.id)?;
+        Some(Report {
             id: p.id,
             have: p.parts.iter().map(Option::is_some).collect(),
         })
     }
 
-    /// When to tell the sender what is missing because nothing more is
-    /// arriving: the burst's tail was lost (the last fragment with it, or
-    /// no report would be owed to a timer), or a report, or the fragments
-    /// sent in answer to one, were. `srtt` is the round trip in ms.
-    ///
-    /// The sender's own timeout covers all of these, but it has to be
-    /// long enough for an ack that the receiver may hold back, and the
-    /// receiver sees a burst stop within a few fragment times.
-    #[must_use]
-    pub fn quiet_deadline(&self, srtt: u64) -> Option<u64> {
-        let p = self.latest()?;
+    fn deadline_of(&self, p: &Partial, srtt: u64) -> Option<u64> {
         if p.quiet_reports >= MAX_QUIET_REPORTS {
             return None;
         }
@@ -555,9 +551,35 @@ impl Assembler {
         Some(p.last_arrival + quiet)
     }
 
+    /// When to tell the sender what is missing because nothing more is
+    /// arriving: the burst's tail was lost (the last fragment with it, or
+    /// no report would be owed to a timer), or a report, or the fragments
+    /// sent in answer to one, were. `srtt` is the round trip in ms.
+    ///
+    /// The sender's own timeout covers all of these, but it has to be
+    /// long enough for an ack that the receiver may hold back, and the
+    /// receiver sees a burst stop within a few fragment times.
+    #[must_use]
+    pub fn quiet_deadline(&self, srtt: u64) -> Option<u64> {
+        self.partial
+            .iter()
+            .filter_map(|p| self.deadline_of(p, srtt))
+            .min()
+    }
+
     /// The quiet deadline passed: [`Assembler::report`] now reports.
-    pub fn quiet_report(&mut self, now: u64) {
-        if let Some(p) = self.partial.iter_mut().max_by_key(|p| p.touched) {
+    pub fn quiet_report(&mut self, now: u64, srtt: u64) {
+        let mut best: Option<(usize, u64)> = None;
+        for (i, p) in self.partial.iter().enumerate() {
+            if let Some(d) = self.deadline_of(p, srtt)
+                && d <= now
+                && best.is_none_or(|(_, id)| p.id < id)
+            {
+                best = Some((i, p.id));
+            }
+        }
+        if let Some((i, _)) = best {
+            let p = &mut self.partial[i];
             p.quiet_reports += 1;
             p.last_quiet_report = now;
         }
@@ -886,7 +908,7 @@ mod tests {
         // Quiet for half a round trip (longer than several fragment
         // times): the burst is over.
         assert_eq!(asm.quiet_deadline(srtt), Some(last_arrival + 40));
-        asm.quiet_report(last_arrival + 40);
+        asm.quiet_report(last_arrival + 40, srtt);
         let report = asm.report().expect("report");
         assert_eq!(report.have.len(), n);
         assert_eq!(report.missing().collect::<Vec<_>>(), vec![2, n - 2, n - 1]);
@@ -897,8 +919,8 @@ mod tests {
         // again after time for an answer, a few times.
         let again = asm.quiet_deadline(srtt).expect("again");
         assert_eq!(again, last_arrival + 40 + 140);
-        asm.quiet_report(again);
-        asm.quiet_report(again + 140);
+        asm.quiet_report(again, srtt);
+        asm.quiet_report(again + 140, srtt);
         assert_eq!(asm.quiet_deadline(srtt), None);
         // A fragment arriving starts over; the last one makes the report
         // owed at once, and the timer only repeats it.

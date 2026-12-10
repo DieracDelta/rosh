@@ -131,6 +131,18 @@ impl Complete {
         (first, self.channel.iter().skip(skip).cloned().collect())
     }
 
+    /// Payload bytes of channel data events at index `>= from`.
+    #[must_use]
+    pub fn channel_bytes_since(&self, from: u64) -> usize {
+        let first = from.max(self.channel_base);
+        let skip = usize::try_from(first - self.channel_base).unwrap_or(usize::MAX);
+        self.channel
+            .iter()
+            .skip(skip)
+            .map(ChanEvent::data_len)
+            .sum()
+    }
+
     /// Forget channel events before `end` (acknowledged / consumed).
     pub fn trim_channel(&mut self, end: u64) {
         while self.channel_base < end && self.channel.pop_front().is_some() {

@@ -78,6 +78,10 @@ pub struct Connection {
     srtt: f64,
     rttvar: f64,
     rtt_hit: bool,
+    /// Minimum RTT observed in the current and previous 10 s windows.
+    min_rtt_cur: f64,
+    min_rtt_prev: f64,
+    min_rtt_at: u64,
     last_heard: Option<u64>,
     remote_addr: Option<SocketAddr>,
     is_server: bool,
@@ -115,6 +119,9 @@ impl Connection {
             srtt: 1000.0,
             rttvar: 500.0,
             rtt_hit: false,
+            min_rtt_cur: 1000.0,
+            min_rtt_prev: 1000.0,
+            min_rtt_at: 0,
             last_heard: None,
             remote_addr,
             is_server,
@@ -163,6 +170,17 @@ impl Connection {
         self.srtt
     }
 
+    /// Lowest round trip seen over the last 10–20 s (the path's base
+    /// propagation delay without queue buildup).
+    #[must_use]
+    pub fn min_rtt(&self) -> f64 {
+        if self.rtt_hit {
+            self.min_rtt_cur.min(self.min_rtt_prev)
+        } else {
+            self.srtt
+        }
+    }
+
     /// Whether a round trip has been measured yet.
     #[must_use]
     pub const fn has_rtt(&self) -> bool {
@@ -179,6 +197,15 @@ impl Connection {
         self.last_ce
             .is_some_and(|t| now.saturating_sub(t) < CONGESTION_MEMORY)
             || (self.rtt_hit && self.srtt >= f64::from(CONGESTION_PENALTY))
+    }
+
+    /// Like [`Connection::congested`], but does not false-trigger on a
+    /// path whose baseline round trip is already >= 500 ms.
+    #[must_use]
+    pub fn ecn_congested(&self, now: u64) -> bool {
+        self.last_ce
+            .is_some_and(|t| now.saturating_sub(t) < CONGESTION_MEMORY)
+            || (self.rtt_hit && self.srtt >= self.min_rtt() + f64::from(CONGESTION_PENALTY) * 0.8)
     }
 
     /// The sequence number the next datagram sealed will have.
@@ -311,9 +338,19 @@ impl Connection {
                     const BETA: f64 = 1.0 / 4.0;
                     self.rttvar = (1.0 - BETA) * self.rttvar + BETA * (self.srtt - r).abs();
                     self.srtt = (1.0 - ALPHA) * self.srtt + ALPHA * r;
+                    if now.saturating_sub(self.min_rtt_at) >= 10_000 {
+                        self.min_rtt_prev = self.min_rtt_cur;
+                        self.min_rtt_cur = r;
+                        self.min_rtt_at = now;
+                    } else if r < self.min_rtt_cur {
+                        self.min_rtt_cur = r;
+                    }
                 } else {
                     self.srtt = r;
                     self.rttvar = r / 2.0;
+                    self.min_rtt_cur = r;
+                    self.min_rtt_prev = r;
+                    self.min_rtt_at = now;
                     self.rtt_hit = true;
                 }
             }

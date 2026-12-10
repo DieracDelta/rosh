@@ -89,6 +89,21 @@ impl UserStream {
         self.events.push_back(UserEvent::Channel(ev));
     }
 
+    /// Payload bytes of channel data events at index `>= from`.
+    #[must_use]
+    pub fn channel_bytes_since(&self, from: u64) -> usize {
+        let first = from.max(self.base);
+        let skip = usize::try_from(first - self.base).unwrap_or(usize::MAX);
+        self.events
+            .iter()
+            .skip(skip)
+            .map(|e| match e {
+                UserEvent::Channel(c) => c.data_len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &UserEvent> {
         self.events.iter()
     }

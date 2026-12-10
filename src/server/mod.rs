@@ -387,6 +387,14 @@ fn serve(opts: &ServerOptions, socket: &UdpSocket, key: &Key) -> Result<()> {
         if s.send(now) {
             s.urgent = false;
         }
+        for _ in 0..4 {
+            if !s.mux.has_outgoing() || !s.publish_channel_events() {
+                break;
+            }
+            if s.send(now) {
+                s.urgent = false;
+            }
+        }
     }
 
     if let Some(mut p) = s.pty.take() {
@@ -517,26 +525,32 @@ impl Server<'_> {
 
     /// Queue channel events produced by the mux for the client, and forget
     /// the ones the client has acknowledged.
-    fn publish_channel_events(&mut self) {
+    fn publish_channel_events(&mut self) -> bool {
         let acked = self.net.acked_state().channel_end();
         self.terminal.trim_channel(acked);
-        let evs = self.mux.take_outgoing();
         for w in self.mux.warnings.drain(..) {
             eprintln!("rosh-server: {w}");
         }
+        if self.net.shutdown_in_progress() {
+            return false;
+        }
+        let unsent = self
+            .terminal
+            .channel_bytes_since(self.net.last_sent_state().channel_end());
+        let budget = self.net.stream_budget().saturating_sub(unsent);
+        let evs = self.mux.take_outgoing_up_to(budget);
         if evs.is_empty() {
-            return;
+            return false;
         }
         for ev in evs {
             self.terminal.push_channel(ev);
         }
         // A stream is not a screen: every piece of it is wanted, as soon
-        // as it can be had.
-        self.net.expedite();
+        // as it can be had (governed by `cwnd` and pacing).
+        self.net.expedite_stream();
         self.urgent = true;
-        if !self.net.shutdown_in_progress() {
-            self.net.set_current_state(self.terminal.clone());
-        }
+        self.net.set_current_state(self.terminal.clone());
+        true
     }
 
     fn read_pty(&mut self, now: u64) {

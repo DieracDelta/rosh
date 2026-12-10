@@ -608,6 +608,12 @@ pub fn run(key: &Key, servers: Vec<SocketAddr>, opts: ClientOptions) -> Result<E
             c.net.connection_mut().set_remote(addr);
         }
         c.send(now);
+        for _ in 0..4 {
+            if !c.mux.has_outgoing() || !c.publish_channel_events(now) {
+                break;
+            }
+            c.send(now);
+        }
     }
 
     // Restore the terminal.
@@ -781,18 +787,28 @@ impl Client {
         }
     }
 
-    fn publish_channel_events(&mut self, now: u64) {
+    fn publish_channel_events(&mut self, now: u64) -> bool {
         if let Some(w) = self.mux.warnings.pop() {
             self.notifications.set_network_error(&w, now);
             self.mux.warnings.clear();
         }
         if self.net.shutdown_in_progress() {
-            return;
+            return false;
         }
-        for ev in self.mux.take_outgoing() {
+        let unsent = self
+            .net
+            .current_state()
+            .channel_bytes_since(self.net.last_sent_state().end());
+        let budget = self.net.stream_budget().saturating_sub(unsent);
+        let evs = self.mux.take_outgoing_up_to(budget);
+        if evs.is_empty() {
+            return false;
+        }
+        for ev in evs {
             self.net.current_state_mut().push_channel(ev);
-            self.net.expedite();
         }
+        self.net.expedite_stream();
+        true
     }
 
     /// Returns false on EOF.

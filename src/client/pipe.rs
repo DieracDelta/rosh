@@ -143,9 +143,16 @@ pub fn run(
             eprintln!("rosh: {w}");
         }
         if !net.shutdown_in_progress() {
-            for ev in mux.take_outgoing() {
-                net.current_state_mut().push_channel(ev);
-                net.expedite();
+            let unsent = net
+                .current_state()
+                .channel_bytes_since(net.last_sent_state().end());
+            let budget = net.stream_budget().saturating_sub(unsent);
+            let evs = mux.take_outgoing_up_to(budget);
+            if !evs.is_empty() {
+                for ev in evs {
+                    net.current_state_mut().push_channel(ev);
+                }
+                net.expedite_stream();
             }
         }
 
@@ -182,13 +189,32 @@ pub fn run(
         {
             net.connection_mut().set_remote(addr);
         }
-        let datagrams = net.tick(now);
-        if let Some(addr) = net.connection().remote_addr() {
-            for d in datagrams {
-                if let Err(e) = sockets.newest().send_to(&d, addr)
-                    && sys::is_msgsize(&e)
-                {
-                    net.connection_mut().shrink_datagram_size();
+        for step in 0..5 {
+            if step > 0 {
+                if net.shutdown_in_progress() || !mux.has_outgoing() {
+                    break;
+                }
+                let unsent = net
+                    .current_state()
+                    .channel_bytes_since(net.last_sent_state().end());
+                let budget = net.stream_budget().saturating_sub(unsent);
+                let evs = mux.take_outgoing_up_to(budget);
+                if evs.is_empty() {
+                    break;
+                }
+                for ev in evs {
+                    net.current_state_mut().push_channel(ev);
+                }
+                net.expedite_stream();
+            }
+            let datagrams = net.tick(now);
+            if let Some(addr) = net.connection().remote_addr() {
+                for d in datagrams {
+                    if let Err(e) = sockets.newest().send_to(&d, addr)
+                        && sys::is_msgsize(&e)
+                    {
+                        net.connection_mut().shrink_datagram_size();
+                    }
                 }
             }
         }

@@ -411,7 +411,8 @@ pub struct Mux {
     next_id: u64,
     chans: BTreeMap<u64, Chan>,
     listeners: Vec<Listener>,
-    out: Vec<ChanEvent>,
+    out: VecDeque<ChanEvent>,
+    out_bytes: usize,
     wake_rx: UnixStream,
     wake_tx: UnixStream,
     done_tx: mpsc::Sender<Done>,
@@ -446,7 +447,8 @@ impl Mux {
             next_id: 0,
             chans: BTreeMap::new(),
             listeners: Vec::new(),
-            out: Vec::new(),
+            out: VecDeque::new(),
+            out_bytes: 0,
             wake_rx,
             wake_tx,
             done_tx,
@@ -473,19 +475,78 @@ impl Mux {
     pub fn reset_for_new_client(&mut self) {
         self.chans.clear();
         self.out.clear();
+        self.out_bytes = 0;
         self.remote_targets.clear();
         self.listeners
             .retain(|l| matches!(l.kind, AcceptKind::Agent));
     }
 
+    fn push_out(&mut self, ev: ChanEvent) {
+        self.out_bytes += ev.data_len();
+        self.out.push_back(ev);
+    }
+
+    /// Whether outgoing channel events are waiting to be sent.
+    #[must_use]
+    pub fn has_outgoing(&self) -> bool {
+        !self.out.is_empty()
+    }
+
     /// Events to transmit to the peer.
     pub fn take_outgoing(&mut self) -> Vec<ChanEvent> {
+        self.take_outgoing_up_to(usize::MAX)
+    }
+
+    /// Events to transmit to the peer, taking at most `budget` bytes of
+    /// channel data so a stream does not build one oversized instruction.
+    /// Window credits always go at once; other control events go in FIFO
+    /// order while not blocked behind data.
+    pub fn take_outgoing_up_to(&mut self, budget: usize) -> Vec<ChanEvent> {
+        let mut taken = Vec::new();
+        // Receive-window credits are for the opposite direction and must
+        // never wait behind outgoing data.
+        let mut i = 0;
+        while i < self.out.len() {
+            if matches!(self.out[i], ChanEvent::Window { .. }) {
+                if let Some(ev) = self.out.remove(i) {
+                    taken.push(ev);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        let mut bytes = 0usize;
+        while let Some(front) = self.out.front() {
+            let len = front.data_len();
+            if len == 0 {
+                if let Some(ev) = self.out.pop_front() {
+                    taken.push(ev);
+                }
+            } else if bytes + len <= budget {
+                if let Some(ev) = self.out.pop_front() {
+                    bytes += len;
+                    self.out_bytes -= len;
+                    taken.push(ev);
+                }
+            } else if bytes == 0 && budget > 0 {
+                if let Some(ChanEvent::Data { id, data }) = self.out.pop_front() {
+                    let head: Arc<[u8]> = data[..budget].into();
+                    let tail: Arc<[u8]> = data[budget..].into();
+                    self.out.push_front(ChanEvent::Data { id, data: tail });
+                    self.out_bytes -= budget;
+                    taken.push(ChanEvent::Data { id, data: head });
+                }
+                break;
+            } else {
+                break;
+            }
+        }
         if TRACING {
-            for e in &self.out {
+            for e in &taken {
                 trace(self.side, &format!("out {e:?}"));
             }
         }
-        std::mem::take(&mut self.out)
+        taken
     }
 
     #[must_use]
@@ -512,7 +573,7 @@ impl Mux {
         self.next_id += 1;
         let listen_id = self.next_id;
         self.remote_targets.insert(listen_id, f.target.clone());
-        self.out.push(ChanEvent::Listen {
+        self.push_out(ChanEvent::Listen {
             listen_id,
             bind: f.bind.clone(),
         });
@@ -521,7 +582,7 @@ impl Mux {
     /// Client `-A`: forward the agent at `path`.
     pub fn enable_agent(&mut self, path: PathBuf) {
         self.agent_path = Some(path);
-        self.out.push(ChanEvent::Agent);
+        self.push_out(ChanEvent::Agent);
     }
 
     /// Client: run `argv` on the server, with this process's stdin and
@@ -558,7 +619,7 @@ impl Mux {
                 ..Chan::default()
             },
         );
-        self.out.push(ChanEvent::Open {
+        self.push_out(ChanEvent::Open {
             id,
             target: Target::Exec(argv),
         });
@@ -644,7 +705,7 @@ impl Mux {
                 ..Chan::default()
             },
         );
-        self.out.push(ChanEvent::Open {
+        self.push_out(ChanEvent::Open {
             id: err_id,
             target: Target::Stderr(id),
         });
@@ -680,7 +741,9 @@ impl Mux {
         keys.extend((0..self.listeners.len()).map(|i| (Key::Listener(i), true, false)));
         for (&id, c) in &self.chans {
             if c.stream.is_some() {
-                let want_read = !c.local_eof && c.sent_total - c.peer_consumed < WINDOW;
+                let want_read = !c.local_eof
+                    && self.out_bytes < WINDOW as usize
+                    && c.sent_total - c.peer_consumed < WINDOW;
                 let want_write = !c.out.is_empty();
                 if want_read || want_write {
                     keys.push((Key::Chan(id), want_read, want_write));
@@ -759,26 +822,34 @@ impl Mux {
                     ..Chan::default()
                 },
             );
-            self.out.push(ChanEvent::Open { id, target });
+            self.push_out(ChanEvent::Open { id, target });
         }
     }
 
     fn read_chan(&mut self, id: u64) {
-        let Some(c) = self.chans.get_mut(&id) else {
-            return;
-        };
         let mut buf = vec![0u8; CHUNK];
-        while !c.local_eof && c.sent_total - c.peer_consumed < WINDOW {
-            let room = usize::try_from(WINDOW - (c.sent_total - c.peer_consumed)).unwrap_or(CHUNK);
+        loop {
+            if self.out_bytes >= WINDOW as usize {
+                break;
+            }
+            let Some(c) = self.chans.get_mut(&id) else {
+                return;
+            };
+            if c.local_eof || c.sent_total - c.peer_consumed >= WINDOW {
+                break;
+            }
+            let room = usize::try_from(WINDOW - (c.sent_total - c.peer_consumed))
+                .unwrap_or(CHUNK)
+                .min((WINDOW as usize).saturating_sub(self.out_bytes));
             let Some(s) = c.stream.as_mut() else { return };
             match s.read(&mut buf[..room.min(CHUNK)]) {
                 Ok(0) => {
                     c.local_eof = true;
-                    self.out.push(ChanEvent::Eof { id });
+                    self.push_out(ChanEvent::Eof { id });
                 }
                 Ok(n) => {
                     c.sent_total += n as u64;
-                    self.out.push(ChanEvent::Data {
+                    self.push_out(ChanEvent::Data {
                         id,
                         data: buf[..n].into(),
                     });
@@ -820,18 +891,19 @@ impl Mux {
             self.abort(id);
             return;
         }
+        let mut window_update = None;
         if c.written_total - c.window_sent >= WINDOW / 8
             || (c.out.is_empty() && c.written_total > c.window_sent)
         {
             c.window_sent = c.written_total;
-            self.out.push(ChanEvent::Window {
-                id,
-                consumed: c.written_total,
-            });
+            window_update = Some(c.written_total);
         }
         if c.out.is_empty() && c.peer_eof && !c.shut_wr {
             s.shutdown_write();
             c.shut_wr = true;
+        }
+        if let Some(consumed) = window_update {
+            self.push_out(ChanEvent::Window { id, consumed });
         }
         self.maybe_finish(id);
     }
@@ -847,7 +919,7 @@ impl Mux {
 
     fn abort(&mut self, id: u64) {
         if self.chans.remove(&id).is_some() {
-            self.out.push(ChanEvent::Close { id });
+            self.push_out(ChanEvent::Close { id });
         }
     }
 
@@ -870,7 +942,7 @@ impl Mux {
                 Done::Connected(id, r) => (id, r),
                 Done::Exited(id, code) => {
                     self.execs_exited += 1;
-                    self.out.push(ChanEvent::Exit { id, code });
+                    self.push_out(ChanEvent::Exit { id, code });
                     if let Some(c) = self.chans.get_mut(&id) {
                         c.exited = true;
                     }
@@ -912,20 +984,20 @@ impl Mux {
                     (Side::Client, Target::Remote(lid)) => {
                         match self.remote_targets.get(&lid).cloned() {
                             Some(t) => self.start_connect(id, move || connect_target(&t)),
-                            None => self.out.push(ChanEvent::Close { id }),
+                            None => self.push_out(ChanEvent::Close { id }),
                         }
                     }
                     (Side::Client, Target::Agent) => match self.agent_path.clone() {
                         Some(p) => {
                             self.start_connect(id, move || UnixStream::connect(p).map(Stream::Unix))
                         }
-                        None => self.out.push(ChanEvent::Close { id }),
+                        None => self.push_out(ChanEvent::Close { id }),
                     },
                     (Side::Server, Target::Exec(argv)) => {
                         if let Err(e) = self.spawn_exec(id, &argv) {
                             self.warnings.push(format!("cannot run {argv:?}: {e}"));
-                            self.out.push(ChanEvent::Exit { id, code: 127 });
-                            self.out.push(ChanEvent::Close { id });
+                            self.push_out(ChanEvent::Exit { id, code: 127 });
+                            self.push_out(ChanEvent::Close { id });
                         }
                     }
                     (Side::Client, Target::Stderr(_)) => match UnixStream::pair() {
@@ -946,9 +1018,9 @@ impl Mux {
                                 );
                             }
                         }
-                        Err(_) => self.out.push(ChanEvent::Close { id }),
+                        Err(_) => self.push_out(ChanEvent::Close { id }),
                     },
-                    _ => self.out.push(ChanEvent::Close { id }),
+                    _ => self.push_out(ChanEvent::Close { id }),
                 }
             }
             ChanEvent::Exit { id, code } => {

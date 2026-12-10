@@ -58,14 +58,42 @@ pub struct Timestamped<S> {
     pub state: S,
 }
 
-/// The last multi-fragment instruction we sent, kept for verbatim resend.
+/// State of one data fragment of an [`InFlight`] instruction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FragState {
+    /// Queued for initial send.
+    Queued,
+    /// Sent at `at` ms; awaiting report or acknowledgment.
+    InFlight { at: u64 },
+    /// Confirmed received by a [`Report`].
+    Received,
+    /// Reported missing; waiting to be resent.
+    Missing,
+}
+
+/// A multi-fragment instruction in flight, kept for selective and paced
+/// delivery.
 struct InFlight {
     old_num: u64,
     new_num: u64,
+    /// When the first fragment of this instruction was emitted.
+    first_sent: Option<u64>,
+    /// Delivery counter snapshot when the first fragment was emitted.
+    delivered_at_first: u64,
+    delivered_time_at_first: u64,
+    /// Whether the sender had enough data in flight to measure bottleneck
+    /// bandwidth (as opposed to an app-limited trickle).
+    was_backlogged: bool,
+    /// When a fragment of this instruction was last sent.
     sent_at: u64,
     fragments: Vec<Fragment>,
-    /// Fragments the receiver reported missing since we last sent.
-    missing: Option<Vec<usize>>,
+    /// Repair packets appended after the data fragments (when protected).
+    repairs: Vec<Fragment>,
+    repairs_sent: usize,
+    /// Per-fragment delivery state (`states.len() == fragments.len()`).
+    states: Vec<FragState>,
+    /// Whether missing fragments of the current resend go out twice.
+    resend_double: bool,
     /// Full resends after the base state was culled.
     resends: u32,
     /// A timeout sent only the last fragment, to learn what the receiver
@@ -74,15 +102,76 @@ struct InFlight {
     /// The last fragment has gone out on its own (a probe, or to carry an
     /// ack), so its arrival no longer shows that the burst's tail arrived.
     last_sent_alone: bool,
-    /// The last send was a resend of missing fragments that went out
-    /// twice (see [`Sender::redundant`]).
+    /// The last resend went out twice (see [`Sender::redundant`]).
     doubled: bool,
     /// Do not act on a report before this: the second copies of a doubled
     /// resend were still arriving when the receiver wrote it.
     hold_until: Option<u64>,
+    /// Earliest time missing fragments from a report may be sent (reorder
+    /// grace).
+    resend_after: u64,
+}
+
+#[derive(Clone, Copy)]
+struct DeliverySnap {
+    first_sent: Option<u64>,
+    delivered_at_first: u64,
+    delivered_time_at_first: u64,
+    last_sent: u64,
+    was_backlogged: bool,
+}
+
+impl InFlight {
+    fn delivery_snap(&self) -> DeliverySnap {
+        DeliverySnap {
+            first_sent: self.first_sent,
+            delivered_at_first: self.delivered_at_first,
+            delivered_time_at_first: self.delivered_time_at_first,
+            last_sent: self.sent_at,
+            was_backlogged: self.was_backlogged,
+        }
+    }
+
+    fn has_queued(&self) -> bool {
+        self.states.contains(&FragState::Queued) || self.repairs_sent < self.repairs.len()
+    }
+
+    fn has_missing(&self) -> bool {
+        self.states.contains(&FragState::Missing)
+    }
+
+    fn in_flight_count(&self) -> usize {
+        self.states
+            .iter()
+            .filter(|s| matches!(s, FragState::InFlight { .. }))
+            .count()
+    }
+
+    fn unconfirmed_count(&self) -> usize {
+        self.states
+            .iter()
+            .filter(|s| !matches!(s, FragState::Received))
+            .count()
+    }
+
+    fn pending_count(&self) -> usize {
+        self.states
+            .iter()
+            .filter(|s| matches!(s, FragState::Queued | FragState::Missing))
+            .count()
+            + self.repairs.len().saturating_sub(self.repairs_sent)
+    }
 }
 
 const CULLED_BASE_RESENDS: u32 = 3;
+/// Maximum pipelined multi-fragment instructions in flight at once.
+const MAX_IN_FLIGHT: usize = 4;
+/// Initial congestion window for multi-fragment transfers (packets).
+const CWND_INIT: f64 = 16.0;
+const CWND_MIN: f64 = 4.0;
+const CWND_MAX: f64 = 1024.0;
+/// Maximum paced fragments emitted in one tick.
+const PACE_BURST_MAX: usize = 4;
 /// An instruction of at most this many bytes is sent twice on a lossy
 /// link.
 const SMALL_INSTRUCTION: usize = 200;
@@ -126,7 +215,27 @@ pub struct Sender<S: SyncState> {
     sent: VecDeque<Timestamped<S>>,
     assumed: usize,
     fragmenter: Fragmenter,
-    in_flight: Option<InFlight>,
+    in_flight: VecDeque<InFlight>,
+    /// Congestion window (packets) for multi-fragment instructions.
+    cwnd: f64,
+    ssthresh: f64,
+    last_cc_cut: Option<u64>,
+    /// Until this time (ms), pace below `max_bw` to drain queues.
+    drain_until: u64,
+    /// BBR-style probe cycle: every 6 min_rtt intervals, pace at 1.25x for
+    /// 1 min_rtt (probe), then 0.80x for 1 min_rtt (drain), else 1.0x.
+    probe_at: u64,
+    /// Cumulative multi-fragment packets confirmed delivered, and when.
+    delivered: u64,
+    delivered_time: u64,
+    /// Windowed maximum delivery rate (packets / ms) over the last 5–10 s.
+    bw_cur: f64,
+    bw_prev: f64,
+    bw_at: u64,
+    /// Earliest time (ms) the next paced fragment may be emitted.
+    next_pace: u64,
+    /// Fractional millisecond remainder for pacing intervals.
+    pace_carry: f64,
     next_ack_time: u64,
     next_send_time: Option<u64>,
     mindelay_clock: Option<u64>,
@@ -153,14 +262,17 @@ pub struct Sender<S: SyncState> {
     /// The next frame carries input or answers it
     /// ([`Transport::expedite`]).
     expedite: bool,
+    /// The next send is channel stream data: skip the screen frame
+    /// interval and send delay (governed by `cwnd` and pacing instead).
+    stream_urgent: bool,
     /// The instruction being sent has an empty diff: an ack, a heartbeat.
     ack_only: bool,
     /// The instruction being sent carries nothing that was not sent
     /// before.
     again: bool,
-    /// The datagrams sent lately: sequence number and when (ms), to tell
-    /// what a datagram the peer reports missing was.
-    sent_log: VecDeque<(u64, u64)>,
+    /// The datagrams sent lately: sequence number, timestamp (ms), and
+    /// whether it belonged to a multi-fragment instruction.
+    sent_log: VecDeque<(u64, u64, bool)>,
     /// The link is taken to lose datagrams at random (not from our own
     /// bursts overflowing a queue) until this time: see
     /// [`Sender::redundant`].
@@ -180,7 +292,19 @@ impl<S: SyncState> Sender<S> {
             sent,
             assumed: 0,
             fragmenter: Fragmenter::default(),
-            in_flight: None,
+            in_flight: VecDeque::new(),
+            cwnd: CWND_INIT,
+            ssthresh: CWND_MAX,
+            last_cc_cut: None,
+            drain_until: 0,
+            probe_at: now,
+            delivered: 0,
+            delivered_time: now,
+            bw_cur: 0.0,
+            bw_prev: 0.0,
+            bw_at: now,
+            next_pace: now,
+            pace_carry: 0.0,
             next_ack_time: now,
             next_send_time: Some(now),
             mindelay_clock: None,
@@ -198,6 +322,7 @@ impl<S: SyncState> Sender<S> {
             last_restart: None,
             restarts: 0,
             expedite: false,
+            stream_urgent: false,
             ack_only: false,
             again: false,
             sent_log: VecDeque::new(),
@@ -246,12 +371,166 @@ impl<S: SyncState> Sender<S> {
     /// [`LOSSY_HOLD`] ms. Never while the path signals congestion, where
     /// more datagrams are the wrong answer.
     fn redundant(&self, fragments: usize, now: u64, conn: &Connection) -> bool {
-        fragments <= PROTECTED_MAX_FRAGMENTS && now < self.lossy_until && !conn.congested(now)
+        let queue_congested = fragments > 1
+            && self
+                .last_cc_cut
+                .is_some_and(|t| now.saturating_sub(t) < super::connection::CONGESTION_MEMORY);
+        fragments <= PROTECTED_MAX_FRAGMENTS
+            && now < self.lossy_until
+            && !conn.congested(now)
+            && !queue_congested
     }
 
-    /// When a report of missing fragments may be acted on.
-    fn report_due(inf: &InFlight, conn: &Connection) -> u64 {
-        (inf.sent_at + Self::reorder_grace(conn)).max(inf.hold_until.unwrap_or(0))
+    fn total_in_flight_pkts(&self) -> usize {
+        self.in_flight.iter().map(InFlight::in_flight_count).sum()
+    }
+
+    fn total_unconfirmed_pkts(&self) -> usize {
+        self.in_flight.iter().map(InFlight::unconfirmed_count).sum()
+    }
+
+    fn total_pending_pkts(&self) -> usize {
+        self.in_flight.iter().map(InFlight::pending_count).sum()
+    }
+
+    fn max_bw(&self) -> Option<f64> {
+        let bw = self.bw_cur.max(self.bw_prev);
+        (bw > 0.0).then_some(bw)
+    }
+
+    fn on_delivered(&mut self, pkts: usize, snap: DeliverySnap, now: u64, conn: &Connection) {
+        if pkts == 0 {
+            return;
+        }
+        self.delivered += pkts as u64;
+        self.delivered_time = now;
+
+        if let Some(t0) = snap.first_sent {
+            let d_deliv = self.delivered.saturating_sub(snap.delivered_at_first);
+            let send_elapsed = snap.last_sent.saturating_sub(t0);
+            let ack_elapsed = now.saturating_sub(snap.delivered_time_at_first);
+            let interval = send_elapsed.max(ack_elapsed);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let min_interval = ((conn.min_rtt() / 2.0) as u64).max(20);
+            if d_deliv >= 4
+                && interval >= min_interval
+                && (snap.was_backlogged || self.max_bw().is_some())
+            {
+                let sample = d_deliv as f64 / interval as f64;
+                if now.saturating_sub(self.bw_at) >= 5_000 {
+                    self.bw_prev = self.bw_cur;
+                    self.bw_cur = if snap.was_backlogged { sample } else { 0.0 };
+                    self.bw_at = now;
+                } else if snap.was_backlogged || sample > self.bw_cur {
+                    self.bw_cur = self.bw_cur.max(sample);
+                }
+            }
+        }
+
+        let n = pkts as f64;
+        if self.cwnd < self.ssthresh {
+            self.cwnd = (self.cwnd + n).min(CWND_MAX);
+        } else {
+            self.cwnd = (self.cwnd + n / self.cwnd).min(CWND_MAX);
+        }
+    }
+
+    fn on_congestion(&mut self, now: u64, conn: &Connection) {
+        let min_rtt = conn.min_rtt().max(1.0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let cooldown = (min_rtt as u64).max(20);
+        if self.last_cc_cut.is_some_and(|t| now < t + cooldown) {
+            return;
+        }
+        self.last_cc_cut = Some(now);
+        self.drain_until = now + cooldown;
+        self.probe_at = now + cooldown * 2;
+        let floor = self.max_bw().map_or(CWND_MIN, |bw| {
+            (bw * min_rtt * 2.0).clamp(CWND_MIN, CWND_MAX)
+        });
+        self.cwnd = (self.cwnd * 0.7).max(floor).clamp(CWND_MIN, CWND_MAX);
+        self.ssthresh = self.cwnd;
+    }
+
+    /// Approximate bytes of channel data the transport can take right now
+    /// without building a single oversized instruction or outrunning `cwnd`.
+    fn stream_budget(&self, conn: &Connection) -> usize {
+        if self.in_flight.len() >= MAX_IN_FLIGHT {
+            return 0;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let cwnd_pkts = self.cwnd.ceil() as usize;
+        let used = self.total_unconfirmed_pkts();
+        let room = cwnd_pkts.saturating_sub(used);
+        if room == 0 || (!self.in_flight.is_empty() && room < 4) {
+            return 0;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let chunk_pkts = (self.cwnd / 2.0).clamp(14.0, 256.0) as usize;
+        let max_data = conn
+            .payload_budget()
+            .saturating_sub(Fragment::MAX_HEADER + 10);
+        room.min(chunk_pkts) * max_data.max(1)
+    }
+
+    /// Whether any `InFlight` has fragments queued or missing that can be
+    /// emitted (now or at a future time), returning the earliest wake time.
+    fn next_in_flight_work(&self, now: u64, conn: &Connection) -> Option<u64> {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let cwnd_pkts = self.cwnd.ceil() as usize;
+        let in_flight_pkts = self.total_in_flight_pkts();
+        let pacing = self.pacing_interval_ms(now, conn).is_some();
+        let mut earliest: Option<u64> = None;
+        for (idx, inf) in self.in_flight.iter().enumerate() {
+            if idx > 0 && in_flight_pkts >= cwnd_pkts {
+                break;
+            }
+            let ready_at = if inf.has_missing() {
+                Some(inf.resend_after.max(inf.hold_until.unwrap_or(0)))
+            } else if inf.has_queued() {
+                Some(now)
+            } else {
+                None
+            };
+            if let Some(mut t) = ready_at {
+                if pacing {
+                    t = t.max(self.next_pace);
+                }
+                earliest = Some(earliest.map_or(t, |e| e.min(t)));
+            }
+        }
+        earliest
+    }
+
+    fn pacing_interval_ms(&self, now: u64, conn: &Connection) -> Option<f64> {
+        if !conn.has_rtt() {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let cwnd_pkts = self.cwnd.ceil() as usize;
+        if self.ssthresh >= CWND_MAX && self.total_pending_pkts() <= cwnd_pkts {
+            return None;
+        }
+        let min_rtt = conn.min_rtt().max(1.0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let rtt_ms = (min_rtt as u64).max(20);
+        let gain = if now < self.drain_until {
+            0.80
+        } else {
+            let phase = (now.saturating_sub(self.probe_at) / rtt_ms) % 6;
+            match phase {
+                0 => 1.25,
+                1 => 0.80,
+                _ => 1.0,
+            }
+        };
+        let cwnd_rate = self.cwnd.max(CWND_MIN) / min_rtt;
+        let rate = match self.max_bw() {
+            Some(bw) => (bw * gain).clamp(CWND_MIN / conn.srtt().max(1.0), cwnd_rate * 1.25),
+            None => cwnd_rate,
+        };
+        let ms = 1.0 / rate.max(1e-6);
+        (ms >= 0.5).then_some(ms)
     }
 
     fn update_assumed_receiver_state(&mut self, now: u64, conn: &Connection) {
@@ -260,10 +539,9 @@ impl<S: SyncState> Sender<S> {
         // A large (multi-fragment) state is never assumed delivered: losing
         // any one fragment loses it, and nothing should be built on it
         // until it is acknowledged.
-        let big = self.in_flight.as_ref().map(|f| f.new_num);
         self.assumed = 0;
         for (i, s) in self.sent.iter().enumerate().skip(1) {
-            if Some(s.num) == big {
+            if self.in_flight.iter().any(|f| f.new_num == s.num) {
                 return;
             }
             if now.saturating_sub(s.timestamp) < conn.rto() + ACK_DELAY {
@@ -293,19 +571,23 @@ impl<S: SyncState> Sender<S> {
         let heard_recently = self.last_heard + ACTIVE_RETRY_TIMEOUT > now;
         let interval = Self::send_interval(conn);
         if !self.current.same_as(&self.back().state) {
-            let clock = *self.mindelay_clock.get_or_insert(now);
-            // The frame interval (half a round trip) keeps a busy screen
-            // from sending more frames than are of use. A frame that
-            // carries input, or answers it, does not wait it out: on an
-            // 80 ms link that was up to 40 ms on a keystroke's echo,
-            // whenever another frame happened to go just before.
-            let pace = if self.expedite {
-                interval.min(SEND_INTERVAL_MIN)
+            if self.stream_urgent {
+                self.next_send_time = Some(now);
             } else {
-                interval
-            };
-            self.next_send_time =
-                Some((clock + self.send_mindelay).max(self.back().timestamp + pace));
+                let clock = *self.mindelay_clock.get_or_insert(now);
+                // The frame interval (half a round trip) keeps a busy screen
+                // from sending more frames than are of use. A frame that
+                // carries input, or answers it, does not wait it out: on an
+                // 80 ms link that was up to 40 ms on a keystroke's echo,
+                // whenever another frame happened to go just before.
+                let pace = if self.expedite {
+                    interval.min(SEND_INTERVAL_MIN)
+                } else {
+                    interval
+                };
+                self.next_send_time =
+                    Some((clock + self.send_mindelay).max(self.back().timestamp + pace));
+            }
         } else if !self.current.same_as(&self.sent[self.assumed].state) && heard_recently {
             let mut t = self.back().timestamp + interval;
             if let Some(clock) = self.mindelay_clock {
@@ -318,22 +600,30 @@ impl<S: SyncState> Sender<S> {
             self.next_send_time = None;
         }
 
-        if let Some(inf) = &self.in_flight {
-            if self.sent[0].num >= inf.new_num || !self.sent.iter().any(|s| s.num == inf.new_num) {
-                self.in_flight = None;
-            } else if inf.missing.is_some() {
-                self.next_send_time = Some(Self::report_due(inf, conn));
-            } else if let Some(t) = self.next_send_time {
-                // Another large diff waits until this one is acknowledged
-                // or times out; a small one goes behind it when it is
-                // due (`send_behind`).
-                let timeout = inf.sent_at + conn.rto() + ACK_DELAY;
-                self.next_send_time = Some(if self.current.same_as(&self.back().state) {
-                    timeout
-                } else {
-                    t.min(timeout)
-                });
+        while self
+            .in_flight
+            .front()
+            .is_some_and(|inf| self.sent[0].num >= inf.new_num)
+        {
+            if let Some(done) = self.in_flight.pop_front() {
+                self.on_delivered(done.unconfirmed_count(), done.delivery_snap(), now, conn);
             }
+        }
+        self.in_flight
+            .retain(|inf| self.sent.iter().any(|s| s.num == inf.new_num));
+
+        if let Some(inf) = self.in_flight.front() {
+            let mut wake = self.next_in_flight_work(now, conn);
+            if !inf.has_queued() && !inf.has_missing() {
+                let timeout = inf.sent_at + conn.rto() + ACK_DELAY;
+                wake = Some(wake.map_or(timeout, |w| w.min(timeout)));
+            }
+            if !self.current.same_as(&self.back().state)
+                && let Some(t) = self.next_send_time
+            {
+                wake = Some(wake.map_or(t, |w| w.min(t)));
+            }
+            self.next_send_time = wake;
         }
 
         if self.shutdown_in_progress || self.ack_num == SHUTDOWN_NUM {
@@ -357,11 +647,162 @@ impl<S: SyncState> Sender<S> {
             state: self.current.clone(),
         });
         if self.sent.len() > MAX_SENT_STATES {
-            // Erase from the middle of the queue, keeping the acked state
-            // and the most recent ones.
-            let idx = self.sent.len() - 16;
-            self.sent.remove(idx);
+            // Erase from the middle of the queue, keeping the acked state,
+            // the most recent ones, and any state referenced in flight.
+            let target = self.sent.len() - 16;
+            if let Some(idx) = (1..self.sent.len() - 1)
+                .filter(|&i| {
+                    let num = self.sent[i].num;
+                    !self
+                        .in_flight
+                        .iter()
+                        .any(|f| f.old_num == num || f.new_num == num)
+                })
+                .min_by_key(|&i| i.abs_diff(target))
+            {
+                self.sent.remove(idx);
+            }
         }
+    }
+
+    /// Emit queued or missing fragments of in-flight instructions, paced
+    /// when congested or when more fragments wait than fit in `cwnd`.
+    fn drain_in_flight(&mut self, now: u64, conn: &mut Connection, out: &mut Vec<Vec<u8>>) -> bool {
+        let mut emitted = false;
+        let pace_ms = self.pacing_interval_ms(now, conn);
+        if let Some(ms) = pace_ms {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let slack = (ms * 2.0) as u64;
+            if now > self.next_pace.saturating_add(slack) {
+                self.next_pace = now;
+                self.pace_carry = 0.0;
+            }
+            let mut sent_this_tick = 0usize;
+            while sent_this_tick < PACE_BURST_MAX && now >= self.next_pace {
+                let Some(frag) = self.pop_next_in_flight_frag(now) else {
+                    break;
+                };
+                self.emit(&[frag], now, conn, out);
+                emitted = true;
+                sent_this_tick += 1;
+                self.pace_carry += ms;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let step = self.pace_carry.floor() as u64;
+                self.pace_carry -= step as f64;
+                self.next_pace += step;
+            }
+        } else {
+            // Uncongested / fast link: emit ready batches immediately.
+            // Handle doubled missing-fragment resends on lossy links first
+            // so all first copies precede all second copies.
+            for idx in 0..self.in_flight.len() {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let cwnd_pkts = self.cwnd.ceil() as usize;
+                if idx > 0 && self.total_in_flight_pkts() >= cwnd_pkts {
+                    break;
+                }
+                let ready_missing = {
+                    let inf = &self.in_flight[idx];
+                    inf.has_missing() && now >= inf.resend_after.max(inf.hold_until.unwrap_or(0))
+                };
+                if ready_missing {
+                    let n_miss = self.in_flight[idx]
+                        .states
+                        .iter()
+                        .filter(|s| matches!(s, FragState::Missing))
+                        .count();
+                    let want_double =
+                        self.in_flight[idx].resend_double && self.redundant(n_miss, now, conn);
+                    let mut batch = Vec::new();
+                    let doubled = {
+                        let inf = &mut self.in_flight[idx];
+                        for (i, st) in inf.states.iter_mut().enumerate() {
+                            if *st == FragState::Missing {
+                                *st = FragState::InFlight { at: now };
+                                batch.push(inf.fragments[i].clone());
+                            }
+                        }
+                        inf.sent_at = now;
+                        inf.probed = false;
+                        inf.doubled = want_double;
+                        inf.hold_until = None;
+                        inf.resend_double = false;
+                        want_double
+                    };
+                    if !batch.is_empty() {
+                        self.emit(&batch, now, conn, out);
+                        if doubled {
+                            self.emit(&batch, now, conn, out);
+                        }
+                        emitted = true;
+                    }
+                }
+            }
+            while let Some(frag) = self.pop_next_in_flight_frag(now) {
+                self.emit(&[frag], now, conn, out);
+                emitted = true;
+            }
+        }
+        if emitted {
+            self.next_ack_time = now + self.ack_interval;
+            self.mindelay_clock = None;
+        }
+        emitted
+    }
+
+    fn pop_next_in_flight_frag(&mut self, now: u64) -> Option<Fragment> {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let cwnd_pkts = self.cwnd.ceil() as usize;
+        let in_flight_pkts = self.total_in_flight_pkts();
+        let backlogged = self.total_unconfirmed_pkts() * 4 >= cwnd_pkts * 3;
+        if in_flight_pkts == 0 {
+            self.delivered_time = now;
+        }
+        let delivered = self.delivered;
+        let delivered_time = self.delivered_time;
+        for (idx, inf) in self.in_flight.iter_mut().enumerate() {
+            if idx > 0 && in_flight_pkts >= cwnd_pkts {
+                break;
+            }
+            if inf.has_missing()
+                && now >= inf.resend_after.max(inf.hold_until.unwrap_or(0))
+                && let Some((i, st)) = inf
+                    .states
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, s)| **s == FragState::Missing)
+            {
+                *st = FragState::InFlight { at: now };
+                inf.sent_at = now;
+                inf.probed = false;
+                inf.doubled = false;
+                inf.hold_until = None;
+                return Some(inf.fragments[i].clone());
+            }
+            if let Some((i, st)) = inf
+                .states
+                .iter_mut()
+                .enumerate()
+                .find(|(_, s)| **s == FragState::Queued)
+            {
+                if inf.first_sent.is_none() {
+                    inf.first_sent = Some(now);
+                    inf.delivered_at_first = delivered;
+                    inf.delivered_time_at_first = delivered_time;
+                    inf.was_backlogged = backlogged;
+                }
+                *st = FragState::InFlight { at: now };
+                inf.sent_at = now;
+                return Some(inf.fragments[i].clone());
+            }
+            if inf.repairs_sent < inf.repairs.len() {
+                let r = inf.repairs[inf.repairs_sent].clone();
+                inf.repairs_sent += 1;
+                inf.sent_at = now;
+                return Some(r);
+            }
+        }
+        None
     }
 
     fn tick(&mut self, now: u64, conn: &mut Connection, out: &mut Vec<Vec<u8>>) {
@@ -375,86 +816,90 @@ impl<S: SyncState> Sender<S> {
             return;
         }
 
-        // A large diff is in flight: finish it before starting a newer one,
-        // so a big update always makes progress on a lossy link.
-        if let Some(inf) = &self.in_flight
-            && !self.shutdown_in_progress
-        {
-            let timed_out = now >= inf.sent_at + conn.rto() + ACK_DELAY;
-            // The receiver told us which fragments it lacks: resend just
-            // those, about a round trip after the last send.
-            if let Some(missing) = &inf.missing
-                && (timed_out || now >= Self::report_due(inf, conn))
-            {
-                let frags: Vec<Fragment> = missing
-                    .iter()
-                    .filter_map(|&i| inf.fragments.get(i).cloned())
-                    .collect();
-                let doubled = self.redundant(frags.len(), now, conn);
-                if let Some(f) = &mut self.in_flight {
-                    f.sent_at = now;
-                    f.missing = None;
-                    f.probed = false;
-                    f.doubled = doubled;
-                    f.hold_until = None;
-                }
-                self.emit(&frags, now, conn, out);
-                if doubled {
-                    self.emit(&frags, now, conn, out);
-                }
-                self.next_ack_time = now + self.ack_interval;
-                self.next_send_time = None;
-                self.mindelay_clock = None;
-                return;
-            }
-            if !timed_out {
-                let last = inf.fragments.last().cloned();
-                if send_due && self.send_behind(now, conn, out) {
+        // One or more large diffs are in flight: drain paced/missing
+        // fragments, pipeline another large diff if `cwnd` allows, or send
+        // small updates behind them.
+        if !self.in_flight.is_empty() && !self.shutdown_in_progress {
+            let mut emitted = self.drain_in_flight(now, conn, out);
+
+            let timed_out = self.in_flight.front().is_some_and(|inf| {
+                !inf.has_queued()
+                    && !inf.has_missing()
+                    && now >= inf.sent_at + conn.rto() + ACK_DELAY
+            });
+            if timed_out {
+                let keep = self.in_flight.front().is_some_and(|inf| {
+                    inf.old_num == self.sent[0].num || inf.resends < CULLED_BASE_RESENDS
+                });
+                if keep {
+                    let probe = self.in_flight.front().is_some_and(|inf| !inf.probed);
+                    if probe {
+                        let last = self
+                            .in_flight
+                            .front()
+                            .and_then(|inf| inf.fragments.last().cloned());
+                        if let Some(f) = self.in_flight.front_mut() {
+                            f.sent_at = now;
+                            f.probed = true;
+                            f.last_sent_alone = true;
+                            f.doubled = false;
+                            f.hold_until = None;
+                        }
+                        if let Some(last) = last {
+                            self.emit(&[last], now, conn, out);
+                        }
+                    } else {
+                        if let Some(f) = self.in_flight.front_mut() {
+                            for st in &mut f.states {
+                                if *st != FragState::Received {
+                                    *st = FragState::Missing;
+                                }
+                            }
+                            f.sent_at = now;
+                            f.probed = false;
+                            f.doubled = false;
+                            f.resend_double = false;
+                            f.hold_until = None;
+                            f.resend_after = now;
+                            if f.old_num != self.sent[0].num {
+                                f.resends += 1;
+                            }
+                        }
+                        self.on_congestion(now, conn);
+                        self.drain_in_flight(now, conn, out);
+                    }
+                    self.next_ack_time = now + self.ack_interval;
+                    self.next_send_time = None;
+                    self.mindelay_clock = None;
                     return;
                 }
-                if ack_due {
+                // Its base was never acknowledged: start over from the acked
+                // state.
+                self.in_flight.clear();
+                self.assumed = 0;
+            } else {
+                if send_due
+                    && !self.current.same_as(&self.back().state)
+                    && (self.send_behind(now, conn, out) || self.send_pipeline(now, conn, out))
+                {
+                    emitted = true;
+                }
+                if !emitted && ack_due {
                     // Acks ride on instructions: repeat the last fragment.
+                    let last = self
+                        .in_flight
+                        .front()
+                        .and_then(|inf| inf.fragments.last().cloned());
                     if let Some(last) = last {
                         self.emit(&[last], now, conn, out);
                     }
-                    if let Some(f) = &mut self.in_flight {
+                    if let Some(f) = self.in_flight.front_mut() {
                         f.last_sent_alone = true;
                     }
                     self.next_ack_time = now + self.ack_interval;
                 }
                 return;
             }
-            // Resend verbatim (same id) so fragments combine. The base may
-            // have been culled by a newer ack meanwhile; the receiver still
-            // holds it (nothing since told it to throw states away), but
-            // only trust that for a few rounds.
-            if inf.old_num == self.sent[0].num || inf.resends < CULLED_BASE_RESENDS {
-                let probe = !inf.probed;
-                let frags = if probe {
-                    inf.fragments.last().cloned().into_iter().collect()
-                } else {
-                    inf.fragments.clone()
-                };
-                if let Some(f) = &mut self.in_flight {
-                    f.sent_at = now;
-                    f.probed = probe;
-                    f.last_sent_alone |= probe;
-                    f.doubled = false;
-                    f.hold_until = None;
-                    if !probe && f.old_num != self.sent[0].num {
-                        f.resends += 1;
-                    }
-                }
-                self.emit(&frags, now, conn, out);
-                self.next_ack_time = now + self.ack_interval;
-                self.next_send_time = None;
-                self.mindelay_clock = None;
-                return;
-            }
-            // Its base was never acknowledged: start over from the acked
-            // state.
-            self.in_flight = None;
-            self.assumed = 0;
         }
 
         let mut diff = self.current.diff_from(&self.sent[self.assumed].state);
@@ -482,6 +927,7 @@ impl<S: SyncState> Sender<S> {
             }
             if send_due {
                 self.expedite = false;
+                self.stream_urgent = false;
                 self.next_send_time = None;
                 self.mindelay_clock = None;
                 // Contents are identical even if `same_as` could not tell;
@@ -493,6 +939,7 @@ impl<S: SyncState> Sender<S> {
         } else {
             self.send_to_receiver(diff, now, conn, out);
             self.expedite = false;
+            self.stream_urgent = false;
             self.mindelay_clock = None;
         }
     }
@@ -574,23 +1021,35 @@ impl<S: SyncState> Sender<S> {
 
         let multi = frags.len() > 1 && new_num != SHUTDOWN_NUM;
         if multi {
-            self.in_flight = Some(InFlight {
+            let (data_frags, repairs) = if self.redundant(frags.len(), now, conn) {
+                let mut all = Fragmenter::with_repairs(&frags);
+                let repairs = all.split_off(frags.len());
+                (all, repairs)
+            } else {
+                (frags, Vec::new())
+            };
+            let n = data_frags.len();
+            self.in_flight.push_back(InFlight {
                 old_num,
                 new_num,
+                first_sent: None,
+                delivered_at_first: 0,
+                delivered_time_at_first: 0,
+                was_backlogged: false,
                 sent_at: now,
-                fragments: frags.clone(),
-                missing: None,
+                fragments: data_frags,
+                repairs,
+                repairs_sent: 0,
+                states: vec![FragState::Queued; n],
+                resend_double: false,
                 resends: 0,
                 probed: false,
                 last_sent_alone: false,
                 doubled: false,
                 hold_until: None,
+                resend_after: now,
             });
-        }
-        if multi && self.redundant(frags.len(), now, conn) {
-            // The fragments first: the update is complete as soon as
-            // they are, when nothing is lost.
-            self.emit(&Fragmenter::with_repairs(&frags), now, conn, out);
+            self.drain_in_flight(now, conn, out);
         } else {
             self.emit(&frags, now, conn, out);
         }
@@ -634,11 +1093,12 @@ impl<S: SyncState> Sender<S> {
             } else {
                 1
             };
+            let from_large = f.total > 1;
             for _ in 0..copies {
                 if self.sent_log.len() == SENT_LOG {
                     self.sent_log.pop_front();
                 }
-                self.sent_log.push_back((conn.next_seq(), now));
+                self.sent_log.push_back((conn.next_seq(), now, from_large));
                 out.push(conn.seal(&payload, now));
             }
         }
@@ -663,11 +1123,11 @@ impl<S: SyncState> Sender<S> {
     fn on_loss(&mut self, first: u16, count: u8, now: u64) {
         // The low 16 bits are what was sent.
         #[allow(clippy::cast_possible_truncation)]
-        let Some(&(first, at)) = self
+        let Some(&(first, at, from_large)) = self
             .sent_log
             .iter()
             .rev()
-            .find(|(seq, _)| *seq as u16 == first)
+            .find(|(seq, _, _)| *seq as u16 == first)
         else {
             return;
         };
@@ -675,7 +1135,7 @@ impl<S: SyncState> Sender<S> {
         let mut burst = 0;
         let mut lost_together = 0;
         let mut later = false;
-        for &(seq, sent) in &self.sent_log {
+        for &(seq, sent, _) in &self.sent_log {
             if sent == at {
                 burst += 1;
                 later |= seq >= end;
@@ -684,7 +1144,7 @@ impl<S: SyncState> Sender<S> {
                 lost_together += 1;
             }
         }
-        if lost_together == u64::from(count) && (burst == 1 || later) {
+        if lost_together == u64::from(count) && ((!from_large && burst == 1) || later) {
             self.lossy_until = now + LOSSY_HOLD;
         }
     }
@@ -703,7 +1163,29 @@ impl<S: SyncState> Sender<S> {
         }
         self.last_restart = Some(now);
         self.restarts += 1;
-        self.in_flight = None;
+        // If our head in-flight instruction builds on the acknowledged
+        // state, a peer lacking a base for a later pipelined instruction
+        // simply means the head instruction was lost whole (e.g. a fade):
+        // resend just the head instruction and keep what follows.
+        if let Some(front) = self.in_flight.front_mut()
+            && front.old_num <= self.sent[0].num
+        {
+            if !front.has_queued() {
+                for st in &mut front.states {
+                    if *st != FragState::Received {
+                        *st = FragState::Missing;
+                    }
+                }
+                front.sent_at = now;
+                front.probed = false;
+                front.doubled = false;
+                front.resend_double = false;
+                front.hold_until = None;
+                front.resend_after = now;
+            }
+            return;
+        }
+        self.in_flight.clear();
         self.assumed = 0;
         for s in self.sent.iter_mut().skip(1) {
             s.timestamp = 0;
@@ -721,6 +1203,9 @@ impl<S: SyncState> Sender<S> {
     /// batch per round trip for good, each piece late by up to a round
     /// trip and more.
     fn send_behind(&mut self, now: u64, conn: &mut Connection, out: &mut Vec<Vec<u8>>) -> bool {
+        if self.in_flight.len() != 1 || self.in_flight[0].first_sent.is_none() {
+            return false;
+        }
         let last = self.sent.len() - 1;
         if self.current.same_as(&self.sent[last].state) {
             return false;
@@ -735,6 +1220,38 @@ impl<S: SyncState> Sender<S> {
         }
         self.send_to_receiver(diff, now, conn, out);
         self.expedite = false;
+        self.stream_urgent = false;
+        self.mindelay_clock = None;
+        true
+    }
+
+    /// Pipelines a subsequent large instruction behind those already in
+    /// flight when `cwnd` and the pipeline limit allow. Always builds on
+    /// the previous in-flight instruction's state so no link in the chain
+    /// can be silently lost.
+    fn send_pipeline(&mut self, now: u64, conn: &mut Connection, out: &mut Vec<Vec<u8>>) -> bool {
+        if self.in_flight.len() >= MAX_IN_FLIGHT {
+            return false;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let cwnd_pkts = self.cwnd.ceil() as usize;
+        if self.total_unconfirmed_pkts() >= cwnd_pkts {
+            return false;
+        }
+        let Some(prev_num) = self.in_flight.back().map(|f| f.new_num) else {
+            return false;
+        };
+        let Some(base_idx) = self.sent.iter().position(|s| s.num == prev_num) else {
+            return false;
+        };
+        let diff = self.current.diff_from(&self.sent[base_idx].state);
+        if diff.is_empty() {
+            return false;
+        }
+        self.assumed = base_idx;
+        self.send_to_receiver(diff, now, conn, out);
+        self.expedite = false;
+        self.stream_urgent = false;
         self.mindelay_clock = None;
         true
     }
@@ -775,13 +1292,22 @@ impl<S: SyncState> Sender<S> {
         self.next_ack_time = self.next_ack_time.min(now + ACK_DELAY);
     }
 
-    fn process_acknowledgment_through(&mut self, ack_num: u64) {
+    fn process_acknowledgment_through(&mut self, ack_num: u64, now: u64, conn: &Connection) {
         // Ignore acks for states we have already culled.
         if self.sent.iter().any(|s| s.num == ack_num) {
             while self.sent.len() > 1 && self.sent[0].num < ack_num {
                 self.sent.pop_front();
             }
             self.assumed = 0;
+        }
+        while self
+            .in_flight
+            .front()
+            .is_some_and(|inf| self.sent[0].num >= inf.new_num)
+        {
+            if let Some(done) = self.in_flight.pop_front() {
+                self.on_delivered(done.unconfirmed_count(), done.delivery_snap(), now, conn);
+            }
         }
     }
 }
@@ -883,6 +1409,19 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
         &self.sender.sent[0].state
     }
 
+    /// The newest local state that has been sent (not necessarily
+    /// acknowledged).
+    pub fn last_sent_state(&self) -> &L {
+        &self.sender.back().state
+    }
+
+    /// Approximate bytes of channel data the transport can accept right
+    /// now without overflowing `cwnd` or building an oversized instruction.
+    #[must_use]
+    pub fn stream_budget(&self) -> usize {
+        self.sender.stream_budget(&self.conn)
+    }
+
     /// Drop history shared by all received states (for append-only parts
     /// of the remote state that the caller has consumed).
     pub fn rationalize_remote(&mut self) {
@@ -940,7 +1479,9 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
         if self.quiet_deadline().is_some_and(|t| now >= t) {
             // The rest of a burst, a report, or what a report asked for
             // was lost: say what is missing, now.
-            self.assembler.quiet_report(now);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let srtt = self.conn.srtt() as u64;
+            self.assembler.quiet_report(now, srtt);
             self.sender.report = self.assembler.report();
             self.sender.next_ack_time = now;
         }
@@ -992,33 +1533,54 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
         if ack_field & 1 == 1 {
             let report = Report::read(&mut r)?;
             if fresh
-                && let Some(inf) = &mut self.sender.in_flight
-                && inf.fragments.first().is_some_and(|f| f.id == report.id)
-                && report.have.len() == inf.fragments.len()
+                && let Some(inf) = self.sender.in_flight.iter_mut().find(|inf| {
+                    inf.fragments.first().is_some_and(|f| f.id == report.id)
+                        && report.have.len() == inf.fragments.len()
+                })
             {
-                // A gap below the last fragment of the burst itself, or
-                // between fragments that arrived, is not a queue dropping
-                // the tail of the burst.
-                if report.shows_random_loss()
+                let random_loss = report.shows_random_loss()
                     || (!inf.last_sent_alone
                         && report.have.last() == Some(&true)
-                        && report.missing().next().is_some())
-                {
-                    self.sender.lossy_until = now + LOSSY_HOLD;
+                        && report.missing().next().is_some());
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let srtt = self.conn.srtt() as u64;
+                let grace = Sender::<L>::reorder_grace(&self.conn);
+                let mut newly_received = 0usize;
+                let mut newly_lost = 0usize;
+                let all_sent = !inf.has_queued();
+                let min_age = if all_sent { 0 } else { (srtt / 2).max(10) };
+                for (i, &got) in report.have.iter().enumerate() {
+                    if got {
+                        if inf.states[i] != FragState::Received {
+                            inf.states[i] = FragState::Received;
+                            newly_received += 1;
+                        }
+                    } else if let FragState::InFlight { at } = inf.states[i]
+                        && now.saturating_sub(at) >= min_age
+                    {
+                        inf.states[i] = FragState::Missing;
+                        newly_lost += 1;
+                    }
                 }
                 if inf.doubled && inf.hold_until.is_none() {
-                    // The receiver wrote this when the first copy of
-                    // what was missing arrived; the second copy takes as
-                    // long again to arrive, and then a newer report (or
-                    // the ack) takes the place of this one.
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    let srtt = self.conn.srtt() as u64;
                     let copy_time = now
                         .saturating_sub(inf.sent_at + srtt + REPORT_DELAY)
                         .min(DOUBLED_HOLD_MAX);
                     inf.hold_until = Some(now + copy_time + 2 * REPORT_DELAY);
                 }
-                inf.missing = Some(report.missing().collect());
+                if newly_lost > 0 {
+                    inf.resend_after = inf.sent_at + grace;
+                    inf.resend_double = true;
+                }
+                let snap = inf.delivery_snap();
+                if random_loss {
+                    self.sender.lossy_until = now + LOSSY_HOLD;
+                }
+                self.sender
+                    .on_delivered(newly_received, snap, now, &self.conn);
+                if newly_lost >= 2 && !report.shows_random_loss() {
+                    self.sender.on_congestion(now, &self.conn);
+                }
             }
         }
         let (frag, flags, loss) = Fragment::read(&mut r)?;
@@ -1029,14 +1591,19 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
             if let Some((first, count)) = loss {
                 self.sender.on_loss(first, count, now);
             }
-            self.sender.process_acknowledgment_through(ack_num);
+            if self.conn.ecn_congested(now) && !self.sender.in_flight.is_empty() {
+                self.sender.on_congestion(now, &self.conn);
+            }
+            self.sender
+                .process_acknowledgment_through(ack_num, now, &self.conn);
         }
+        let frag_id = frag.id;
         let last = frag.ends_burst();
-        let multi = frag.id != SINGLE_ID;
+        let multi = frag_id != SINGLE_ID;
 
         // A resend of something we already have means our ack was lost:
         // repeat it soon rather than at the next heartbeat.
-        let mut reack = self.assembler.delivered(frag.id);
+        let mut reack = self.assembler.delivered(frag_id);
         let assembled = self.assembler.add(frag, now);
         // Report gaps promptly so the sender can fill them.
         let report = self.assembler.report();
@@ -1063,15 +1630,33 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
         // Need the reference state (security-sensitive: this is how
         // idempotency is enforced).
         let mut next = Some(inst);
+        let mut applied_any = false;
         while let Some(inst) = next.take() {
             if !self.apply(inst, multi, fresh, now, &mut outcome)? {
                 break;
             }
+            applied_any = true;
             // What was waiting for this state can be applied now.
             let newest = self.received.back().map_or(0, |s| s.num);
             self.waiting.retain(|w| w.new_num > newest);
             if let Some(at) = self.waiting.iter().position(|w| w.old_num == newest) {
                 next = Some(self.waiting.swap_remove(at));
+            }
+        }
+        if applied_any && multi {
+            self.assembler.discard_before(frag_id);
+            self.sender.report = self.assembler.report();
+        }
+        // If later instructions are still waiting on a state that is not
+        // currently being assembled (e.g. an entire pipelined instruction
+        // was lost in a fade), ask the sender for it now instead of waiting
+        // out an RTO.
+        if applied_any && !self.waiting.is_empty() {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let recent = 2 * self.conn.srtt() as u64 + 200;
+            if !self.assembler.in_progress(now, recent) {
+                self.sender.no_base = true;
+                self.sender.next_ack_time = now;
             }
         }
         Ok(outcome)
@@ -1099,11 +1684,14 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
             // this one until then.
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let recent = 2 * self.conn.srtt() as u64 + 200;
-            if self.assembler.in_progress(now, recent) && self.waiting.len() < WAITING_MAX {
+            let in_prog = self.assembler.in_progress(now, recent);
+            if (in_prog || multi) && self.waiting.len() < WAITING_MAX {
                 if !self.waiting.iter().any(|w| w.new_num == inst.new_num) {
                     self.waiting.push(inst);
                 }
-                return Ok(false);
+                if in_prog {
+                    return Ok(false);
+                }
             }
             // What made that state never arrived: say so at once.
             self.sender.no_base = true;
@@ -1157,6 +1745,13 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
     /// sets.
     pub const fn expedite(&mut self) {
         self.sender.expedite = true;
+    }
+
+    /// The next send carries forwarded stream data: skip the screen frame
+    /// interval and send delay (rate is governed by `cwnd` and pacing).
+    pub const fn expedite_stream(&mut self) {
+        self.sender.expedite = true;
+        self.sender.stream_urgent = true;
     }
 
     /// How often the peer could not apply an instruction of ours for lack
