@@ -145,23 +145,21 @@ peer's socket (`Window` events report bytes written). Memory is bounded on
 both ends and backpressure is end to end. Half-close is propagated
 (`Eof` → `shutdown(SHUT_WR)`).
 
-One large diff (more than one fragment) is in flight at a time: another
-waits until it is acknowledged; it is resent verbatim after a timeout
-while its base is acknowledged, and otherwise recomputed from the
-acknowledged state. Small diffs do not wait: they go out behind it, built
-on it, and the receiver keeps them until the large one is whole (a lost
-fragment of it is reported and sent again; nothing starts over). When
-they did wait, a stream fell into a trap after any stall: what had piled
-up took several datagrams, what piled up while that was acknowledged
-took several again, and the stream went on in one batch per round trip
-for good.
+Up to four large diffs (more than one fragment) may be pipelined in
+flight at once under a congestion window (`cwnd`), paced from measured
+delivery rate and minimum RTT once queue drops or ECN marks are seen.
+Channel data is budgeted into bounded chunks sized to `cwnd` so a
+saturated link does not pile up into one oversized instruction, while
+`Window` credits pass immediately. The first in-flight diff builds on the
+acknowledged state and each pipelined diff builds on the previous
+in-flight one, so no link in the chain can be silently lost; small diffs
+still go out behind an in-flight instruction without waiting for its
+acknowledgment.
 
 Measured through `-L` to a TCP echo server, 16 MB each way at once: about
-59 MB/s on loopback and 13 MB/s with 50 ms RTT
+141 MB/s on loopback and 16.3 MB/s with 50 ms RTT
 (`tests/client_pty.rs: forwarding_throughput`). This is adequate for
-agents, web UIs, databases and modest file copies; it is not a bulk
-transfer protocol (no congestion control; a timed-out window is resent
-whole).
+agents, web UIs, databases, audio streams and modest file copies.
 
 ## Wire protocol (version 3)
 
@@ -209,17 +207,22 @@ what it asked for, was lost. Behind all this is the sender's own timeout,
 which first resends just the last fragment as a probe, then everything;
 it has to allow for an ack the receiver holds back, so it is slow. A
 completed multi-fragment instruction is acknowledged after 5 ms (not the
-usual 100), since the sender holds other large diffs back until then.
+usual 100), so the sender's congestion window and pipeline advance
+promptly.
 
 An instruction is a diff from a state the receiver is taken to hold, and
 a state just sent is assumed delivered for a while. Two rules keep a lost
-datagram from costing more than itself. A large instruction builds on the
-acknowledged state only, never on an assumed one (if that one was lost,
-every fragment would be for nothing). And a receiver that gets an
-instruction whose base it does not hold says so in its next datagram,
-sent at once (`no_base`): the sender starts over from the acknowledged
-state, three trips across the link after the loss, where a
-retransmission timeout used to pass first.
+datagram from costing more than itself. The head large instruction builds
+on the acknowledged state only, never on an assumed one (if that one was
+lost, every fragment would be for nothing); any pipelined large
+instruction behind it builds on the preceding in-flight instruction. And
+a receiver that gets an instruction whose base it does not hold says so
+in its next datagram, sent at once (`no_base`): for single-packet state
+the sender starts over from the acknowledged state, three trips across
+the link after the loss, where a retransmission timeout used to pass
+first; if a pipelined head instruction was lost whole (for instance in a
+fade), the sender resends just that head instruction while the receiver
+keeps the later pipelined ones waiting.
 
 ### Lossy links
 
@@ -353,10 +356,11 @@ pty, measuring time until `END-MARK` is drawn and the server's CPU time from
   breaking. This is meant for long-lived control connections (such as
   rmux-deck's host links) that today run over ssh and need reconnect logic.
 * **ssh configuration.** `ForwardAgent`, `LocalForward` and
-  `RemoteForward` from `ssh -G` are applied by rosh (unix-socket and
-  dynamic forwards are reported as unsupported); the bootstrap ssh runs with
-  `ClearAllForwardings`, so its own short-lived forwards never clash. The
-  session no longer inherits the bootstrap's (soon dead) `SSH_AUTH_SOCK`.
+  `RemoteForward` (including unix sockets) from `ssh -G` are applied by
+  rosh (only `DynamicForward` is reported as unsupported); the bootstrap
+  ssh runs with `ClearAllForwardings`, so its own short-lived forwards
+  never clash. The session no longer inherits the bootstrap's (soon dead)
+  `SSH_AUTH_SOCK`.
 * **Idle keepalive back-off** (#449). After a minute without keystrokes and
   with no forwarded connections, the client asks the server for 10 s
   heartbeats (`--idle-keepalive`) and uses them itself; the "last contact"
@@ -384,11 +388,6 @@ pty, measuring time until `END-MARK` is drawn and the server's CPU time from
 * **X11 forwarding** (#41) and file transfer on top of the channel
   mechanism.
 * **Many sessions on one UDP port** (#295).
-* **Congestion control and pacing.** Like mosh, rosh adapts the frame rate
-  to SRTT and backs off on ECN marks, but has no bandwidth estimate: a
-  large redraw still bursts all its fragments. On the benchmark's slow,
-  shallow-buffered link this costs nothing measurable (selective resend
-  repairs the tail drops), so pacing waits for a link where it does.
 * utmp/syslog records.
 * Telling a displaced client that its session was taken over (it shows
   "last contact" until quit with `Ctrl-^ .`).
