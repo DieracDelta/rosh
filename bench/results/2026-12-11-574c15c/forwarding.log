@@ -1,0 +1,10 @@
+    Finished `release` profile [optimized] target(s) in 0.08s
+     Running tests/client_pty.rs (target/release/deps/client_pty-a6663f9cb527649d)
+
+running 1 test
+one-way delay None: 16 MB each way in 113.674123ms = 140.8 MB/s
+one-way delay Some(25ms): 16 MB each way in 979.159057ms = 16.3 MB/s
+test forwarding_throughput ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 1.44s
+

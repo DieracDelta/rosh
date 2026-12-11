@@ -1,2 +1,0 @@
-one-way delay None: 16 MB each way in 282.848078ms = 56.6 MB/s
-one-way delay Some(25ms): 16 MB each way in 1.44314245s = 11.1 MB/s

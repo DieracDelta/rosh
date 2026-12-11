@@ -3,32 +3,32 @@
   "mosh": [
    {
     "response_ms": {
-     "median": 151.8,
-     "p95": 622.1,
-     "worst": 973.1
+     "median": 153.8,
+     "p95": 621.1,
+     "worst": 973.8
     },
-    "mean_ms": 233.4,
-    "stddev_ms": 173.7,
+    "mean_ms": 242.1,
+    "stddev_ms": 172.8,
     "never": 0
    },
    {
     "response_ms": {
      "median": 151.8,
-     "p95": 559.0,
-     "worst": 965.3
+     "p95": 515.7,
+     "worst": 965.4
     },
-    "mean_ms": 225.7,
-    "stddev_ms": 161.7,
+    "mean_ms": 225.3,
+    "stddev_ms": 160.8,
     "never": 0
    },
    {
     "response_ms": {
-     "median": 151.7,
-     "p95": 553.7,
-     "worst": 941.5
+     "median": 160.0,
+     "p95": 582.9,
+     "worst": 973.7
     },
-    "mean_ms": 222.3,
-    "stddev_ms": 158.6,
+    "mean_ms": 240.1,
+    "stddev_ms": 165.0,
     "never": 0
    }
   ],
@@ -36,31 +36,31 @@
    {
     "response_ms": {
      "median": 101.6,
-     "p95": 306.6,
-     "worst": 426.8
+     "p95": 304.8,
+     "worst": 426.7
     },
-    "mean_ms": 132.5,
-    "stddev_ms": 72.4,
+    "mean_ms": 138.6,
+    "stddev_ms": 76.2,
     "never": 0
    },
    {
     "response_ms": {
      "median": 101.6,
      "p95": 304.8,
-     "worst": 405.9
+     "worst": 427.8
     },
-    "mean_ms": 135.2,
-    "stddev_ms": 74.3,
+    "mean_ms": 131.8,
+    "stddev_ms": 71.2,
     "never": 0
    },
    {
     "response_ms": {
      "median": 101.6,
-     "p95": 304.7,
-     "worst": 374.8
+     "p95": 304.8,
+     "worst": 426.7
     },
-    "mean_ms": 129.9,
-    "stddev_ms": 66.2,
+    "mean_ms": 130.9,
+    "stddev_ms": 70.1,
     "never": 0
    }
   ]
@@ -81,16 +81,16 @@
     "response_ms": {
      "median": 0.1,
      "p95": 0.5,
-     "worst": 617.8
+     "worst": 616.5
     },
-    "mean_ms": 19.7
+    "mean_ms": 19.6
    },
    {
     "shown_at_once": 0.95,
     "response_ms": {
      "median": 0.1,
-     "p95": 0.5,
-     "worst": 615.6
+     "p95": 0.6,
+     "worst": 616.6
     },
     "mean_ms": 19.6
    }
@@ -99,18 +99,18 @@
    {
     "shown_at_once": 0.95,
     "response_ms": {
-     "median": 0.2,
-     "p95": 0.8,
-     "worst": 501.9
+     "median": 0.1,
+     "p95": 0.3,
+     "worst": 501.7
     },
     "mean_ms": 18.3
    },
    {
     "shown_at_once": 0.95,
     "response_ms": {
-     "median": 0.2,
-     "p95": 0.5,
-     "worst": 501.7
+     "median": 0.1,
+     "p95": 0.3,
+     "worst": 501.6
     },
     "mean_ms": 18.3
    },
