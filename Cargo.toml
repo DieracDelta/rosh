@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Mobile shell: roaming, loss-tolerant remote terminal with local echo prediction (mosh rewrite)"
+readme = "README.md"
+keywords = ["mosh", "ssh", "terminal", "udp", "roaming"]
+categories = ["command-line-utilities", "network-programming"]
 
 [lib]
 path = "src/lib.rs"
