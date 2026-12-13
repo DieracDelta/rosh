@@ -603,7 +603,7 @@
 
   <section class="hero">
     <div>
-      <div class="eyebrow"><span class="dot"></span>Mobile Shell in Rust &middot; Protocol v3</div>
+      <div class="eyebrow"><span class="dot"></span>Mobile Shell in Rust</div>
       <h1>In a <span class="flare">rosh</span>?</h1>
       <p class="lead">
         A roaming, loss-tolerant remote terminal in Rust. <strong>rosh</strong> follows mosh's
@@ -1066,7 +1066,7 @@
     </div>
     <div class="honest">
       <ul>
-        <li><strong>Not wire-compatible with mosh:</strong> both client and server must run <code>rosh</code> (protocol v3).</li>
+        <li><strong>Not wire-compatible with mosh:</strong> both client and server must run <code>rosh</code>.</li>
         <li><strong>Same UDP constraint as mosh:</strong> ssh handles authentication and startup (including <code>ProxyJump</code>), then session UDP (ports 60001–60999) goes straight to the server. There is no UDP relay mode for jump-host-only targets.</li>
         <li><strong>Encryption scope:</strong> 256-bit ChaCha20-Poly1305 follows the same transport security design as mosh (fresh key per session), with no packet-length padding and no independent audit yet.</li>
         <li><strong>Harness caveats:</strong> benchmarks run on one machine over loopback plus a userspace proxy (not a kernel qdisc), with modeled radio fades and evenly spaced keystrokes rather than live packet captures.</li>
