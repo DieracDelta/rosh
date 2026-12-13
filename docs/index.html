@@ -310,7 +310,7 @@
       </p>
       <ul class="plain">
         <li>Lives through laptop sleep, bad Wi-Fi, and switching networks.</li>
-        <li>Has scrollback like ET, so output goes into your normal terminal history and closing <code>vim</code> restores your screen.</li>
+        <li>Has scrollback like ET, so output goes into your normal terminal history.</li>
         <li>Supports ssh's forwarding flags (<code>-L</code>, <code>-R</code>, <code>-A</code>) and reads host aliases and forwards from <code>~/.ssh/config</code>.</li>
         <li>Streams more than just a pty: <code>rosh --pipe</code> carries plain stdin and stdout for tools that shouldn't break on sleep, and <code>--attach</code> lets you take over a running session.</li>
         <li>Faster than mosh! One Rust binary on each end (not wire-compatible with mosh).</li>
