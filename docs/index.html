@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>rosh — In a rosh? A mobile shell in Rust</title>
-  <meta name="description" content="rosh is a roaming, loss-tolerant remote terminal in Rust. Benchmarks against mosh, why each workload matters, and where the two tie or trade off.">
+  <title>rosh — In a rosh? A faster mosh alternative in Rust</title>
+  <meta name="description" content="A fast, roaming remote terminal in Rust with real scrollback and port forwarding.">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%231b1410'/%3E%3Cg transform='rotate(35 32 32)'%3E%3Cpath d='M32 10 C39 18 41 29 39 42 L25 42 C23 29 25 18 32 10Z' fill='%23f5ecdf'/%3E%3Cpath d='M32 10 C36 15 38 20 39 24 L25 24 C26 20 28 15 32 10Z' fill='%23df642b'/%3E%3Ccircle cx='32' cy='31' r='4' fill='%232a1f19' stroke='%23e89c40' stroke-width='2'/%3E%3Cpath d='M25 36 L18 44 L25 43Z M39 36 L46 44 L39 43Z' fill='%23c48f52'/%3E%3Cpath d='M28 43 L32 55 L36 43Z' fill='%23e89c40'/%3E%3C/g%3E%3C/svg%3E">
   <style>
     :root {
@@ -13,7 +13,7 @@
       --surface: #231914;
       --surface-hi: #2d2019;
       --border: #3d2c22;
-      --border-glow: rgba(232, 156, 64, 0.32);
+      --border-glow: rgba(232, 156, 64, 0.30);
       --text: #f5ecdf;
       --muted: #c2ae98;
       --soft: #97816d;
@@ -24,7 +24,7 @@
       --mono: ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace;
       --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
       --radius: 14px;
-      --max: 1120px;
+      --max: 980px;
     }
 
     * { box-sizing: border-box; }
@@ -35,11 +35,11 @@
       color: var(--text);
       background-color: var(--bg);
       background-image:
-        radial-gradient(900px 520px at 84% -6%, rgba(223, 100, 43, 0.16), transparent 60%),
-        radial-gradient(640px 420px at 10% 14%, rgba(196, 143, 82, 0.10), transparent 62%),
-        radial-gradient(rgba(245, 236, 223, 0.05) 1px, transparent 1px);
+        radial-gradient(860px 500px at 84% -6%, rgba(223, 100, 43, 0.16), transparent 60%),
+        radial-gradient(600px 400px at 10% 14%, rgba(196, 143, 82, 0.09), transparent 62%),
+        radial-gradient(rgba(245, 236, 223, 0.045) 1px, transparent 1px);
       background-size: auto, auto, 28px 28px;
-      line-height: 1.62;
+      line-height: 1.6;
       -webkit-font-smoothing: antialiased;
     }
 
@@ -58,7 +58,7 @@
     .nav {
       max-width: var(--max);
       margin: 0 auto;
-      padding: 0.8rem 1.25rem;
+      padding: 0.78rem 1.25rem;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -74,55 +74,39 @@
       color: var(--cream);
     }
     .brand:hover { text-decoration: none; }
-    .brand-tag {
-      font-family: var(--mono);
-      font-size: 0.72rem;
-      font-weight: 600;
-      color: var(--amber);
-      background: rgba(232, 156, 64, 0.12);
-      border: 1px solid rgba(232, 156, 64, 0.28);
-      padding: 0.12rem 0.45rem;
-      border-radius: 999px;
-    }
     .nav-links {
       display: flex;
       align-items: center;
-      gap: 1.25rem;
+      gap: 1.3rem;
       font-size: 0.92rem;
-      flex-wrap: wrap;
     }
     .nav-links a { color: var(--muted); }
     .nav-links a:hover { color: var(--cream); text-decoration: none; }
 
-    /* Main */
     main {
       max-width: var(--max);
       margin: 0 auto;
-      padding: 0 1.25rem 4.5rem;
+      padding: 0 1.25rem 4rem;
     }
 
     /* Hero */
     .hero {
       display: grid;
-      grid-template-columns: 1.25fr 0.85fr;
+      grid-template-columns: 1.2fr 0.85fr;
       align-items: center;
-      gap: 2.25rem;
-      padding: 3.8rem 0 2.5rem;
+      gap: 2rem;
+      padding: 3.6rem 0 2.4rem;
     }
     .eyebrow {
       display: inline-flex;
       align-items: center;
-      gap: 0.5rem;
+      gap: 0.45rem;
       font-family: var(--mono);
       font-size: 0.78rem;
-      letter-spacing: 0.08em;
+      letter-spacing: 0.06em;
       text-transform: uppercase;
       color: var(--amber);
-      background: rgba(223, 100, 43, 0.12);
-      border: 1px solid rgba(223, 100, 43, 0.32);
-      padding: 0.3rem 0.75rem;
-      border-radius: 999px;
-      margin-bottom: 1.15rem;
+      margin-bottom: 0.85rem;
     }
     .dot {
       width: 7px;
@@ -133,7 +117,7 @@
     }
     h1 {
       margin: 0 0 0.85rem;
-      font-size: clamp(2.5rem, 5.2vw, 3.85rem);
+      font-size: clamp(2.6rem, 5.5vw, 4rem);
       line-height: 1.04;
       letter-spacing: -0.035em;
       color: var(--cream);
@@ -145,23 +129,22 @@
       color: transparent;
     }
     .lead {
-      font-size: 1.1rem;
+      font-size: 1.12rem;
       color: var(--muted);
-      margin: 0 0 1.7rem;
-      max-width: 56ch;
+      margin: 0 0 1.65rem;
+      max-width: 48ch;
     }
     .lead strong { color: var(--cream); font-weight: 600; }
     .cta-row {
       display: flex;
       flex-wrap: wrap;
       gap: 0.75rem;
-      align-items: center;
     }
     .btn {
       display: inline-flex;
       align-items: center;
-      gap: 0.5rem;
-      padding: 0.68rem 1.15rem;
+      gap: 0.45rem;
+      padding: 0.68rem 1.2rem;
       border-radius: 10px;
       font-weight: 650;
       font-size: 0.95rem;
@@ -174,7 +157,6 @@
       color: #fff9f2;
       box-shadow: 0 8px 24px rgba(223, 100, 43, 0.28);
     }
-    .btn-primary:hover { box-shadow: 0 10px 28px rgba(223, 100, 43, 0.42); }
     .btn-ghost {
       background: var(--surface);
       color: var(--cream);
@@ -183,14 +165,13 @@
     .btn-ghost:hover { border-color: var(--brass); }
 
     .hero-art {
-      position: relative;
       display: flex;
       justify-content: center;
       align-items: center;
     }
     .rocket-svg {
       width: 100%;
-      max-width: 370px;
+      max-width: 340px;
       height: auto;
       filter: drop-shadow(0 18px 34px rgba(0, 0, 0, 0.45));
     }
@@ -208,43 +189,37 @@
       .rocket-ship, .rocket-flame { animation: none; }
     }
 
-    /* Headline Strip */
+    /* Quick Stats */
     .kpi-grid {
       display: grid;
       grid-template-columns: repeat(4, 1fr);
       gap: 0.9rem;
-      margin: 0.4rem 0 2.8rem;
+      margin: 0.5rem 0 2.6rem;
     }
     .kpi {
       background: linear-gradient(180deg, var(--surface-hi), var(--surface));
       border: 1px solid var(--border);
       border-top: 2px solid var(--brass);
       border-radius: var(--radius);
-      padding: 1.1rem 1.15rem 1rem;
+      padding: 1.05rem 1.1rem;
     }
     .kpi-val {
       font-family: var(--mono);
-      font-size: clamp(1.5rem, 2.4vw, 2rem);
+      font-size: clamp(1.45rem, 2.3vw, 1.9rem);
       font-weight: 750;
       letter-spacing: -0.03em;
       color: var(--cream);
       line-height: 1.15;
     }
-    .kpi-val .unit { font-size: 0.6em; color: var(--amber); font-weight: 600; }
+    .kpi-val .unit { font-size: 0.62em; color: var(--amber); font-weight: 600; }
     .kpi-label {
       margin-top: 0.35rem;
-      font-size: 0.86rem;
+      font-size: 0.88rem;
       color: var(--muted);
     }
-    .kpi-sub {
-      margin-top: 0.2rem;
-      font-family: var(--mono);
-      font-size: 0.76rem;
-      color: var(--soft);
-    }
 
-    /* Section Headers */
-    section { padding-top: 2.9rem; }
+    /* Sections */
+    section { padding-top: 2.8rem; }
     .sec-head {
       display: flex;
       align-items: baseline;
@@ -252,93 +227,60 @@
       gap: 1rem;
       flex-wrap: wrap;
       border-bottom: 1px solid var(--border);
-      padding-bottom: 0.65rem;
-      margin-bottom: 1.3rem;
+      padding-bottom: 0.6rem;
+      margin-bottom: 1.4rem;
     }
     h2 {
       margin: 0;
-      font-size: clamp(1.45rem, 2.6vw, 1.95rem);
+      font-size: clamp(1.45rem, 2.5vw, 1.85rem);
       letter-spacing: -0.025em;
       color: var(--cream);
     }
-    .sec-kicker {
-      font-family: var(--mono);
-      font-size: 0.78rem;
-      color: var(--brass);
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-    }
-    .sec-intro {
-      color: var(--muted);
-      margin: -0.35rem 0 1.8rem;
-      max-width: 78ch;
-      font-size: 0.98rem;
+    .sec-note {
+      font-size: 0.86rem;
+      color: var(--soft);
     }
 
-    /* Editorial Benchmark Rows: Left = Motivation + Result, Right = Native-scale TikZ Chart */
+    /* Benchmark Rows */
     .bench-list {
       display: flex;
       flex-direction: column;
-      gap: 1.6rem;
+      gap: 1.5rem;
     }
     .bench-row {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: var(--radius);
-      padding: 1.4rem;
+      padding: 1.35rem;
       display: grid;
-      grid-template-columns: minmax(270px, 0.85fr) minmax(0, 1.35fr);
+      grid-template-columns: minmax(240px, 0.78fr) minmax(0, 1.32fr);
       gap: 1.5rem;
       align-items: center;
     }
-    .bench-copy {
-      display: flex;
-      flex-direction: column;
-      gap: 0.7rem;
-    }
-    .bench-num {
-      font-family: var(--mono);
-      font-size: 0.74rem;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
-      color: var(--amber);
-    }
     .bench-copy h3 {
-      margin: 0;
-      font-size: 1.16rem;
+      margin: 0 0 0.55rem;
+      font-size: 1.14rem;
       line-height: 1.25;
       color: var(--cream);
       letter-spacing: -0.015em;
     }
-    .bench-block {
-      margin: 0;
-      font-size: 0.92rem;
+    .bench-copy p {
+      margin: 0 0 0.75rem;
+      font-size: 0.94rem;
       color: var(--muted);
     }
-    .bench-block .tag {
-      font-family: var(--mono);
-      font-size: 0.73rem;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      color: var(--brass);
-      display: inline-block;
-      margin-right: 0.35rem;
+    .bench-copy p:last-child { margin-bottom: 0; }
+    .bench-copy .caveat {
+      font-size: 0.87rem;
+      color: var(--soft);
+      border-left: 2px solid var(--brass);
+      padding-left: 0.7rem;
     }
-    .bench-caveat {
-      margin: 0.15rem 0 0;
-      padding: 0.6rem 0.75rem;
-      border-left: 3px solid var(--brass);
-      background: rgba(18, 12, 9, 0.45);
-      border-radius: 0 8px 8px 0;
-      font-size: 0.86rem;
-      color: var(--muted);
-    }
-    .bench-caveat strong { color: var(--cream); }
 
     .chart-frame {
       background: #ffffff;
       border-radius: 10px;
-      padding: 0.3rem;
+      padding: 0.25rem;
       border: 1px solid var(--border-glow);
       box-shadow: 0 10px 26px rgba(0, 0, 0, 0.34);
       overflow: hidden;
@@ -349,137 +291,34 @@
       height: auto;
     }
 
-    /* Ties & Controls Band */
-    .ties-box {
-      margin-top: 1.6rem;
-      background: linear-gradient(135deg, rgba(45, 32, 25, 0.9), rgba(28, 20, 15, 0.95));
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 1.35rem 1.5rem;
-    }
-    .ties-box h3 {
-      margin: 0 0 0.4rem;
-      font-size: 1.06rem;
-      color: var(--cream);
-    }
-    .ties-box > p {
-      margin: 0 0 1rem;
+    .more-note {
+      margin-top: 1.25rem;
       font-size: 0.92rem;
       color: var(--muted);
-      max-width: 78ch;
     }
-    .ties-grid {
-      display: grid;
-      grid-template-columns: repeat(4, 1fr);
-      gap: 0.85rem;
-    }
-    .tie-item {
-      background: rgba(18, 12, 9, 0.55);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 0.85rem 0.95rem;
-    }
-    .tie-title {
-      font-family: var(--mono);
-      font-size: 0.76rem;
-      color: var(--brass);
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-    }
-    .tie-val {
-      margin-top: 0.25rem;
-      font-family: var(--mono);
-      font-size: 0.96rem;
-      font-weight: 700;
-      color: var(--cream);
-    }
-    .tie-note {
-      margin-top: 0.25rem;
-      font-size: 0.82rem;
-      color: var(--soft);
-      line-height: 1.45;
-    }
-
-    /* Summary Table */
-    .table-wrap {
-      overflow-x: auto;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      margin-top: 1.5rem;
-    }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 0.9rem;
-    }
-    th, td {
-      text-align: left;
-      padding: 0.66rem 0.95rem;
-      border-bottom: 1px solid var(--border);
-    }
-    th {
-      font-family: var(--mono);
-      font-size: 0.75rem;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: var(--brass);
-      background: rgba(18, 12, 9, 0.45);
-    }
-    tr:last-child td { border-bottom: none; }
-    td.num { font-family: var(--mono); white-space: nowrap; }
-    td.win { font-family: var(--mono); color: var(--amber); font-weight: 700; white-space: nowrap; }
-    td.muted { color: var(--muted); }
 
     /* Feature Grid */
     .feat-grid {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
-      gap: 1rem;
+      gap: 0.95rem;
     }
     .feat {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: var(--radius);
-      padding: 1.15rem 1.2rem;
+      padding: 1.1rem 1.15rem;
     }
-    .feat-title {
-      font-weight: 700;
+    .feat h3 {
+      margin: 0 0 0.35rem;
+      font-size: 0.98rem;
       color: var(--cream);
-      margin: 0 0 0.4rem;
-      font-size: 0.99rem;
-      display: flex;
-      align-items: center;
-      gap: 0.45rem;
-    }
-    .feat-icon {
-      color: var(--accent);
-      font-family: var(--mono);
-      font-size: 0.88rem;
     }
     .feat p {
       margin: 0;
       font-size: 0.9rem;
       color: var(--muted);
     }
-
-    /* Trade-offs */
-    .honest {
-      background: linear-gradient(135deg, rgba(45, 32, 25, 0.95), rgba(30, 21, 16, 0.95));
-      border: 1px solid var(--border);
-      border-left: 4px solid var(--brass);
-      border-radius: var(--radius);
-      padding: 1.35rem 1.5rem;
-    }
-    .honest ul {
-      margin: 0;
-      padding-left: 1.2rem;
-      color: var(--muted);
-      font-size: 0.93rem;
-    }
-    .honest li { margin-bottom: 0.5rem; }
-    .honest li:last-child { margin-bottom: 0; }
-    .honest strong { color: var(--cream); }
 
     /* Quick Start Terminal */
     .term {
@@ -505,7 +344,6 @@
       width: 10px;
       height: 10px;
       border-radius: 50%;
-      background: var(--border);
     }
     .term-dots span:nth-child(1) { background: #c4562a; }
     .term-dots span:nth-child(2) { background: #c48f52; }
@@ -538,7 +376,7 @@
       font-size: 0.88em;
       background: rgba(196, 143, 82, 0.13);
       color: var(--cream);
-      padding: 0.1rem 0.35rem;
+      padding: 0.08rem 0.34rem;
       border-radius: 5px;
     }
     pre code { background: none; padding: 0; font-size: inherit; }
@@ -547,28 +385,26 @@
     footer {
       max-width: var(--max);
       margin: 0 auto;
-      padding: 1.8rem 1.25rem 3rem;
+      padding: 1.6rem 1.25rem 3rem;
       border-top: 1px solid var(--border);
       color: var(--soft);
-      font-size: 0.86rem;
+      font-size: 0.85rem;
       display: flex;
       flex-wrap: wrap;
       justify-content: space-between;
       gap: 0.75rem;
     }
 
-    @media (max-width: 920px) {
-      .hero { grid-template-columns: 1fr; padding-top: 2.4rem; gap: 1.5rem; }
+    @media (max-width: 860px) {
+      .hero { grid-template-columns: 1fr; padding-top: 2.2rem; gap: 1.4rem; }
       .hero-art { order: -1; }
-      .rocket-svg { max-width: 230px; }
+      .rocket-svg { max-width: 210px; }
       .bench-row { grid-template-columns: 1fr; }
       .kpi-grid { grid-template-columns: repeat(2, 1fr); }
-      .ties-grid { grid-template-columns: repeat(2, 1fr); }
       .feat-grid { grid-template-columns: 1fr 1fr; }
     }
-    @media (max-width: 560px) {
-      .kpi-grid, .ties-grid, .feat-grid { grid-template-columns: 1fr; }
-      .nav-links { gap: 0.85rem; font-size: 0.85rem; }
+    @media (max-width: 540px) {
+      .kpi-grid, .feat-grid { grid-template-columns: 1fr; }
     }
   </style>
 </head>
@@ -587,14 +423,11 @@
         </g>
       </svg>
       <span>rosh</span>
-      <span class="brand-tag">v0.1</span>
     </a>
     <div class="nav-links">
       <a href="#benchmarks">Benchmarks</a>
-      <a href="#network">Cellular &amp; Streams</a>
-      <a href="#features">Features</a>
-      <a href="#tradeoffs">Trade-offs</a>
-      <a href="#start">Quick Start</a>
+      <a href="#why">Why switch</a>
+      <a href="#start">Quick start</a>
     </div>
   </nav>
 </header>
@@ -606,12 +439,11 @@
       <div class="eyebrow"><span class="dot"></span>Mobile Shell in Rust</div>
       <h1>In a <span class="flare">rosh</span>?</h1>
       <p class="lead">
-        A roaming, loss-tolerant remote terminal in Rust. <strong>rosh</strong> starts from
-        mosh's state-synchronization model and speculative local echo, then replaces the wire
-        format and loss-recovery layer while adding local scrollback and forwarded streams.
+        A faster, modern mosh alternative in Rust. Keep your terminal alive through sleep,
+        spotty Wi-Fi, and network switches, with real scrollback and port forwarding built in.
       </p>
       <div class="cta-row">
-        <a class="btn btn-primary" href="#benchmarks">Read the benchmarks &darr;</a>
+        <a class="btn btn-primary" href="#benchmarks">See the benchmarks &darr;</a>
         <a class="btn btn-ghost" href="#start">Quick start</a>
       </div>
     </div>
@@ -631,11 +463,6 @@
         <circle cx="78" cy="186" r="1.6" fill="#f5ecdf" opacity="0.45"/>
         <path d="M308 88 v8 M304 92 h8" stroke="#e89c40" stroke-width="1.4" stroke-linecap="round"/>
         <path d="M84 114 v6 M81 117 h6" stroke="#c48f52" stroke-width="1.3" stroke-linecap="round"/>
-
-        <g font-family="ui-monospace, monospace" font-size="10" fill="#97816d">
-          <text x="20" y="290">80 ms RTT &middot; 10% LOSS</text>
-          <text x="228" y="284" fill="#e89c40">ECHO 1.4 ms</text>
-        </g>
 
         <g class="rocket-ship">
           <g class="rocket-flame">
@@ -661,416 +488,163 @@
     </div>
   </section>
 
-  <!-- Headline Numbers -->
-  <div class="kpi-grid" aria-label="Headline benchmark numbers">
+  <!-- Quick Numbers -->
+  <div class="kpi-grid">
     <div class="kpi">
       <div class="kpi-val">1.4 <span class="unit">ms</span></div>
-      <div class="kpi-label">Fast-link keystroke echo</div>
-      <div class="kpi-sub">mosh: 9.7 ms (local echo off)</div>
+      <div class="kpi-label">Keystroke echo on a fast link (mosh: 9.7 ms)</div>
     </div>
     <div class="kpi">
-      <div class="kpi-val">88.6 <span class="unit">ms</span></div>
-      <div class="kpi-label">p95 echo, 80 ms + 10% loss</div>
-      <div class="kpi-sub">mosh: 274 ms</div>
+      <div class="kpi-val">3&times; <span class="unit">faster</span></div>
+      <div class="kpi-label">Startup and slow-tail echo on lossy Wi-Fi</div>
     </div>
     <div class="kpi">
-      <div class="kpi-val">0.17 <span class="unit">s</span></div>
-      <div class="kpi-label">p90 full redraw at 10% loss</div>
-      <div class="kpi-sub">mosh: 0.89 s (29 vs 93 kB)</div>
+      <div class="kpi-val">~40% <span class="unit">less</span></div>
+      <div class="kpi-label">Data on the wire, and 3&times; fewer idle packets</div>
     </div>
     <div class="kpi">
-      <div class="kpi-val">141 <span class="unit">MB/s</span></div>
-      <div class="kpi-label">-L port forwarding over SSP</div>
-      <div class="kpi-sub">16.3 MB/s at 50 ms RTT</div>
+      <div class="kpi-val">-L -R -A</div>
+      <div class="kpi-label">Port &amp; agent forwarding that survives sleep</div>
     </div>
   </div>
 
-  <!-- Core Benchmarks -->
+  <!-- Benchmarks -->
   <section id="benchmarks">
     <div class="sec-head">
-      <h2>Benchmarks vs mosh</h2>
-      <span class="sec-kicker">Reserved cores &middot; median of 3 runs</span>
+      <h2>How it compares to mosh</h2>
+      <span class="sec-note">Median of 3 runs on reserved cores</span>
     </div>
-    <p class="sec-intro">
-      Both tools run on the same Ryzen 9 5950X (Linux 7.3, 8 CPUs reserved per step) in a 160x50
-      pseudo-terminal behind the same userspace UDP proxy. Byte totals include IPv4 and UDP headers
-      (28 bytes per datagram). Each workload below exists because of a specific annoyance on real
-      networks, including places where the two tools tie or make different trade-offs.
-    </p>
 
     <div class="bench-list">
 
-      <!-- 01 Typing -->
       <article class="bench-row">
         <div class="bench-copy">
-          <span class="bench-num">01 &middot; Interactive typing</span>
-          <h3>When local echo turns off</h3>
-          <p class="bench-block">
-            <span class="tag">Why care</span>
-            Local echo prediction hides latency in plain prose, but it switches off in vim normal
-            mode, password prompts, tab completion, and full-screen TUIs. In those moments mosh's
-            8 ms send delay feels softer than ssh on a LAN, and losing a single packet on a bad link
-            stalls the cursor for a full retransmission timeout.
+          <h3>Snappier typing when local echo can't help</h3>
+          <p>
+            Local echo hides lag in plain text, but it turns off in vim normal mode, passwords,
+            and full-screen apps. On a fast network mosh feels slightly softer than ssh, and on a
+            shaky plane or hotel link a single dropped packet stalls your cursor.
           </p>
-          <p class="bench-block">
-            <span class="tag">What happens</span>
-            rosh cuts the echo delay from 8 ms to 1 ms, skips the half-RTT frame throttle when
-            answering input, and sends a tiny second copy of input and echo packets while a link is
-            losing packets at random.
+          <p class="caveat">
+            Trade-off: on lossy links rosh doubles up small keystroke packets so they don't stall,
+            which spends a few extra bytes on very weak connections.
           </p>
-          <div class="bench-caveat">
-            <strong>Trade-off:</strong> On the 10%-loss link, sending second copies raises upstream
-            packets per keystroke (1.9 vs 1.13), though the smaller wire format still uses fewer
-            bytes overall (119 / 196 B vs mosh's 120 / 241 B).
-          </div>
         </div>
         <div class="chart-frame">
-          <img src="charts/typing.svg" alt="Keystroke echo latency comparing mosh and rosh on fast, 80 ms, and 10% loss links">
+          <img src="charts/typing.svg" alt="Keystroke echo latency comparing mosh and rosh">
         </div>
       </article>
 
-      <!-- 02 Lossy redraws -->
       <article class="bench-row">
         <div class="bench-copy">
-          <span class="bench-num">02 &middot; Lossy full-screen redraws</span>
-          <h3>Opening vim or switching tmux panes on shaky Wi-Fi</h3>
-          <p class="bench-block">
-            <span class="tag">Why care</span>
-            A full colored redraw takes 10 to 15 UDP fragments. mosh puts random chaff and the
-            current ack number inside the fragmented payload, so every retry gets a new id and the
-            receiver throws away fragments it already has (mosh #832). At 10% loss, getting all
-            fragments through in one lucky burst can stall the screen for over a second.
+          <h3>No more multi-second screen freezes</h3>
+          <p>
+            Opening an editor or switching tmux windows over bad Wi-Fi sends a whole screen at once.
+            When one piece drops, mosh has to start the whole screen over; rosh only resends what's
+            missing and packs lightweight repair data alongside it.
           </p>
-          <p class="bench-block">
-            <span class="tag">What happens</span>
-            Acks travel per datagram instead, so retries combine fragments. The receiver reports
-            exactly which fragments it lacks, and on a lossy link rosh appends XOR / GF(2<sup>8</sup>)
-            repair packets so most gaps heal without a round trip.
+          <p class="caveat">
+            Across 72 full redraws, rosh was faster on 38, tied on 28, and slower on 6 (the first
+            frame before it realized the link was dropping packets).
           </p>
-          <div class="bench-caveat">
-            <strong>Honest spread:</strong> Across all 72 redraws (8 loss patterns &times; 3 runs),
-            rosh was faster on 38, level within 2 ms on 28, and slower on 6 (redraws that lost a
-            packet before the link was known to be lossy, where mosh lost none).
-          </div>
         </div>
         <div class="chart-frame">
-          <img src="charts/lossy.svg" alt="All 72 full-screen redraw times on a 10% loss link for mosh and rosh">
+          <img src="charts/lossy.svg" alt="Full-screen redraw times on a 10% loss link for mosh and rosh">
         </div>
       </article>
 
-      <!-- 03 Bytes -->
       <article class="bench-row">
         <div class="bench-copy">
-          <span class="bench-num">03 &middot; Wire traffic &amp; idle wakeups</span>
-          <h3>Metered links and laptop battery overnight</h3>
-          <p class="bench-block">
-            <span class="tag">Why care</span>
-            On tethered cellular or travel SIMs, redundant bytes add up across a day of paging logs
-            and dashboards. When nothing is happening, heartbeat frequency matters even more: five
-            idle sessions open on a laptop shouldn't wake the radio 200 times a minute.
+          <h3>Lighter on travel data and laptop battery</h3>
+          <p>
+            Less framing overhead means ~40% less data for everyday typing, redraws, and paging.
+            When a session sits idle, both ends back off their heartbeats so leaving shells open
+            overnight wakes your radio far less often.
           </p>
-          <p class="bench-block">
-            <span class="tag">What happens</span>
-            A 4-byte sequence header, no random chaff, compact state numbers, shorter screen diffs,
-            and idle backoff on both client and server cut typical traffic by ~40% and idle
-            datagrams from 40 to 12 per minute.
+          <p class="caveat">
+            One exception: dumping a million lines uses more bytes than mosh by default (15.7 vs
+            11.7 kB) because rosh keeps your scrollback; with <code>--scrollback 0</code> it drops
+            to 2.6 kB.
           </p>
-          <div class="bench-caveat">
-            <strong>Where rosh sends more:</strong> On <code>seq 1 1000000</code>, rosh sends
-            15.7 kB vs mosh's 11.7 kB because it also sends scrollback lines mosh drops. With
-            <code>--scrollback 0</code>, rosh sends 2.6 kB.
-          </div>
         </div>
         <div class="chart-frame">
-          <img src="charts/bytes.svg" alt="Wire bytes used by rosh as a share of mosh across typing, redraws, paging, lossy redraws, and idle">
+          <img src="charts/bytes.svg" alt="Wire bytes used by rosh compared to mosh">
         </div>
       </article>
 
-      <!-- 04 Speed -->
       <article class="bench-row">
         <div class="bench-copy">
-          <span class="bench-num">04 &middot; Startup &amp; output floods</span>
-          <h3>Opening a shell and surviving noisy builds</h3>
-          <p class="bench-block">
-            <span class="tag">Why care</span>
-            Connecting to a host over a 40 ms link shouldn't pause for a fifth of a second before
-            drawing the prompt (mosh throttles its first frame using a 1 s placeholder RTT). And
-            dumping a million lines of build output shouldn't pin a shared server core while you
-            wait for the prompt to come back.
+          <h3>Faster to open, calmer under heavy output</h3>
+          <p>
+            Connecting to a host shouldn't pause before drawing your prompt, and accidentally
+            printing a huge log file shouldn't peg a remote CPU core while you wait for your
+            terminal to catch up.
           </p>
-          <p class="bench-block">
-            <span class="tag">What happens</span>
-            rosh starts at the minimum frame interval until the first RTT sample arrives (63 vs
-            201 ms), and uses 24-byte cells with reference-counted rows that scroll by moving
-            pointers instead of copying cells (0.39 vs 0.82 s server CPU on <code>seq 1 1000000</code>).
+          <p class="caveat">
+            On real-world roaming and short outages, rosh and mosh are basically tied—both recover
+            in about a tenth of a second.
           </p>
-          <div class="bench-caveat">
-            <strong>Note:</strong> Startup measures UDP connect to first screen only (both tools
-            use a zero-delay ssh stub in the harness; real ssh handshake time is added on top of
-            both).
-          </div>
         </div>
         <div class="chart-frame">
-          <img src="charts/speed.svg" alt="Startup latency, output flood time, and server CPU time comparing mosh and rosh">
+          <img src="charts/speed.svg" alt="Startup time and output flood speed comparing mosh and rosh">
+        </div>
+      </article>
+
+      <article class="bench-row">
+        <div class="bench-copy">
+          <h3>Tested on fading phone connections</h3>
+          <p>
+            Real cellular links drop out in short bursts when you go through a tunnel or switch
+            towers. On good LTE rosh stays noticeably snappier and cuts worst-case stalls in half.
+          </p>
+          <p class="caveat">
+            On a struggling two-bar link it's more of a trade-off: typical keys land sooner, while
+            the slowest keys depend on fade timing and use more bytes.
+          </p>
+        </div>
+        <div class="chart-frame">
+          <img src="charts/cellular.svg" alt="Typing latency on simulated LTE and two-bar cellular links">
         </div>
       </article>
 
     </div>
 
-    <!-- Ties & Controls -->
-    <div class="ties-box">
-      <h3>Workloads where rosh and mosh tie</h3>
-      <p>
-        Not every benchmark is a win. These workloads stay in the suite to make sure optimizations
-        elsewhere don't break congestion behavior, roaming, or recovery after a dead link.
-      </p>
-      <div class="ties-grid">
-        <div class="tie-item">
-          <div class="tie-title">Shallow queue (slow)</div>
-          <div class="tie-val">0.22 s vs 0.22 s</div>
-          <div class="tie-note">3 redraws over 512 kbit/s, 100 ms each way, 8-packet queue. Exact tie.</div>
-        </div>
-        <div class="tie-item">
-          <div class="tie-title">ECN congestion marks</div>
-          <div class="tie-val">50 &rarr; 4 fps (both)</div>
-          <div class="tie-note">Both slow identically under CE marks; rosh uses 6.6 / 1.2 vs 9.1 / 1.4 kB/s.</div>
-        </div>
-        <div class="tie-item">
-          <div class="tie-title">Address roaming (&times;6)</div>
-          <div class="tie-val">124 ms vs 124 ms</div>
-          <div class="tie-note">Longest screen pause across 6 Wi-Fi/cellular IP switches. Exact tie.</div>
-        </div>
-        <div class="tie-item">
-          <div class="tie-title">Outages (2 / 10 / 30 s)</div>
-          <div class="tie-val">68 / 78 / 68 ms</div>
-          <div class="tie-note">Fresh screen after link returns (mosh: 75 / 76 / 80 ms). Both under 0.1 s.</div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Summary Table -->
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Workload</th>
-            <th>Metric</th>
-            <th>mosh</th>
-            <th>rosh</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td>Typing (fast link)</td>
-            <td class="muted">echo latency, median (p95)</td>
-            <td class="num">9.7 ms (9.7)</td>
-            <td class="win">1.4 ms (1.5)</td>
-          </tr>
-          <tr>
-            <td>Typing (fast link)</td>
-            <td class="muted">bytes per keystroke, up / down</td>
-            <td class="num">107 / 113 B</td>
-            <td class="win">61 / 64 B</td>
-          </tr>
-          <tr>
-            <td>Typing (80 ms RTT, 10% loss)</td>
-            <td class="muted">median (p95), slowest</td>
-            <td class="num">90.7 ms (274), 472</td>
-            <td class="win">84.5 ms (88.6), 268</td>
-          </tr>
-          <tr>
-            <td>Startup (40 ms RTT)</td>
-            <td class="muted">connect to first screen</td>
-            <td class="num">201 ms</td>
-            <td class="win">63 ms</td>
-          </tr>
-          <tr>
-            <td>Flood (<code>seq 1 1000000</code>)</td>
-            <td class="muted">time / server CPU / bytes down</td>
-            <td class="num">0.84 s / 0.82 s / 11.7 kB</td>
-            <td class="win">0.41 s / 0.39 s / 15.7 (2.6) kB</td>
-          </tr>
-          <tr>
-            <td>Full-screen redraw (20 fps, 6 s)</td>
-            <td class="muted">bytes down / server CPU</td>
-            <td class="num">196 kB / 0.11 s</td>
-            <td class="win">111 kB / 0.05 s</td>
-          </tr>
-          <tr>
-            <td>Paging (<code>less</code>, 60 pages)</td>
-            <td class="muted">bytes down / up</td>
-            <td class="num">113 / 6.3 kB</td>
-            <td class="win">65 / 3.6 kB</td>
-          </tr>
-          <tr>
-            <td>Idle (second minute)</td>
-            <td class="muted">datagrams / bytes per min</td>
-            <td class="num">40 / 3.8 kB</td>
-            <td class="win">12 / 0.7 kB</td>
-          </tr>
-          <tr>
-            <td>Lossy redraws (10% loss, 72 frames)</td>
-            <td class="muted">median / p90 / worst, bytes</td>
-            <td class="num">0.13 / 0.89 / 1.49 s, 93 kB</td>
-            <td class="win">0.09 / 0.17 / 0.41 s, 29 kB</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-  </section>
-
-  <!-- Cellular, mosh's own tests, Streams -->
-  <section id="network">
-    <div class="sec-head">
-      <h2>mosh's own tests, cellular fades &amp; streams</h2>
-      <span class="sec-kicker">Harder links &amp; extra checks</span>
-    </div>
-    <p class="sec-intro">
-      Synthetic uniform packet loss is only half the story. These suites test mosh's own published
-      benchmarks, cellular-style burst fades, streaming terminal output, and forwarded audio/TCP
-      streams.
+    <p class="more-note">
+      Full numbers—including mosh's own benchmarks, forwarded audio streams, port-forwarding
+      throughput, and every tie—live in <code>BENCHMARKS.md</code>.
     </p>
-
-    <div class="bench-list">
-
-      <!-- 05 mosh's own tests -->
-      <article class="bench-row">
-        <div class="bench-copy">
-          <span class="bench-num">05 &middot; Sanity check against our own bias</span>
-          <h3>mosh's own benchmark and paper loss test</h3>
-          <p class="bench-block">
-            <span class="tag">Why care</span>
-            Any transport author can design workloads that flatter their own code. Running mosh's
-            own client benchmark (<code>src/examples/benchmark.cc</code>: predict each keystroke,
-            overlay it, compute terminal output) and the 29%-loss test from the 2012 mosh USENIX
-            paper checks rosh on mosh's home turf.
-          </p>
-          <p class="bench-block">
-            <span class="tag">What happens</span>
-            rosh's client loop takes 21 &mu;s per keystroke against mosh's 38 &mu;s (19 &mu;s on
-            rustc 1.99). Under 100 ms RTT and 29% loss each way, median response drops from 154 ms
-            to 102 ms (p95: 583 ms to 305 ms).
-          </p>
-          <div class="bench-caveat">
-            <strong>Tie on the paper's other test:</strong> On the share of keystrokes displayed
-            immediately with local echo over a 500 ms link, both tools tie at 95%.
-          </div>
-        </div>
-        <div class="chart-frame">
-          <img src="charts/mosh-tests.svg" alt="mosh's benchmark program and 29% loss test comparing mosh and rosh">
-        </div>
-      </article>
-
-      <!-- 06 Cellular -->
-      <article class="bench-row">
-        <div class="bench-copy">
-          <span class="bench-num">06 &middot; Radio links that fade in bursts</span>
-          <h3>Good LTE vs two bars on a train</h3>
-          <p class="bench-block">
-            <span class="tag">Why care</span>
-            Cellular links rarely drop isolated coins; they black out for 150 to 300 ms at a time
-            and jitter heavily. Each link is pooled over four different fade patterns so one lucky
-            seed cannot skew the numbers.
-          </p>
-          <p class="bench-block">
-            <span class="tag">What happens</span>
-            On good LTE (60–100 ms RTT, short fades), rosh leads at median (80.9 vs 89.9 ms), p95
-            (98.6 vs 114 ms), and worst case (364 vs 715 ms) while sending 29% fewer downstream
-            bytes. Streaming prose output is also fresher on LTE (179 vs 182 ms screen age, 0 vs 3
-            skipped frames, 3.4 vs 4.5 kB/s).
-          </p>
-          <div class="bench-caveat">
-            <strong>Mixed bag on two bars:</strong> At 300–600 ms RTT with 300 ms fades every few
-            seconds, typical echo is faster (474 vs 512 ms), but the 95th percentile swings with
-            fade alignment (1107 vs 931 ms) and second copies spend more bytes per keystroke (251
-            vs 195–223 B). On streaming output there, screen age is essentially tied (494 vs 485 ms
-            median, 1118 vs 1137 ms p95) with fewer skipped updates (26 vs 39) and 20% fewer bytes.
-          </div>
-        </div>
-        <div class="chart-frame">
-          <img src="charts/cellular.svg" alt="Key-to-echo latency on simulated LTE and two-bar cellular links">
-        </div>
-      </article>
-
-      <!-- 07 Streams -->
-      <article class="bench-row">
-        <div class="bench-copy">
-          <span class="bench-num">07 &middot; Forwarded streams (-L, -R, --pipe)</span>
-          <h3>Carrying live audio &amp; pipes without melting slow links</h3>
-          <p class="bench-block">
-            <span class="tag">Why care</span>
-            Remote work rarely stops at a shell: people forward ports, ssh agents, and long-lived
-            control or microphone pipes that break whenever a laptop sleeps. Because mosh forwards
-            nothing, the honest baseline here is the link's own one-way delay.
-          </p>
-          <p class="bench-block">
-            <span class="tag">What happens</span>
-            Speech-codec frames (240 B every 60 ms) arrive at the link's own pace: 41 ms on LTE
-            (link ~40 ms) and 249 ms on two bars (link ~225 ms). Pipelined multi-fragment updates
-            push bulk <code>-L</code> forwarding to 141 MB/s on loopback and 16.3 MB/s at 50 ms RTT.
-          </p>
-          <div class="bench-caveat">
-            <strong>Overloaded links:</strong> Raw 24 kHz PCM (512 kbit/s) still cannot fit in real
-            time through a 320 kbit/s two-bar link (it falls 8.3 s behind over 12 s). Delivery-rate
-            pacing and channel budgeting keep wire traffic at 23 kB/s instead of flooding the 40 kB/s
-            link at 190 kB/s as unpaced bursts did.
-          </div>
-        </div>
-        <div class="chart-frame">
-          <img src="charts/audio.svg" alt="Speech frame arrival time through rosh forwarding against the link's own one-way delay">
-        </div>
-      </article>
-
-    </div>
   </section>
 
-  <!-- Features -->
-  <section id="features">
+  <!-- Why switch -->
+  <section id="why">
     <div class="sec-head">
-      <h2>Beyond the benchmarks</h2>
-      <span class="sec-kicker">Everyday mosh annoyances fixed</span>
+      <h2>Why switch from mosh</h2>
     </div>
     <div class="feat-grid">
       <div class="feat">
-        <div class="feat-title"><span class="feat-icon">01</span>Local scrollback &amp; alt screen</div>
-        <p>Output scrolls into your terminal's real scrollback buffer (mosh #122), and full-screen programs like <code>vim</code> restore the primary screen on exit.</p>
+        <h3>Real scrollback</h3>
+        <p>Scroll up naturally in your own terminal instead of losing history or wrapping everything in tmux.</p>
       </div>
       <div class="feat">
-        <div class="feat-title"><span class="feat-icon">02</span>Port, agent &amp; Unix forwarding</div>
-        <p><code>-L</code>, <code>-R</code>, <code>-A</code>, and <code>--pipe</code> survive sleep and IP roaming alongside the terminal, including Unix sockets and <code>~/.ssh/config</code> forwards.</p>
+        <h3>Port &amp; agent forwarding</h3>
+        <p><code>-L</code>, <code>-R</code>, <code>-A</code>, and <code>--pipe</code> keep working after your laptop sleeps or changes Wi-Fi.</p>
       </div>
       <div class="feat">
-        <div class="feat-title"><span class="feat-icon">03</span>Reattach &amp; line reflow</div>
-        <p><code>rosh --attach host</code> issues a fresh session key over ssh, takes over the running server, and rewraps soft-wrapped lines to your new window width.</p>
+        <h3>Reattach to sessions</h3>
+        <p>Run <code>rosh --attach host</code> to pick up an existing session from another machine or after a reboot.</p>
       </div>
       <div class="feat">
-        <div class="feat-title"><span class="feat-icon">04</span>Non-blocking pty &amp; fuzzing</div>
-        <p>Non-blocking pty writes prevent large-paste deadlocks (#1356). Every decoder returns <code>Result</code> and passes 3,000 seeded hostile-network fuzz sessions.</p>
+        <h3>Clean resizes &amp; vim</h3>
+        <p>Wrapped lines reflow when you resize the window, and closing full-screen apps restores your shell screen.</p>
       </div>
       <div class="feat">
-        <div class="feat-title"><span class="feat-icon">05</span>256-bit ChaCha20-Poly1305</div>
-        <p>Constant-time pure RustCrypto AEAD with directional nonces; the single-binary client runs ssh directly so the session key never touches the environment.</p>
+        <h3>Single binary</h3>
+        <p>Pure Rust on both ends—no Perl, no protobuf, no OpenSSL, and no broken locale errors.</p>
       </div>
       <div class="feat">
-        <div class="feat-title"><span class="feat-icon">06</span>Zero runtime dependencies</div>
-        <p>One binary per side: no Perl wrapper, no protobuf, no OpenSSL, and compiled-in Unicode width tables so both ends agree on character widths without locale errors.</p>
+        <h3>Good to know</h3>
+        <p>Not wire-compatible with mosh (install <code>rosh</code> on both ends), needs UDP 60001–60999 open, and isn't independently audited yet.</p>
       </div>
-    </div>
-  </section>
-
-  <!-- Trade-offs -->
-  <section id="tradeoffs">
-    <div class="sec-head">
-      <h2>Caveats &amp; limits</h2>
-      <span class="sec-kicker">What to know before trying it</span>
-    </div>
-    <div class="honest">
-      <ul>
-        <li><strong>Not wire-compatible with mosh:</strong> both client and server must run <code>rosh</code>.</li>
-        <li><strong>Same UDP constraint as mosh:</strong> ssh handles authentication and startup (including <code>ProxyJump</code>), then session UDP (ports 60001–60999) goes straight to the server. There is no UDP relay mode for jump-host-only targets.</li>
-        <li><strong>Encryption scope:</strong> 256-bit ChaCha20-Poly1305 follows the same transport security design as mosh (fresh key per session), with no packet-length padding and no independent audit yet.</li>
-        <li><strong>Harness caveats:</strong> benchmarks run on one machine over loopback plus a userspace proxy (not a kernel qdisc), with modeled radio fades and evenly spaced keystrokes rather than live packet captures.</li>
-      </ul>
     </div>
   </section>
 
@@ -1078,33 +652,28 @@
   <section id="start">
     <div class="sec-head">
       <h2>Quick start</h2>
-      <span class="sec-kicker">Build &amp; run</span>
     </div>
     <div class="term">
       <div class="term-bar">
         <div class="term-dots" aria-hidden="true"><span></span><span></span><span></span></div>
-        <span>bash &middot; rosh</span>
+        <span>bash</span>
         <button class="copy-btn" type="button" id="copyBtn">Copy</button>
       </div>
-      <pre><code id="snippet"><span class="c-com"># Build from source (Rust 2024 edition, no C dependencies)</span>
+      <pre><code id="snippet"><span class="c-com"># Build from source (or `nix build`)</span>
 <span class="c-cmd">cargo build --release</span>
 
-<span class="c-com"># Or build with Nix (runs unit, fuzz, and end-to-end tests)</span>
-<span class="c-cmd">nix build</span>
-
-<span class="c-com"># Connect like ssh (UDP 60001-60999 open on the server)</span>
+<span class="c-com"># Connect like ssh</span>
 <span class="c-cmd">rosh</span> user@host
-<span class="c-cmd">rosh</span> -A -L 8080:localhost:80 -R 9000:localhost:9000 host
-<span class="c-cmd">rosh</span> --attach host                         <span class="c-com"># take over a running session</span>
-<span class="c-cmd">rosh</span> --pipe host -- some-daemon --stdio    <span class="c-com"># roaming-safe stdio pipe</span></code></pre>
+<span class="c-cmd">rosh</span> -A -L 8080:localhost:80 host
+<span class="c-cmd">rosh</span> --attach host</code></pre>
     </div>
   </section>
 
 </main>
 
 <footer>
-  <span><strong>rosh</strong> &middot; GPL-3.0-or-later &middot; Rust</span>
-  <span>Benchmarks measured on reserved cores at <code>574c15c</code> vs mosh 1.4.0</span>
+  <span><strong>rosh</strong> &middot; GPL-3.0-or-later</span>
+  <span>Compared against mosh 1.4.0 on reserved cores</span>
 </footer>
 
 <script>
