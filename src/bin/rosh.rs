@@ -112,6 +112,14 @@ fn parse_bool_env(name: &str, v: &str) -> Result<bool, String> {
     }
 }
 
+fn parse_field<T: std::str::FromStr>(v: &str, name: &str) -> Result<T, String> {
+    v.parse().map_err(|_| format!("bad {name}: {v}"))
+}
+
+fn parse_enum<T: std::str::FromStr<Err = &'static str>>(v: &str, name: &str) -> Result<T, String> {
+    v.parse().map_err(|e| format!("{name}: {e}"))
+}
+
 fn next_val<'a>(
     inline: Option<&'a str>,
     args: &'a [String],
@@ -140,9 +148,7 @@ where
         server: non_empty("ROSH_SERVER", &mut env).unwrap_or_else(|| "rosh-server".into()),
         port: None,
         predict: match non_empty("ROSH_PREDICTION_DISPLAY", &mut env) {
-            Some(v) => v
-                .parse()
-                .map_err(|e| format!("ROSH_PREDICTION_DISPLAY: {e}"))?,
+            Some(v) => parse_enum(&v, "ROSH_PREDICTION_DISPLAY")?,
             None => DisplayPreference::default(),
         },
         predict_overwrite: match non_empty("ROSH_PREDICTION_OVERWRITE", &mut env) {
@@ -154,10 +160,7 @@ where
         family: None,
         escape_key: non_empty("ROSH_ESCAPE_KEY", &mut env),
         datagram_size: match non_empty("ROSH_DATAGRAM_SIZE", &mut env) {
-            Some(v) => Some(
-                v.parse()
-                    .map_err(|_| format!("bad ROSH_DATAGRAM_SIZE: {v}"))?,
-            ),
+            Some(v) => Some(parse_field(&v, "ROSH_DATAGRAM_SIZE")?),
             None => None,
         },
         no_scrollback: match non_empty("ROSH_NO_SCROLLBACK", &mut env) {
@@ -171,15 +174,11 @@ where
         attach_pid: None,
         quit_key: non_empty("ROSH_QUIT_KEY", &mut env),
         quit_key_timeout: match non_empty("ROSH_QUIT_KEY_TIMEOUT", &mut env) {
-            Some(v) => v
-                .parse()
-                .map_err(|_| format!("bad ROSH_QUIT_KEY_TIMEOUT: {v}"))?,
+            Some(v) => parse_field(&v, "ROSH_QUIT_KEY_TIMEOUT")?,
             None => 1000,
         },
         idle_keepalive: match non_empty("ROSH_IDLE_KEEPALIVE", &mut env) {
-            Some(v) => v
-                .parse()
-                .map_err(|_| format!("bad ROSH_IDLE_KEEPALIVE: {v}"))?,
+            Some(v) => parse_field(&v, "ROSH_IDLE_KEEPALIVE")?,
             None => 10,
         },
         no_ssh_config_forwards: false,
@@ -209,29 +208,23 @@ where
             "--server" => cli.server = next_val(inline, args, &mut i, flag)?.to_string(),
             "-p" | "--port" => cli.port = Some(next_val(inline, args, &mut i, flag)?.to_string()),
             "--predict" => {
-                let v = next_val(inline, args, &mut i, flag)?;
-                cli.predict = v.parse().map_err(|e| format!("--predict: {e}"))?;
+                cli.predict = parse_enum(next_val(inline, args, &mut i, flag)?, flag)?;
             }
             "--predict-overwrite" if inline.is_none() => cli.predict_overwrite = true,
             "--remote-ip" => {
-                let v = next_val(inline, args, &mut i, flag)?;
-                cli.remote_ip = v.parse().map_err(|e| format!("--remote-ip: {e}"))?;
+                cli.remote_ip = parse_enum(next_val(inline, args, &mut i, flag)?, flag)?;
             }
             "--addr" => {
-                let v = next_val(inline, args, &mut i, flag)?;
-                cli.addr = Some(v.parse().map_err(|_| format!("bad --addr: {v}"))?);
+                cli.addr = Some(parse_field(next_val(inline, args, &mut i, flag)?, flag)?);
             }
             "--family" => {
-                let v = next_val(inline, args, &mut i, flag)?;
-                cli.family = Some(v.parse().map_err(|e| format!("--family: {e}"))?);
+                cli.family = Some(parse_enum(next_val(inline, args, &mut i, flag)?, flag)?);
             }
             "--escape-key" => {
                 cli.escape_key = Some(next_val(inline, args, &mut i, flag)?.to_string());
             }
             "--datagram-size" => {
-                let v = next_val(inline, args, &mut i, flag)?;
-                cli.datagram_size =
-                    Some(v.parse().map_err(|_| format!("bad --datagram-size: {v}"))?);
+                cli.datagram_size = Some(parse_field(next_val(inline, args, &mut i, flag)?, flag)?);
             }
             "--no-scrollback" if inline.is_none() => cli.no_scrollback = true,
             "-L" => {
@@ -247,23 +240,16 @@ where
             "-A" | "--forward-agent" if inline.is_none() => cli.agent = true,
             "--attach" if inline.is_none() => cli.attach = true,
             "--attach-pid" => {
-                let v = next_val(inline, args, &mut i, flag)?;
-                cli.attach_pid = Some(v.parse().map_err(|_| format!("bad --attach-pid: {v}"))?);
+                cli.attach_pid = Some(parse_field(next_val(inline, args, &mut i, flag)?, flag)?);
             }
             "--quit-key" => {
                 cli.quit_key = Some(next_val(inline, args, &mut i, flag)?.to_string());
             }
             "--quit-key-timeout" => {
-                let v = next_val(inline, args, &mut i, flag)?;
-                cli.quit_key_timeout = v
-                    .parse()
-                    .map_err(|_| format!("bad --quit-key-timeout: {v}"))?;
+                cli.quit_key_timeout = parse_field(next_val(inline, args, &mut i, flag)?, flag)?;
             }
             "--idle-keepalive" => {
-                let v = next_val(inline, args, &mut i, flag)?;
-                cli.idle_keepalive = v
-                    .parse()
-                    .map_err(|_| format!("bad --idle-keepalive: {v}"))?;
+                cli.idle_keepalive = parse_field(next_val(inline, args, &mut i, flag)?, flag)?;
             }
             "--no-ssh-config-forwards" if inline.is_none() => cli.no_ssh_config_forwards = true,
             "--pipe" if inline.is_none() => cli.pipe = true,

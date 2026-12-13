@@ -39,16 +39,55 @@
       # What the overlay gives, on this flake's nixpkgs.
       packages = perSystem (
         pkgs:
+        let
+          mkStatic =
+            rustTarget: zigTarget: serverOnly:
+            pkgs.callPackage ./package.nix {
+              inherit serverOnly;
+              cross = {
+                inherit rustTarget zigTarget;
+                zig = pkgs.zig;
+                objcopy = "${pkgs.llvmPackages.bintools-unwrapped}/bin/llvm-objcopy";
+              };
+            };
+          staticTargets = {
+            x86_64 = {
+              rust = "x86_64-unknown-linux-musl";
+              zig = "x86_64-linux-musl";
+            };
+            aarch64 = {
+              rust = "aarch64-unknown-linux-musl";
+              zig = "aarch64-linux-musl";
+            };
+            riscv64 = {
+              rust = "riscv64gc-unknown-linux-musl";
+              zig = "riscv64-linux-musl";
+            };
+            armv7 = {
+              rust = "armv7-unknown-linux-musleabihf";
+              zig = "arm-linux-musleabihf";
+            };
+          };
+          crossPkgs = nixpkgs.lib.concatMapAttrs (arch: t: {
+            "static-${arch}" = mkStatic t.rust t.zig false;
+            "static-server-${arch}" = mkStatic t.rust t.zig true;
+          }) staticTargets;
+          hostArch =
+            if pkgs.stdenv.hostPlatform.isx86_64 then
+              "x86_64"
+            else if pkgs.stdenv.hostPlatform.isAarch64 then
+              "aarch64"
+            else
+              null;
+        in
         {
           default = pkgs.rosh;
           tiny = pkgs.callPackage ./package.nix { optimizeSize = true; };
         }
-        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          static = pkgs.pkgsStatic.callPackage ./package.nix { optimizeSize = true; };
-          static-server = pkgs.pkgsStatic.callPackage ./package.nix {
-            optimizeSize = true;
-            serverOnly = true;
-          };
+        // crossPkgs
+        // nixpkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.isLinux && hostArch != null) {
+          static = crossPkgs."static-${hostArch}";
+          static-server = crossPkgs."static-server-${hostArch}";
         }
       );
 
