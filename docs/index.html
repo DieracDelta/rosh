@@ -105,12 +105,21 @@
     }
     h1 span { color: var(--amber); }
     .hero p {
-      margin: 0 0 0.9rem;
-      font-size: 1.02rem;
+      margin: 0 0 1rem;
+      font-size: 1.05rem;
       color: var(--muted);
     }
-    .hero p:last-child { margin-bottom: 0; }
     .hero p strong { color: var(--text); font-weight: 600; }
+    ul.plain {
+      margin: 0;
+      padding-left: 1.2rem;
+      color: var(--muted);
+    }
+    ul.plain li {
+      margin-bottom: 0.5rem;
+      font-size: 0.99rem;
+    }
+    ul.plain li:last-child { margin-bottom: 0; }
 
     .rocket {
       width: 100%;
@@ -297,21 +306,15 @@
         </svg>
       </div>
       <p>
-        <strong>rosh</strong> is a mobile shell in Rust that lives through laptop sleep, bad Wi-Fi,
-        and switching networks. It has scrollback like ET, so output lands in your terminal's
-        normal history and closing <code>vim</code> brings your shell screen back.
+        A mobile shell in Rust, like mosh, written from scratch.
       </p>
-      <p>
-        It supports ssh's forwarding flags (<code>-L</code>, <code>-R</code>, <code>-A</code>) and
-        picks up host aliases and forwards from <code>~/.ssh/config</code>. It also streams more
-        than just a pty: <code>rosh --pipe</code> carries plain stdin and stdout for tools that
-        shouldn't break when your laptop sleeps, and <code>--attach</code> lets you take over a
-        running session.
-      </p>
-      <p>
-        And it's faster than mosh! You install one Rust binary on each end (rosh isn't
-        wire-compatible with mosh).
-      </p>
+      <ul class="plain">
+        <li>Lives through laptop sleep, bad Wi-Fi, and switching networks.</li>
+        <li>Has scrollback like ET, so output goes into your normal terminal history and closing <code>vim</code> restores your screen.</li>
+        <li>Supports ssh's forwarding flags (<code>-L</code>, <code>-R</code>, <code>-A</code>) and reads host aliases and forwards from <code>~/.ssh/config</code>.</li>
+        <li>Streams more than just a pty: <code>rosh --pipe</code> carries plain stdin and stdout for tools that shouldn't break on sleep, and <code>--attach</code> lets you take over a running session.</li>
+        <li>Faster than mosh! One Rust binary on each end (not wire-compatible with mosh).</li>
+      </ul>
     </div>
 
     <svg class="rocket" viewBox="0 0 320 280" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
