@@ -234,7 +234,7 @@ def more(run, out):
         e = lambda w, tool, part: nested(net, w, tool, "echo_ms", part)  # noqa: E731
         write(out, "cellular", pairs(
             "Typing over a phone's connection",
-            "Key to echo, local echo off, on links that fade as radio does. "
+            "Time from pressing a key to seeing the server's response on links that fade like radio. "
             "Each row on its own scale.",
             [
                 ("Good LTE", "typical keystroke (median)",
@@ -271,8 +271,8 @@ def main():
     o = lambda w, k: median(r[w]["rosh"], k)  # noqa: E731
 
     write(out, "typing", pairs(
-        "A keystroke's echo comes back sooner",
-        "Time from pressing a key to seeing it, local echo off. Each row on its own scale.",
+        "The server responds to keystrokes sooner",
+        "Time from pressing a key to seeing the server's response. Each row on its own scale.",
         [
             ("Fast link", "typical keystroke (median)",
              m("typing", "echo_ms_median"), o("typing", "echo_ms_median"), "ms"),

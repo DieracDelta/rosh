@@ -352,7 +352,7 @@
         <img src="charts/typing.svg" alt="Keystroke echo latency comparing mosh and rosh">
       </a>
       <figcaption>
-        This measures typing with local echo turned off, because local echo turns off anyway in vim normal mode, password prompts, and full-screen terminal apps.
+        How long it takes after you press a key for the remote machine to respond, like moving around in vim, typing a password, or navigating a full-screen app.
       </figcaption>
     </figure>
 
@@ -361,7 +361,7 @@
         <img src="charts/lossy.svg" alt="Full-screen redraw times on a 10% loss link for mosh and rosh">
       </a>
       <figcaption>
-        Opening an editor or switching tmux windows over a lossy link sends a full screen at once. When a packet drops, rosh resends only the missing pieces instead of starting the frame over.
+        Opening a file or switching tmux windows on shaky Wi-Fi. When a packet drops, rosh only resends the missing piece instead of redrawing the whole screen from scratch.
       </figcaption>
     </figure>
 
@@ -370,7 +370,7 @@
         <img src="charts/bytes.svg" alt="Wire bytes used by rosh compared to mosh">
       </a>
       <figcaption>
-        rosh uses less traffic on metered links and sends fewer idle packets while a laptop sits open. The one place rosh sends more bytes by default is a huge output flood, because it sends scrollback lines that mosh drops (pass <code>--scrollback 0</code> to turn that off).
+        How much data gets sent over your connection. rosh uses less on travel data and wakes your laptop's radio less often while idle. Dumping a huge log sends more by default because rosh keeps your scrollback (<code>--scrollback 0</code> turns that off).
       </figcaption>
     </figure>
 
@@ -379,7 +379,7 @@
         <img src="charts/speed.svg" alt="Startup time and output flood speed comparing mosh and rosh">
       </a>
       <figcaption>
-        This compares how long it takes to draw the first screen after connecting, and how fast a million lines of output settle without pegging the server CPU.
+        How quickly a new shell opens after connecting, and how fast a million lines of build output finish without maxing out the remote CPU.
       </figcaption>
     </figure>
 
@@ -388,7 +388,7 @@
         <img src="charts/cellular.svg" alt="Typing latency on simulated LTE and two-bar cellular links">
       </a>
       <figcaption>
-        Cellular links drop packets in short bursts rather than one at a time. On two bars rosh spends more bytes per keystroke to keep typical echo lower, while roaming and outage recovery come out about the same as mosh.
+        Tethering off your phone on a train or in a building where signal cuts out for a split second at a time. On weak two-bar signal rosh trades extra data for faster typing; switching networks and coming back from a dead link are about the same as mosh.
       </figcaption>
     </figure>
 
