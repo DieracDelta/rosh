@@ -6,19 +6,28 @@
 //! instead. Every reader is bounds-checked and returns an error rather than
 //! aborting, so malformed (but authenticated) input can never crash a peer.
 
-use thiserror::Error;
+use std::fmt;
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum WireError {
-    #[error("message truncated")]
     Truncated,
-    #[error("varint overflow")]
     VarintOverflow,
-    #[error("invalid value: {0}")]
     Invalid(&'static str),
-    #[error("the peer speaks protocol version {0}, not ours")]
     Version(u8),
 }
+
+impl fmt::Display for WireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated => f.write_str("message truncated"),
+            Self::VarintOverflow => f.write_str("varint overflow"),
+            Self::Invalid(s) => write!(f, "invalid value: {s}"),
+            Self::Version(v) => write!(f, "the peer speaks protocol version {v}, not ours"),
+        }
+    }
+}
+
+impl std::error::Error for WireError {}
 
 pub type WireResult<T> = Result<T, WireError>;
 

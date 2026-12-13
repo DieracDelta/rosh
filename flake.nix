@@ -45,6 +45,10 @@
         }
         // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           static = pkgs.pkgsStatic.callPackage ./package.nix { optimizeSize = true; };
+          static-server = pkgs.pkgsStatic.callPackage ./package.nix {
+            optimizeSize = true;
+            serverOnly = true;
+          };
         }
       );
 

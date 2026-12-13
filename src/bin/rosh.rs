@@ -1,130 +1,95 @@
-//! rosh: mobile shell client.
+//! rosh: mobile shell client (also dispatches to `rosh-server` when invoked via that name).
 
+use std::ffi::OsStr;
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::process::ExitCode;
 
-use clap::Parser;
 use rosh::channel::Forward;
 use rosh::client::bootstrap::{self, BootstrapOptions, Family, RemoteIp};
 use rosh::client::overlay::DisplayPreference;
 use rosh::client::{ClientOptions, Exit, parse_escape_key, run};
 use rosh::crypto::Key;
 
-#[derive(Parser)]
-#[command(
-    name = "rosh",
-    version,
-    about = "Mobile shell: a roaming, loss-tolerant remote terminal with local echo",
-    after_help = "Examples:\n  rosh user@host\n  rosh --ssh 'ssh -p 2222' host -- tmux attach\n  ROSH_KEY=... rosh --connect 203.0.113.5:60001\n  (export $(rosh --bootstrap host); rosh host)    # start the server first, then connect\n\nA session key is for one run of the client: to connect again (the client\nwas killed, the machine rebooted) use --attach, which gets a new one."
-)]
+const VERSION: &str = concat!("rosh ", env!("CARGO_PKG_VERSION"));
+
+const HELP: &str = "\
+Mobile shell: a roaming, loss-tolerant remote terminal with local echo
+
+Usage: rosh [OPTIONS] [HOST] [-- <COMMAND>...]
+
+Options:
+      --ssh <SSH>                     ssh command to use, with options [env: ROSH_SSH] [default: ssh]
+      --server <SERVER>               Path of rosh-server on the remote host [env: ROSH_SERVER] [default: rosh-server]
+  -p, --port <PORT>                   Server UDP port or range LOW:HIGH
+      --predict <MODE>                Local echo: always, never, adaptive, experimental [env: ROSH_PREDICTION_DISPLAY] [default: adaptive]
+      --predict-overwrite             Predict overwrite instead of insert [env: ROSH_PREDICTION_OVERWRITE]
+      --remote-ip <MODE>              How to find the server's UDP address: ssh, remote [default: ssh]
+      --addr <ADDR>                   Connect to this IP instead of resolving the host
+      --family <FAMILY>               Address family when resolving: inet, inet6
+      --escape-key <KEY>              Escape key: a character, ^X, or none [env: ROSH_ESCAPE_KEY]
+      --datagram-size <BYTES>         Maximum UDP datagram size [env: ROSH_DATAGRAM_SIZE]
+      --no-scrollback                 Use the alternate screen instead of local scrollback [env: ROSH_NO_SCROLLBACK]
+  -L <SPEC>                           Forward a local port: [bind:]port:host:hostport
+  -R <SPEC>                           Forward a remote port: [bind:]port:host:hostport
+  -A, --forward-agent                 Forward the ssh agent ($SSH_AUTH_SOCK)
+      --attach                        Take over a running session on the host
+      --attach-pid <PID>              Take over a running session by server pid
+      --quit-key <KEY>                Key that also quits if unanswered [env: ROSH_QUIT_KEY]
+      --quit-key-timeout <MS>         Wait time for quit key ack [env: ROSH_QUIT_KEY_TIMEOUT] [default: 1000]
+      --idle-keepalive <SECS>         Heartbeat interval while idle [env: ROSH_IDLE_KEEPALIVE] [default: 10]
+      --no-ssh-config-forwards        Ignore ForwardAgent/LocalForward/RemoteForward in ~/.ssh/config
+      --pipe                          Run COMMAND with no terminal (stdin/stdout)
+      --connect <IP:PORT[,...]>       Connect directly to a running server (key in $ROSH_KEY) [env: ROSH_CONNECT]
+      --bootstrap                     Start the server over ssh and print ROSH_KEY/ROSH_CONNECT
+  -h, --help                          Print help
+  -V, --version                       Print version
+
+Examples:
+  rosh user@host
+  rosh --ssh 'ssh -p 2222' host -- tmux attach
+  ROSH_KEY=... rosh --connect 203.0.113.5:60001
+  (export $(rosh --bootstrap host); rosh host)    # start the server first, then connect
+
+A session key is for one run of the client: to connect again (the client
+was killed, the machine rebooted) use --attach, which gets a new one.";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Parsed {
+    Run(Box<Cli>),
+    Print(&'static str),
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct Cli {
-    /// [user@]host to connect to (anything ssh accepts, including aliases).
     host: Option<String>,
-    /// Command to run instead of the login shell.
-    #[arg(last = true)]
     command: Vec<String>,
-    /// ssh command to use, with options (shell-style quoting).
-    #[arg(long, default_value = "ssh", env = "ROSH_SSH")]
     ssh: String,
-    /// Path of rosh-server on the remote host.
-    #[arg(long, default_value = "rosh-server", env = "ROSH_SERVER")]
     server: String,
-    /// Server UDP port or range LOW:HIGH.
-    #[arg(short = 'p', long)]
     port: Option<String>,
-    /// Local echo prediction.
-    #[arg(long, value_enum, default_value_t, env = "ROSH_PREDICTION_DISPLAY")]
     predict: DisplayPreference,
-    /// Predict overwrite instead of insert.
-    #[arg(long, env = "ROSH_PREDICTION_OVERWRITE")]
     predict_overwrite: bool,
-    /// How to find the server's UDP address.
-    #[arg(long, value_enum, default_value_t)]
     remote_ip: RemoteIp,
-    /// Connect to this IP instead of resolving the host.
-    #[arg(long)]
     addr: Option<IpAddr>,
-    /// Address family when resolving.
-    #[arg(long, value_enum)]
     family: Option<Family>,
-    /// Escape key: a character, ^X notation, or "none" (default ^^).
-    #[arg(long, env = "ROSH_ESCAPE_KEY")]
     escape_key: Option<String>,
-    /// Maximum UDP datagram size in bytes (for VPNs with small MTUs).
-    #[arg(long, env = "ROSH_DATAGRAM_SIZE")]
     datagram_size: Option<usize>,
-    /// Use the alternate screen like mosh instead of feeding remote output
-    /// into the local terminal's scrollback.
-    #[arg(long, env = "ROSH_NO_SCROLLBACK")]
     no_scrollback: bool,
-    /// Forward a local port: [bind_address:]port:host:hostport (connections
-    /// to the local port are made to host:hostport from the server).
-    #[arg(short = 'L', value_name = "SPEC", value_parser = Forward::parse)]
     local_forward: Vec<Forward>,
-    /// Forward a remote port: [bind_address:]port:host:hostport (the server
-    /// listens; connections are made to host:hostport from here).
-    #[arg(short = 'R', value_name = "SPEC", value_parser = Forward::parse)]
     remote_forward: Vec<Forward>,
-    /// Forward the ssh agent ($SSH_AUTH_SOCK) to the session.
-    #[arg(short = 'A', long = "forward-agent")]
     agent: bool,
-    /// Take over a running session on the host (after the original client
-    /// went away) instead of starting a new one.
-    #[arg(long)]
     attach: bool,
-    /// Like --attach, choosing the session by server pid
-    /// (`rosh-server list` on the host shows them).
-    #[arg(long, value_name = "PID")]
     attach_pid: Option<u32>,
-    /// A key (character or ^X) that is sent as usual but also quits when the
-    /// server has not acknowledged it in time, as on a dead link: set it to
-    /// the remote program's detach key.
-    #[arg(long, env = "ROSH_QUIT_KEY")]
     quit_key: Option<String>,
-    /// Milliseconds to wait for the quit key's acknowledgment.
-    #[arg(long, env = "ROSH_QUIT_KEY_TIMEOUT", default_value_t = 1000)]
     quit_key_timeout: u64,
-    /// Heartbeat interval in seconds after a minute without typing (saves
-    /// battery and radio wakeups; 3 disables the back-off).
-    #[arg(
-        long,
-        value_name = "SECS",
-        default_value_t = 10,
-        env = "ROSH_IDLE_KEEPALIVE"
-    )]
     idle_keepalive: u64,
-    /// Ignore ForwardAgent/LocalForward/RemoteForward in ~/.ssh/config.
-    #[arg(long)]
     no_ssh_config_forwards: bool,
-    /// Run COMMAND with no terminal, its stdin/stdout connected to ours
-    /// (like `ssh host -- command`), surviving sleep and roaming.
-    #[arg(long, requires = "command")]
     pipe: bool,
-    /// Connect directly to a running server (key in $ROSH_KEY), trying the
-    /// addresses in order. A host and the options that start the server are
-    /// then ignored: a command run with --bootstrap connects when run again
-    /// with its output in the environment.
-    #[arg(
-        long,
-        value_name = "IP:PORT[,IP:PORT...]",
-        env = "ROSH_CONNECT",
-        value_parser = parse_addrs
-    )]
-    connect: Option<Addrs>,
-    /// Only start the server (or with --attach/--attach-pid, take one over)
-    /// over ssh: print ROSH_KEY=... and ROSH_CONNECT=... and exit without
-    /// touching the terminal. Running the same command with both set in the
-    /// environment connects to it. (Forwarding from ~/.ssh/config is not
-    /// carried over: give -L/-R/-A to the second run.)
-    #[arg(long, conflicts_with = "pipe")]
+    connect: Option<Vec<SocketAddr>>,
     bootstrap: bool,
 }
 
-/// Server addresses for --connect, in order.
-#[derive(Debug, Clone)]
-struct Addrs(Vec<SocketAddr>);
-
-fn parse_addrs(s: &str) -> Result<Addrs, String> {
+fn parse_addrs(s: &str) -> Result<Vec<SocketAddr>, String> {
     let addrs = s
         .split(',')
         .map(|a| {
@@ -136,11 +101,246 @@ fn parse_addrs(s: &str) -> Result<Addrs, String> {
     if addrs.is_empty() {
         return Err("no address".into());
     }
-    Ok(Addrs(addrs))
+    Ok(addrs)
+}
+
+fn parse_bool_env(name: &str, v: &str) -> Result<bool, String> {
+    match v.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!("bad boolean in {name}: {v}")),
+    }
+}
+
+fn next_val<'a>(
+    inline: Option<&'a str>,
+    args: &'a [String],
+    i: &mut usize,
+    flag: &str,
+) -> Result<&'a str, String> {
+    if let Some(v) = inline {
+        return Ok(v);
+    }
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn parse_args<F>(args: &[String], mut env: F) -> Result<Parsed, String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let non_empty = |k: &str, env: &mut F| env(k).filter(|v| !v.is_empty());
+
+    let mut cli = Cli {
+        host: None,
+        command: Vec::new(),
+        ssh: non_empty("ROSH_SSH", &mut env).unwrap_or_else(|| "ssh".into()),
+        server: non_empty("ROSH_SERVER", &mut env).unwrap_or_else(|| "rosh-server".into()),
+        port: None,
+        predict: match non_empty("ROSH_PREDICTION_DISPLAY", &mut env) {
+            Some(v) => v
+                .parse()
+                .map_err(|e| format!("ROSH_PREDICTION_DISPLAY: {e}"))?,
+            None => DisplayPreference::default(),
+        },
+        predict_overwrite: match non_empty("ROSH_PREDICTION_OVERWRITE", &mut env) {
+            Some(v) => parse_bool_env("ROSH_PREDICTION_OVERWRITE", &v)?,
+            None => false,
+        },
+        remote_ip: RemoteIp::default(),
+        addr: None,
+        family: None,
+        escape_key: non_empty("ROSH_ESCAPE_KEY", &mut env),
+        datagram_size: match non_empty("ROSH_DATAGRAM_SIZE", &mut env) {
+            Some(v) => Some(
+                v.parse()
+                    .map_err(|_| format!("bad ROSH_DATAGRAM_SIZE: {v}"))?,
+            ),
+            None => None,
+        },
+        no_scrollback: match non_empty("ROSH_NO_SCROLLBACK", &mut env) {
+            Some(v) => parse_bool_env("ROSH_NO_SCROLLBACK", &v)?,
+            None => false,
+        },
+        local_forward: Vec::new(),
+        remote_forward: Vec::new(),
+        agent: false,
+        attach: false,
+        attach_pid: None,
+        quit_key: non_empty("ROSH_QUIT_KEY", &mut env),
+        quit_key_timeout: match non_empty("ROSH_QUIT_KEY_TIMEOUT", &mut env) {
+            Some(v) => v
+                .parse()
+                .map_err(|_| format!("bad ROSH_QUIT_KEY_TIMEOUT: {v}"))?,
+            None => 1000,
+        },
+        idle_keepalive: match non_empty("ROSH_IDLE_KEEPALIVE", &mut env) {
+            Some(v) => v
+                .parse()
+                .map_err(|_| format!("bad ROSH_IDLE_KEEPALIVE: {v}"))?,
+            None => 10,
+        },
+        no_ssh_config_forwards: false,
+        pipe: false,
+        connect: match non_empty("ROSH_CONNECT", &mut env) {
+            Some(v) => Some(parse_addrs(&v).map_err(|e| format!("ROSH_CONNECT: {e}"))?),
+            None => None,
+        },
+        bootstrap: false,
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        let s = args[i].as_str();
+        if s == "--" {
+            cli.command = args[i + 1..].to_vec();
+            break;
+        }
+        let (flag, inline) = match s.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (s, None),
+        };
+        match flag {
+            "-h" | "--help" if inline.is_none() => return Ok(Parsed::Print(HELP)),
+            "-V" | "--version" if inline.is_none() => return Ok(Parsed::Print(VERSION)),
+            "--ssh" => cli.ssh = next_val(inline, args, &mut i, flag)?.to_string(),
+            "--server" => cli.server = next_val(inline, args, &mut i, flag)?.to_string(),
+            "-p" | "--port" => cli.port = Some(next_val(inline, args, &mut i, flag)?.to_string()),
+            "--predict" => {
+                let v = next_val(inline, args, &mut i, flag)?;
+                cli.predict = v.parse().map_err(|e| format!("--predict: {e}"))?;
+            }
+            "--predict-overwrite" if inline.is_none() => cli.predict_overwrite = true,
+            "--remote-ip" => {
+                let v = next_val(inline, args, &mut i, flag)?;
+                cli.remote_ip = v.parse().map_err(|e| format!("--remote-ip: {e}"))?;
+            }
+            "--addr" => {
+                let v = next_val(inline, args, &mut i, flag)?;
+                cli.addr = Some(v.parse().map_err(|_| format!("bad --addr: {v}"))?);
+            }
+            "--family" => {
+                let v = next_val(inline, args, &mut i, flag)?;
+                cli.family = Some(v.parse().map_err(|e| format!("--family: {e}"))?);
+            }
+            "--escape-key" => {
+                cli.escape_key = Some(next_val(inline, args, &mut i, flag)?.to_string());
+            }
+            "--datagram-size" => {
+                let v = next_val(inline, args, &mut i, flag)?;
+                cli.datagram_size =
+                    Some(v.parse().map_err(|_| format!("bad --datagram-size: {v}"))?);
+            }
+            "--no-scrollback" if inline.is_none() => cli.no_scrollback = true,
+            "-L" => {
+                let v = next_val(inline, args, &mut i, flag)?;
+                cli.local_forward
+                    .push(Forward::parse(v).map_err(|e| format!("-L {v}: {e}"))?);
+            }
+            "-R" => {
+                let v = next_val(inline, args, &mut i, flag)?;
+                cli.remote_forward
+                    .push(Forward::parse(v).map_err(|e| format!("-R {v}: {e}"))?);
+            }
+            "-A" | "--forward-agent" if inline.is_none() => cli.agent = true,
+            "--attach" if inline.is_none() => cli.attach = true,
+            "--attach-pid" => {
+                let v = next_val(inline, args, &mut i, flag)?;
+                cli.attach_pid = Some(v.parse().map_err(|_| format!("bad --attach-pid: {v}"))?);
+            }
+            "--quit-key" => {
+                cli.quit_key = Some(next_val(inline, args, &mut i, flag)?.to_string());
+            }
+            "--quit-key-timeout" => {
+                let v = next_val(inline, args, &mut i, flag)?;
+                cli.quit_key_timeout = v
+                    .parse()
+                    .map_err(|_| format!("bad --quit-key-timeout: {v}"))?;
+            }
+            "--idle-keepalive" => {
+                let v = next_val(inline, args, &mut i, flag)?;
+                cli.idle_keepalive = v
+                    .parse()
+                    .map_err(|_| format!("bad --idle-keepalive: {v}"))?;
+            }
+            "--no-ssh-config-forwards" if inline.is_none() => cli.no_ssh_config_forwards = true,
+            "--pipe" if inline.is_none() => cli.pipe = true,
+            "--connect" => {
+                let v = next_val(inline, args, &mut i, flag)?;
+                cli.connect = Some(parse_addrs(v).map_err(|e| format!("--connect: {e}"))?);
+            }
+            "--bootstrap" if inline.is_none() => cli.bootstrap = true,
+            _ if inline.is_none() && s.len() > 2 && s.starts_with("-p") => {
+                cli.port = Some(s[2..].to_string());
+            }
+            _ if inline.is_none() && s.len() > 2 && s.starts_with("-L") => {
+                let v = &s[2..];
+                cli.local_forward
+                    .push(Forward::parse(v).map_err(|e| format!("-L {v}: {e}"))?);
+            }
+            _ if inline.is_none() && s.len() > 2 && s.starts_with("-R") => {
+                let v = &s[2..];
+                cli.remote_forward
+                    .push(Forward::parse(v).map_err(|e| format!("-R {v}: {e}"))?);
+            }
+            _ if s.starts_with('-') => return Err(format!("unknown option: {s}")),
+            _ if cli.host.is_none() => cli.host = Some(s.to_string()),
+            _ => {
+                return Err(format!(
+                    "unexpected argument: {s} (use `--` before a remote command)"
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    if cli.pipe && cli.bootstrap {
+        return Err("--pipe cannot be used with --bootstrap".into());
+    }
+    if cli.pipe && cli.command.is_empty() {
+        return Err("--pipe requires a command after `--`".into());
+    }
+    Ok(Parsed::Run(Box::new(cli)))
+}
+
+fn invoked_as_server() -> bool {
+    std::env::args_os()
+        .next()
+        .is_some_and(|arg0| Path::new(&arg0).file_name() == Some(OsStr::new("rosh-server")))
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    if invoked_as_server() {
+        return rosh::server::cli::main();
+    }
+    let raw: Vec<String> = match std::env::args_os()
+        .skip(1)
+        .map(|a| {
+            a.into_string()
+                .map_err(|o| format!("non-UTF-8 argument: {}", o.to_string_lossy()))
+        })
+        .collect()
+    {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("rosh: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let cli = match parse_args(&raw, |k| std::env::var(k).ok()) {
+        Ok(Parsed::Print(text)) => {
+            println!("{text}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(Parsed::Run(cli)) => *cli,
+        Err(e) => {
+            eprintln!("rosh: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
     let escape_key = match cli.escape_key.as_deref().map(parse_escape_key) {
         None => Some(0x1e),
         Some(Some(k)) => k,
@@ -175,7 +375,7 @@ fn main() -> ExitCode {
         quit_key_timeout: cli.quit_key_timeout.max(1),
     };
 
-    let (key, addrs) = if let Some(Addrs(addrs)) = cli.connect.filter(|_| !cli.bootstrap) {
+    let (key, addrs) = if let Some(addrs) = cli.connect.filter(|_| !cli.bootstrap) {
         let Some(key) = std::env::var("ROSH_KEY")
             .ok()
             .and_then(|k| Key::from_base64(&k).ok())
@@ -233,7 +433,7 @@ fn main() -> ExitCode {
                 (c.key, c.addrs)
             }
             Err(e) => {
-                eprintln!("rosh: {e:#}");
+                eprintln!("rosh: {e}");
                 if e.downcast_ref::<bootstrap::ServerMissing>().is_some() {
                     return ExitCode::from(bootstrap::ServerMissing::EXIT_CODE);
                 }
@@ -246,7 +446,7 @@ fn main() -> ExitCode {
         return match rosh::client::pipe::run(&key, addrs, cli.command, &opts) {
             Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(255)),
             Err(e) => {
-                eprintln!("rosh: {e:#}");
+                eprintln!("rosh: {e}");
                 ExitCode::from(255)
             }
         };
@@ -256,8 +456,70 @@ fn main() -> ExitCode {
         Ok(Exit::Unclean) => ExitCode::FAILURE,
         Ok(Exit::Unanswered) => ExitCode::from(255),
         Err(e) => {
-            eprintln!("rosh: {e:#}");
+            eprintln!("rosh: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|&x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_common_client_flags_and_env() {
+        let env = |k: &str| match k {
+            "ROSH_SSH" => Some("ssh -p 2222".to_string()),
+            "ROSH_PREDICTION_DISPLAY" => Some("always".to_string()),
+            "ROSH_NO_SCROLLBACK" => Some("1".to_string()),
+            _ => None,
+        };
+        let Parsed::Run(cli) = parse_args(
+            &s(&[
+                "-A",
+                "-L",
+                "8080:localhost:80",
+                "-R9000:localhost:9000",
+                "--port=60001:60010",
+                "--remote-ip",
+                "remote",
+                "--family=inet6",
+                "--attach-pid",
+                "42",
+                "user@host",
+                "--",
+                "tmux",
+                "attach",
+            ]),
+            env,
+        )
+        .expect("parse") else {
+            panic!("expected Run");
+        };
+        assert_eq!(cli.ssh, "ssh -p 2222");
+        assert_eq!(cli.predict, DisplayPreference::Always);
+        assert!(cli.no_scrollback);
+        assert!(cli.agent);
+        assert_eq!(cli.local_forward.len(), 1);
+        assert_eq!(cli.remote_forward.len(), 1);
+        assert_eq!(cli.port.as_deref(), Some("60001:60010"));
+        assert_eq!(cli.remote_ip, RemoteIp::Remote);
+        assert_eq!(cli.family, Some(Family::Inet6));
+        assert_eq!(cli.attach_pid, Some(42));
+        assert_eq!(cli.host.as_deref(), Some("user@host"));
+        assert_eq!(cli.command, s(&["tmux", "attach"]));
+    }
+
+    #[test]
+    fn enforces_pipe_and_bootstrap_rules() {
+        assert!(parse_args(&s(&["--pipe", "host"]), |_| None).is_err());
+        assert!(parse_args(&s(&["--pipe", "--bootstrap", "host", "--", "id"]), |_| None).is_err());
+        assert!(parse_args(&s(&["--pipe", "host", "--", "id"]), |_| None).is_ok());
+        assert!(parse_args(&s(&["--unknown"]), |_| None).is_err());
+        assert!(parse_args(&s(&["a", "b"]), |_| None).is_err());
     }
 }

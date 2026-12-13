@@ -18,17 +18,28 @@ use std::io::{BufRead, BufReader};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result, anyhow, bail};
-
 use crate::crypto::Key;
+use crate::err::{Context, Error, Result};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RemoteIp {
     /// Resolve the host the way ssh does (`ssh -G`).
     #[default]
     Ssh,
     /// Use the server address the ssh connection arrived on.
     Remote,
+}
+
+impl std::str::FromStr for RemoteIp {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "ssh" => Ok(Self::Ssh),
+            "remote" => Ok(Self::Remote),
+            _ => Err("expected ssh or remote"),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -54,10 +65,22 @@ pub struct BootstrapOptions {
     pub no_pty: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
     Inet,
     Inet6,
+}
+
+impl std::str::FromStr for Family {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "inet" => Ok(Self::Inet),
+            "inet6" => Ok(Self::Inet6),
+            _ => Err("expected inet or inet6"),
+        }
+    }
 }
 
 pub struct Connect {
@@ -319,11 +342,22 @@ fn resolve_all(host: &str, port: u16, family: Option<Family>) -> Vec<SocketAddr>
 /// shell answered "command not found" (status 127). Callers can fall back
 /// to something else for this host; `rosh` exits with
 /// [`ServerMissing::EXIT_CODE`].
-#[derive(Debug, thiserror::Error)]
-#[error("rosh-server is not installed on {host} (or not on its PATH; see --server)")]
+#[derive(Debug)]
 pub struct ServerMissing {
     pub host: String,
 }
+
+impl std::fmt::Display for ServerMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "rosh-server is not installed on {} (or not on its PATH; see --server)",
+            self.host
+        )
+    }
+}
+
+impl std::error::Error for ServerMissing {}
 
 impl ServerMissing {
     /// `rosh`'s exit status for this (the shell's "command not found").
@@ -338,12 +372,12 @@ impl ServerMissing {
 /// determined.
 pub fn start(o: &BootstrapOptions) -> Result<Connect> {
     if option_like(&o.host) {
-        bail!("not a host name: {}", o.host);
+        return Err(Error::msg(format!("not a host name: {}", o.host)));
     }
     let (prog, args) = o
         .ssh
         .split_first()
-        .ok_or_else(|| anyhow!("empty ssh command"))?;
+        .ok_or_else(|| Error::msg("empty ssh command"))?;
     let mut child = Command::new(prog)
         .args(args)
         .arg("-T")
@@ -375,7 +409,7 @@ pub fn start(o: &BootstrapOptions) -> Result<Connect> {
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| anyhow!("no ssh stdout"))?;
+        .ok_or_else(|| Error::msg("no ssh stdout"))?;
     let mut found = None;
     for line in BufReader::new(stdout).lines() {
         let Ok(line) = line else { break };
@@ -399,9 +433,9 @@ pub fn start(o: &BootstrapOptions) -> Result<Connect> {
             }
             .into());
         }
-        bail!(
-            "did not find rosh-server startup message (is rosh-server installed on the remote host?)"
-        );
+        return Err(Error::msg(
+            "did not find rosh-server startup message (is rosh-server installed on the remote host?)",
+        ));
     };
     // Do not wait for ssh: reap it in the background.
     std::thread::spawn(move || {
@@ -438,7 +472,9 @@ pub fn start(o: &BootstrapOptions) -> Result<Connect> {
         }
     }
     if addrs.is_empty() {
-        bail!("cannot determine the server's address; use --addr");
+        return Err(Error::msg(
+            "cannot determine the server's address; use --addr",
+        ));
     }
     Ok(Connect {
         addrs,

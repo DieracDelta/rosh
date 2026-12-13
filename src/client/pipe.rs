@@ -6,7 +6,7 @@
 use std::net::SocketAddr;
 use std::os::fd::AsFd;
 
-use anyhow::Result;
+use crate::err::{Error, Result};
 
 use super::{ClientOptions, Sockets};
 use crate::channel::{Mux, Side};
@@ -43,7 +43,7 @@ pub fn run(
     let now = sys::now_ms();
     let server = *servers
         .first()
-        .ok_or_else(|| anyhow::anyhow!("no server address"))?;
+        .ok_or_else(|| Error::msg("no server address"))?;
     let mut conn = Connection::new_client(key, server);
     if let Some(sz) = opts.datagram_size {
         conn.set_datagram_size(sz);

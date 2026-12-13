@@ -4,6 +4,7 @@
 pub mod channel;
 pub mod client;
 pub mod crypto;
+pub mod err;
 pub mod network;
 pub mod server;
 pub mod sys;

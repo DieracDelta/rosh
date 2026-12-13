@@ -15,7 +15,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
-use thiserror::Error;
 
 pub const KEY_LEN: usize = 32;
 pub const TAG_LEN: usize = 16;
@@ -30,17 +29,26 @@ pub const OVERHEAD: usize = HEADER_LEN + TAG_LEN;
 
 const DIRECTION_BIT: u64 = 1 << 63;
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum CryptoError {
-    #[error("malformed key: expected {KEY_LEN} bytes of base64")]
     BadKey,
-    #[error("datagram too short")]
     Short,
-    #[error("authentication failed")]
     Auth,
-    #[error("random number generator unavailable: {0}")]
     Rng(String),
 }
+
+impl std::fmt::Display for CryptoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadKey => write!(f, "malformed key: expected {KEY_LEN} bytes of base64"),
+            Self::Short => f.write_str("datagram too short"),
+            Self::Auth => f.write_str("authentication failed"),
+            Self::Rng(s) => write!(f, "random number generator unavailable: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for CryptoError {}
 
 /// Which way a datagram travels. Encoded in the top bit of the nonce so a
 /// packet can never be reflected back at its sender.

@@ -1,5 +1,6 @@
 //! `rosh-server`: owns the pty and the authoritative terminal state.
 
+pub mod cli;
 pub mod control;
 pub mod pty;
 
@@ -10,7 +11,7 @@ use std::net::{IpAddr, UdpSocket};
 use std::os::fd::AsFd;
 use std::process::{Command, ExitCode, Stdio};
 
-use anyhow::{Context, Result};
+use crate::err::{Context, Result};
 
 use crate::channel::{Mux, Side};
 use crate::crypto::Key;
@@ -101,7 +102,9 @@ pub fn run_new(args: &[OsString]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    use std::os::unix::process::CommandExt;
     let mut child = match Command::new(exe)
+        .arg0("rosh-server")
         .arg("new")
         .arg("--daemon-child")
         .args(args)

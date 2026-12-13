@@ -47,14 +47,36 @@ pub const fn timestamp_diff(new: u16, old: u16) -> u16 {
     new.wrapping_sub(old)
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum RecvError {
-    #[error(transparent)]
-    Crypto(#[from] crate::crypto::CryptoError),
-    #[error("packet direction mismatch (reflected packet?)")]
+    Crypto(crate::crypto::CryptoError),
     WrongDirection,
-    #[error("malformed packet")]
     Malformed,
+}
+
+impl std::fmt::Display for RecvError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Crypto(e) => std::fmt::Display::fmt(e, f),
+            Self::WrongDirection => f.write_str("packet direction mismatch (reflected packet?)"),
+            Self::Malformed => f.write_str("malformed packet"),
+        }
+    }
+}
+
+impl std::error::Error for RecvError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Crypto(e) => Some(e),
+            Self::WrongDirection | Self::Malformed => None,
+        }
+    }
+}
+
+impl From<crate::crypto::CryptoError> for RecvError {
+    fn from(e: crate::crypto::CryptoError) -> Self {
+        Self::Crypto(e)
+    }
 }
 
 /// Outcome of a successfully authenticated datagram.

@@ -9,7 +9,7 @@ use std::io::{self, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::AsFd;
 
-use anyhow::{Context, Result};
+use crate::err::{Context, Error, Result};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr};
 
 use crate::channel::{Forward, Mux, Side};
@@ -388,7 +388,7 @@ struct Client {
 pub fn run(key: &Key, servers: Vec<SocketAddr>, opts: ClientOptions) -> Result<Exit> {
     let server = *servers
         .first()
-        .ok_or_else(|| anyhow::anyhow!("no server address"))?;
+        .ok_or_else(|| Error::msg("no server address"))?;
     use signal_hook::consts::{SIGCONT, SIGHUP, SIGINT, SIGTERM, SIGWINCH};
     let signals = sys::Signals::new(&[SIGWINCH, SIGTERM, SIGINT, SIGHUP, SIGCONT])?;
     let raw = RawMode::enter().context("stdin must be a terminal")?;

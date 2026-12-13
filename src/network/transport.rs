@@ -1321,12 +1321,40 @@ pub struct RecvOutcome {
     pub roamed: bool,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum TransportError {
-    #[error(transparent)]
-    Recv(#[from] RecvError),
-    #[error("malformed packet: {0}")]
-    Wire(#[from] WireError),
+    Recv(RecvError),
+    Wire(WireError),
+}
+
+impl std::fmt::Display for TransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Recv(e) => std::fmt::Display::fmt(e, f),
+            Self::Wire(e) => write!(f, "malformed packet: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for TransportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Recv(e) => Some(e),
+            Self::Wire(e) => Some(e),
+        }
+    }
+}
+
+impl From<RecvError> for TransportError {
+    fn from(e: RecvError) -> Self {
+        Self::Recv(e)
+    }
+}
+
+impl From<WireError> for TransportError {
+    fn from(e: WireError) -> Self {
+        Self::Wire(e)
+    }
 }
 
 /// One end of an SSP session.

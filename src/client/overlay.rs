@@ -20,13 +20,27 @@ const GLITCH_REPAIR_COUNT: u32 = 10;
 const GLITCH_REPAIR_MININTERVAL: u64 = 150;
 const GLITCH_FLAG_THRESHOLD: u64 = 5000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DisplayPreference {
     Always,
     Never,
     #[default]
     Adaptive,
     Experimental,
+}
+
+impl std::str::FromStr for DisplayPreference {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "always" => Ok(Self::Always),
+            "never" => Ok(Self::Never),
+            "adaptive" => Ok(Self::Adaptive),
+            "experimental" => Ok(Self::Experimental),
+            _ => Err("expected always, never, adaptive, or experimental"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

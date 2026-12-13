@@ -2,33 +2,80 @@
 # ./package.nix { }`, which is what the flake's overlay does.
 {
   lib,
+  stdenv,
+  runCommand,
   rustPlatform,
   optimizeSize ? false,
+  serverOnly ? false,
 }:
-rustPlatform.buildRustPackage {
-  pname = "rosh";
-  version = "0.1.0";
-  src = lib.fileset.toSource {
-    root = ./.;
-    fileset = lib.fileset.unions [
-      ./Cargo.lock
-      ./Cargo.toml
-      ./src
-      ./tests
-    ];
+let
+  appVendor = rustPlatform.importCargoLock {
+    lockFile = ./Cargo.lock;
   };
-
-  cargoLock.lockFile = ./Cargo.lock;
-  buildType = if optimizeSize then "tiny" else "release";
-  RUSTFLAGS = lib.optionalString optimizeSize "-C force-unwind-tables=no";
-  stripAllList = lib.optionals optimizeSize [ "bin" ];
-  # `panic = "abort"` in the `tiny` profile is incompatible with `cargo test`'s
-  # unwind-based test harness; tests run under the default package build.
-  doCheck = !optimizeSize;
-
-  meta = {
-    description = "Mobile shell with roaming and local echo prediction (mosh rewrite in Rust)";
-    license = lib.licenses.gpl3Plus;
-    mainProgram = "rosh";
+  stdVendor = rustPlatform.importCargoLock {
+    lockFile = "${rustPlatform.rustLibSrc}/Cargo.lock";
   };
-}
+  vendorWithStd = runCommand "cargo-vendor-dir" { } ''
+    mkdir -p "$out"
+    for p in ${appVendor}/*; do
+      ln -s "$p" "$out/$(basename "$p")"
+    done
+    for p in ${stdVendor}/*; do
+      base="$(basename "$p")"
+      [ -e "$out/$base" ] || ln -s "$p" "$out/$base"
+    done
+    cp -r ${appVendor}/.cargo "$out/.cargo"
+  '';
+in
+rustPlatform.buildRustPackage (
+  {
+    pname = if serverOnly then "rosh-server" else "rosh";
+    version = "0.1.0";
+    src = lib.fileset.toSource {
+      root = ./.;
+      fileset = lib.fileset.unions [
+        ./Cargo.lock
+        ./Cargo.toml
+        ./src
+        ./tests
+      ];
+    };
+
+    meta = {
+      description = "Mobile shell with roaming and local echo prediction (mosh rewrite in Rust)";
+      license = lib.licenses.gpl3Plus;
+      mainProgram = if serverOnly then "rosh-server" else "rosh";
+    };
+  }
+  // (
+    if optimizeSize then
+      {
+        cargoDeps = vendorWithStd;
+        buildType = "tiny";
+        RUSTC_BOOTSTRAP = 1;
+        __CARGO_TESTS_ONLY_SRC_ROOT = rustPlatform.rustLibSrc;
+        cargoBuildFlags = [
+          "-Z"
+          "build-std=std,panic_abort"
+          "-Z"
+          "build-std-features=optimize_for_size"
+          "--bin"
+          (if serverOnly then "rosh-server" else "rosh")
+        ];
+        RUSTFLAGS =
+          "-Zunstable-options -Cpanic=immediate-abort -C force-unwind-tables=no"
+          + lib.optionalString stdenv.hostPlatform.isStatic " -C relocation-model=static";
+        stripAllList = [ "bin" ];
+        # `panic = "immediate-abort"` drops unwind/backtrace machinery, which is
+        # incompatible with `cargo test`; tests run under the default build.
+        doCheck = false;
+        postInstall = lib.optionalString (!serverOnly) ''
+          ln -s rosh "$out/bin/rosh-server"
+        '';
+      }
+    else
+      {
+        cargoLock.lockFile = ./Cargo.lock;
+      }
+  )
+)
