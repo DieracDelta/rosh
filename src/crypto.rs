@@ -11,8 +11,6 @@
 //! sequence numbers are never reused. Sequence numbers are 63 bits and
 //! strictly increasing, which is far more than any session will use.
 
-use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
 
@@ -99,18 +97,99 @@ impl Key {
     /// Returns [`CryptoError::BadKey`] if the string is not 32 bytes of base64.
     pub fn from_base64(s: &str) -> Result<Self, CryptoError> {
         let s = s.trim();
-        let bytes = STANDARD_NO_PAD
-            .decode(s)
-            .or_else(|_| STANDARD.decode(s))
-            .map_err(|_| CryptoError::BadKey)?;
+        let bytes = base64_decode(s).ok_or(CryptoError::BadKey)?;
         let arr: [u8; KEY_LEN] = bytes.try_into().map_err(|_| CryptoError::BadKey)?;
         Ok(Self(arr))
     }
 
     #[must_use]
     pub fn to_base64(&self) -> String {
-        STANDARD_NO_PAD.encode(self.0)
+        base64_encode(&self.0)
     }
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(char::from(B64[((n >> 18) & 0x3f) as usize]));
+        out.push(char::from(B64[((n >> 12) & 0x3f) as usize]));
+        if chunk.len() > 1 {
+            out.push(char::from(B64[((n >> 6) & 0x3f) as usize]));
+        }
+        if chunk.len() > 2 {
+            out.push(char::from(B64[(n & 0x3f) as usize]));
+        }
+    }
+    out
+}
+
+fn b64_val(b: u8) -> Option<u32> {
+    match b {
+        b'A'..=b'Z' => Some(u32::from(b - b'A')),
+        b'a'..=b'z' => Some(u32::from(b - b'a') + 26),
+        b'0'..=b'9' => Some(u32::from(b - b'0') + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let raw = s.as_bytes();
+    let trimmed = if let Some(t) = raw.strip_suffix(b"==") {
+        if !raw.len().is_multiple_of(4) {
+            return None;
+        }
+        t
+    } else if let Some(t) = raw.strip_suffix(b"=") {
+        if !raw.len().is_multiple_of(4) {
+            return None;
+        }
+        t
+    } else {
+        raw
+    };
+    if trimmed.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((trimmed.len() * 3) / 4);
+    for chunk in trimmed.chunks(4) {
+        let v0 = b64_val(chunk[0])?;
+        let v1 = b64_val(chunk[1])?;
+        match chunk.len() {
+            2 => {
+                if v1 & 0x0f != 0 {
+                    return None;
+                }
+                out.push(((v0 << 2) | (v1 >> 4)) as u8);
+            }
+            3 => {
+                let v2 = b64_val(chunk[2])?;
+                if v2 & 0x03 != 0 {
+                    return None;
+                }
+                let n = (v0 << 12) | (v1 << 6) | v2;
+                out.push((n >> 10) as u8);
+                out.push((n >> 2) as u8);
+            }
+            4 => {
+                let v2 = b64_val(chunk[2])?;
+                let v3 = b64_val(chunk[3])?;
+                let n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+                out.push((n >> 16) as u8);
+                out.push((n >> 8) as u8);
+                out.push(n as u8);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 /// A keyed AEAD context for one direction pair.
@@ -259,5 +338,20 @@ mod tests {
         assert_eq!(s.open(&d, (1 << 31) - 10).expect("open").seq, big);
         let d = s.seal(Direction::ToServer, (1 << 31) - 2, b"z");
         assert_eq!(s.open(&d, big).expect("open").seq, (1 << 31) - 2);
+    }
+
+    #[test]
+    fn base64_padded_and_invalid() {
+        let key = Key::from_bytes([0xab; KEY_LEN]);
+        let unpadded = key.to_base64();
+        assert_eq!(unpadded.len(), 43);
+        assert_eq!(Key::from_base64(&unpadded).expect("unpadded"), key);
+        assert_eq!(
+            Key::from_base64(&format!("  {unpadded}= \n")).expect("padded"),
+            key
+        );
+        assert!(Key::from_base64("not-a-key").is_err());
+        assert!(Key::from_base64(&format!("{unpadded}==")).is_err());
+        assert!(Key::from_base64(&unpadded[..42]).is_err());
     }
 }

@@ -303,7 +303,7 @@ impl Complete {
         }
         let (mut first, texts) = self.history_since(existing.history_end);
         let screen: Vec<String> = existing.fb.rows().iter().map(|r| render_line(r)).collect();
-        let mut anywhere: Option<std::collections::HashMap<&str, usize>> = None;
+        let mut anywhere: Option<std::collections::BTreeMap<&str, usize>> = None;
         // Rows leave the screen top to bottom: look below the last match
         // first.
         let mut next = 0;
@@ -315,7 +315,7 @@ impl Complete {
                 } else {
                     anywhere
                         .get_or_insert_with(|| {
-                            let mut map = std::collections::HashMap::new();
+                            let mut map = std::collections::BTreeMap::new();
                             for (i, row) in screen.iter().enumerate() {
                                 map.entry(row.as_str()).or_insert(i);
                             }

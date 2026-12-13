@@ -9,7 +9,7 @@
 //! by the peer's socket, which bounds memory on both ends and propagates
 //! backpressure end to end.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsFd, BorrowedFd};
@@ -422,11 +422,11 @@ pub struct Mux {
     /// Server: number of exec channels whose command exited.
     pub execs_exited: usize,
     /// Client: exit codes of exec channels.
-    exit_codes: HashMap<u64, u32>,
+    exit_codes: BTreeMap<u64, u32>,
     /// Client: thread copying exec output to stdout.
     stdout_thread: Option<std::thread::JoinHandle<()>>,
     /// Client: listen id -> local target for `-R`.
-    remote_targets: HashMap<u64, String>,
+    remote_targets: BTreeMap<u64, String>,
     /// Client: our ssh agent socket.
     agent_path: Option<PathBuf>,
     /// Server: the agent socket we created (and its directory).
@@ -455,9 +455,9 @@ impl Mux {
             done_rx,
             execs_started: 0,
             execs_exited: 0,
-            exit_codes: HashMap::new(),
+            exit_codes: BTreeMap::new(),
             stdout_thread: None,
-            remote_targets: HashMap::new(),
+            remote_targets: BTreeMap::new(),
             agent_path: None,
             agent_socket: None,
             warnings: Vec::new(),

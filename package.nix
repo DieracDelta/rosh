@@ -72,6 +72,10 @@ rustPlatform.buildRustPackage (
         postInstall = lib.optionalString (!serverOnly) ''
           ln -s rosh "$out/bin/rosh-server"
         '';
+        postFixup = lib.optionalString stdenv.hostPlatform.isElf ''
+          "$OBJCOPY" --remove-section=.eh_frame --remove-section=.eh_frame_hdr \
+            "$out/bin/${if serverOnly then "rosh-server" else "rosh"}"
+        '';
       }
     else
       {
