@@ -3,28 +3,23 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>rosh — In a rosh? A faster mosh alternative in Rust</title>
-  <meta name="description" content="A fast, roaming remote terminal in Rust with real scrollback and port forwarding.">
+  <title>rosh</title>
+  <meta name="description" content="rosh is a mobile shell in Rust, like mosh, with scrollback, port forwarding, and lower latency.">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%231b1410'/%3E%3Cg transform='rotate(35 32 32)'%3E%3Cpath d='M32 10 C39 18 41 29 39 42 L25 42 C23 29 25 18 32 10Z' fill='%23f5ecdf'/%3E%3Cpath d='M32 10 C36 15 38 20 39 24 L25 24 C26 20 28 15 32 10Z' fill='%23df642b'/%3E%3Ccircle cx='32' cy='31' r='4' fill='%232a1f19' stroke='%23e89c40' stroke-width='2'/%3E%3Cpath d='M25 36 L18 44 L25 43Z M39 36 L46 44 L39 43Z' fill='%23c48f52'/%3E%3Cpath d='M28 43 L32 55 L36 43Z' fill='%23e89c40'/%3E%3C/g%3E%3C/svg%3E">
   <style>
     :root {
-      --bg: #18110d;
-      --bg-deep: #120c09;
-      --surface: #231914;
-      --surface-hi: #2d2019;
-      --border: #3d2c22;
-      --border-glow: rgba(232, 156, 64, 0.30);
-      --text: #f5ecdf;
-      --muted: #c2ae98;
-      --soft: #97816d;
+      --bg: #1a130f;
+      --bg-deep: #130d0a;
+      --surface: #241a15;
+      --border: #3c2b21;
+      --text: #f3eadc;
+      --muted: #bfa992;
+      --soft: #947e6a;
       --accent: #df642b;
       --amber: #e89c40;
       --brass: #c48f52;
-      --cream: #fbf5ec;
-      --mono: ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace;
-      --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-      --radius: 14px;
-      --max: 980px;
+      --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+      --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
     }
 
     * { box-sizing: border-box; }
@@ -35,10 +30,9 @@
       color: var(--text);
       background-color: var(--bg);
       background-image:
-        radial-gradient(860px 500px at 84% -6%, rgba(223, 100, 43, 0.16), transparent 60%),
-        radial-gradient(600px 400px at 10% 14%, rgba(196, 143, 82, 0.09), transparent 62%),
-        radial-gradient(rgba(245, 236, 223, 0.045) 1px, transparent 1px);
-      background-size: auto, auto, 28px 28px;
+        radial-gradient(780px 420px at 82% 0%, rgba(223, 100, 43, 0.14), transparent 62%),
+        radial-gradient(rgba(243, 234, 220, 0.04) 1px, transparent 1px);
+      background-size: auto, 26px 26px;
       line-height: 1.6;
       -webkit-font-smoothing: antialiased;
     }
@@ -46,647 +40,299 @@
     a { color: var(--amber); text-decoration: none; }
     a:hover { text-decoration: underline; }
 
-    /* Header */
+    .wrap {
+      max-width: 740px;
+      margin: 0 auto;
+      padding: 0 1.25rem;
+    }
+
     header {
-      position: sticky;
-      top: 0;
-      z-index: 20;
-      background: rgba(24, 17, 13, 0.88);
-      backdrop-filter: blur(10px);
       border-bottom: 1px solid var(--border);
     }
     .nav {
-      max-width: var(--max);
-      margin: 0 auto;
-      padding: 0.78rem 1.25rem;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 1rem;
+      padding: 0.9rem 0;
     }
     .brand {
       display: inline-flex;
       align-items: center;
-      gap: 0.55rem;
-      font-weight: 750;
-      font-size: 1.12rem;
-      letter-spacing: -0.02em;
-      color: var(--cream);
+      gap: 0.5rem;
+      font-weight: 700;
+      font-size: 1.08rem;
+      color: var(--text);
     }
     .brand:hover { text-decoration: none; }
     .nav-links {
       display: flex;
-      align-items: center;
-      gap: 1.3rem;
+      gap: 1.2rem;
       font-size: 0.92rem;
     }
     .nav-links a { color: var(--muted); }
-    .nav-links a:hover { color: var(--cream); text-decoration: none; }
-
-    main {
-      max-width: var(--max);
-      margin: 0 auto;
-      padding: 0 1.25rem 4rem;
-    }
+    .nav-links a:hover { color: var(--text); text-decoration: none; }
 
     /* Hero */
     .hero {
       display: grid;
-      grid-template-columns: 1.2fr 0.85fr;
+      grid-template-columns: 1.25fr 0.75fr;
       align-items: center;
-      gap: 2rem;
-      padding: 3.6rem 0 2.4rem;
-    }
-    .eyebrow {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.45rem;
-      font-family: var(--mono);
-      font-size: 0.78rem;
-      letter-spacing: 0.06em;
-      text-transform: uppercase;
-      color: var(--amber);
-      margin-bottom: 0.85rem;
-    }
-    .dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--accent);
-      box-shadow: 0 0 10px var(--accent);
+      gap: 1.5rem;
+      padding: 3.2rem 0 2.2rem;
     }
     h1 {
-      margin: 0 0 0.85rem;
-      font-size: clamp(2.6rem, 5.5vw, 4rem);
-      line-height: 1.04;
-      letter-spacing: -0.035em;
-      color: var(--cream);
+      margin: 0 0 0.75rem;
+      font-size: clamp(2.4rem, 5.5vw, 3.5rem);
+      line-height: 1.05;
+      letter-spacing: -0.03em;
     }
-    h1 .flare {
-      background: linear-gradient(120deg, var(--amber) 0%, var(--accent) 100%);
-      -webkit-background-clip: text;
-      background-clip: text;
-      color: transparent;
-    }
-    .lead {
-      font-size: 1.12rem;
+    h1 span { color: var(--amber); }
+    .hero p {
+      margin: 0 0 1.25rem;
+      font-size: 1.08rem;
       color: var(--muted);
-      margin: 0 0 1.65rem;
-      max-width: 48ch;
     }
-    .lead strong { color: var(--cream); font-weight: 600; }
-    .cta-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.75rem;
-    }
-    .btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.45rem;
-      padding: 0.68rem 1.2rem;
-      border-radius: 10px;
-      font-weight: 650;
-      font-size: 0.95rem;
-      border: 1px solid transparent;
-      transition: transform 0.14s ease, box-shadow 0.14s ease, border-color 0.14s ease;
-    }
-    .btn:hover { text-decoration: none; transform: translateY(-1px); }
-    .btn-primary {
-      background: linear-gradient(135deg, var(--accent), #bf4c1b);
-      color: #fff9f2;
-      box-shadow: 0 8px 24px rgba(223, 100, 43, 0.28);
-    }
-    .btn-ghost {
-      background: var(--surface);
-      color: var(--cream);
-      border-color: var(--border);
-    }
-    .btn-ghost:hover { border-color: var(--brass); }
-
-    .hero-art {
-      display: flex;
-      justify-content: center;
-      align-items: center;
-    }
-    .rocket-svg {
+    .rocket {
       width: 100%;
-      max-width: 340px;
+      max-width: 240px;
       height: auto;
-      filter: drop-shadow(0 18px 34px rgba(0, 0, 0, 0.45));
+      display: block;
+      margin-left: auto;
+      filter: drop-shadow(0 14px 24px rgba(0, 0, 0, 0.4));
     }
     @keyframes float {
       0%, 100% { transform: translate(0, 0); }
-      50% { transform: translate(4px, -7px); }
-    }
-    @keyframes flicker {
-      0%, 100% { transform: scaleY(1); opacity: 0.96; }
-      50% { transform: scaleY(1.13); opacity: 0.8; }
+      50% { transform: translate(3px, -6px); }
     }
     .rocket-ship { animation: float 4.6s ease-in-out infinite; }
-    .rocket-flame { transform-origin: 185px 205px; animation: flicker 0.35s ease-in-out infinite; }
     @media (prefers-reduced-motion: reduce) {
-      .rocket-ship, .rocket-flame { animation: none; }
+      .rocket-ship { animation: none; }
     }
 
-    /* Quick Stats */
-    .kpi-grid {
-      display: grid;
-      grid-template-columns: repeat(4, 1fr);
-      gap: 0.9rem;
-      margin: 0.5rem 0 2.6rem;
-    }
-    .kpi {
-      background: linear-gradient(180deg, var(--surface-hi), var(--surface));
-      border: 1px solid var(--border);
-      border-top: 2px solid var(--brass);
-      border-radius: var(--radius);
-      padding: 1.05rem 1.1rem;
-    }
-    .kpi-val {
-      font-family: var(--mono);
-      font-size: clamp(1.45rem, 2.3vw, 1.9rem);
-      font-weight: 750;
-      letter-spacing: -0.03em;
-      color: var(--cream);
-      line-height: 1.15;
-    }
-    .kpi-val .unit { font-size: 0.62em; color: var(--amber); font-weight: 600; }
-    .kpi-label {
-      margin-top: 0.35rem;
-      font-size: 0.88rem;
-      color: var(--muted);
-    }
-
-    /* Sections */
-    section { padding-top: 2.8rem; }
-    .sec-head {
-      display: flex;
-      align-items: baseline;
-      justify-content: space-between;
-      gap: 1rem;
-      flex-wrap: wrap;
-      border-bottom: 1px solid var(--border);
-      padding-bottom: 0.6rem;
-      margin-bottom: 1.4rem;
+    /* Lists & Sections */
+    section {
+      padding: 2rem 0 0.5rem;
     }
     h2 {
+      margin: 0 0 1rem;
+      font-size: 1.35rem;
+      letter-spacing: -0.02em;
+      padding-bottom: 0.45rem;
+      border-bottom: 1px solid var(--border);
+    }
+    ul.plain {
       margin: 0;
-      font-size: clamp(1.45rem, 2.5vw, 1.85rem);
-      letter-spacing: -0.025em;
-      color: var(--cream);
-    }
-    .sec-note {
-      font-size: 0.86rem;
-      color: var(--soft);
-    }
-
-    /* Benchmark Rows */
-    .bench-list {
-      display: flex;
-      flex-direction: column;
-      gap: 1.5rem;
-    }
-    .bench-row {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 1.35rem;
-      display: grid;
-      grid-template-columns: minmax(240px, 0.78fr) minmax(0, 1.32fr);
-      gap: 1.5rem;
-      align-items: center;
-    }
-    .bench-copy h3 {
-      margin: 0 0 0.55rem;
-      font-size: 1.14rem;
-      line-height: 1.25;
-      color: var(--cream);
-      letter-spacing: -0.015em;
-    }
-    .bench-copy p {
-      margin: 0 0 0.75rem;
-      font-size: 0.94rem;
+      padding-left: 1.2rem;
       color: var(--muted);
     }
-    .bench-copy p:last-child { margin-bottom: 0; }
-    .bench-copy .caveat {
-      font-size: 0.87rem;
-      color: var(--soft);
-      border-left: 2px solid var(--brass);
-      padding-left: 0.7rem;
+    ul.plain li {
+      margin-bottom: 0.45rem;
     }
+    ul.plain strong { color: var(--text); font-weight: 600; }
 
-    .chart-frame {
+    /* Charts */
+    figure {
+      margin: 0 0 2rem;
+    }
+    .chart {
       background: #ffffff;
       border-radius: 10px;
       padding: 0.25rem;
-      border: 1px solid var(--border-glow);
-      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.34);
-      overflow: hidden;
+      border: 1px solid rgba(232, 156, 64, 0.28);
+      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.32);
     }
-    .chart-frame img {
+    .chart img {
       display: block;
       width: 100%;
       height: auto;
     }
-
-    .more-note {
-      margin-top: 1.25rem;
+    figcaption {
+      margin-top: 0.6rem;
       font-size: 0.92rem;
       color: var(--muted);
     }
-
-    /* Feature Grid */
-    .feat-grid {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 0.95rem;
-    }
-    .feat {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 1.1rem 1.15rem;
-    }
-    .feat h3 {
-      margin: 0 0 0.35rem;
-      font-size: 0.98rem;
-      color: var(--cream);
-    }
-    .feat p {
+    .note {
       margin: 0;
-      font-size: 0.9rem;
-      color: var(--muted);
-    }
-
-    /* Quick Start Terminal */
-    .term {
-      background: var(--bg-deep);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      overflow: hidden;
-      box-shadow: 0 14px 32px rgba(0, 0, 0, 0.4);
-    }
-    .term-bar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 0.55rem 0.95rem;
-      background: var(--surface);
-      border-bottom: 1px solid var(--border);
-      font-family: var(--mono);
-      font-size: 0.78rem;
+      font-size: 0.92rem;
       color: var(--soft);
     }
-    .term-dots { display: flex; gap: 6px; }
-    .term-dots span {
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
-    }
-    .term-dots span:nth-child(1) { background: #c4562a; }
-    .term-dots span:nth-child(2) { background: #c48f52; }
-    .term-dots span:nth-child(3) { background: #6b5645; }
-    .copy-btn {
-      font-family: var(--mono);
-      font-size: 0.74rem;
-      color: var(--muted);
-      background: var(--surface-hi);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 0.2rem 0.55rem;
-      cursor: pointer;
-    }
-    .copy-btn:hover { color: var(--cream); border-color: var(--brass); }
+
+    /* Code block */
     pre {
       margin: 0;
-      padding: 1.15rem 1.25rem;
+      padding: 1rem 1.15rem;
+      background: var(--bg-deep);
+      border: 1px solid var(--border);
+      border-radius: 10px;
       overflow-x: auto;
       font-family: var(--mono);
       font-size: 0.87rem;
       line-height: 1.65;
-      color: var(--cream);
+      color: var(--text);
     }
-    .c-com { color: var(--soft); }
-    .c-cmd { color: var(--amber); }
-
+    .com { color: var(--soft); }
     code {
       font-family: var(--mono);
       font-size: 0.88em;
-      background: rgba(196, 143, 82, 0.13);
-      color: var(--cream);
-      padding: 0.08rem 0.34rem;
-      border-radius: 5px;
+      background: rgba(196, 143, 82, 0.14);
+      color: var(--text);
+      padding: 0.08rem 0.32rem;
+      border-radius: 4px;
     }
     pre code { background: none; padding: 0; font-size: inherit; }
 
-    /* Footer */
     footer {
-      max-width: var(--max);
-      margin: 0 auto;
-      padding: 1.6rem 1.25rem 3rem;
+      margin-top: 3rem;
+      padding: 1.4rem 0 2.5rem;
       border-top: 1px solid var(--border);
-      color: var(--soft);
       font-size: 0.85rem;
+      color: var(--soft);
       display: flex;
-      flex-wrap: wrap;
       justify-content: space-between;
-      gap: 0.75rem;
+      flex-wrap: wrap;
+      gap: 0.5rem;
     }
 
-    @media (max-width: 860px) {
-      .hero { grid-template-columns: 1fr; padding-top: 2.2rem; gap: 1.4rem; }
-      .hero-art { order: -1; }
-      .rocket-svg { max-width: 210px; }
-      .bench-row { grid-template-columns: 1fr; }
-      .kpi-grid { grid-template-columns: repeat(2, 1fr); }
-      .feat-grid { grid-template-columns: 1fr 1fr; }
-    }
-    @media (max-width: 540px) {
-      .kpi-grid, .feat-grid { grid-template-columns: 1fr; }
+    @media (max-width: 640px) {
+      .hero { grid-template-columns: 1fr; padding-top: 2rem; }
+      .rocket { margin: 0 auto; max-width: 170px; order: -1; }
     }
   </style>
 </head>
 <body>
 
 <header>
-  <nav class="nav">
-    <a class="brand" href="#top">
-      <svg width="24" height="24" viewBox="0 0 64 64" aria-hidden="true">
+  <div class="wrap nav">
+    <a class="brand" href="#">
+      <svg width="22" height="22" viewBox="0 0 64 64" aria-hidden="true">
         <g transform="rotate(35 32 32)">
-          <path d="M32 8 C40 17 42 29 40 43 L24 43 C22 29 24 17 32 8Z" fill="#f5ecdf"/>
+          <path d="M32 8 C40 17 42 29 40 43 L24 43 C22 29 24 17 32 8Z" fill="#f3eadc"/>
           <path d="M32 8 C36 14 39 19 40 23 L24 23 C25 19 28 14 32 8Z" fill="#df642b"/>
-          <circle cx="32" cy="31" r="4.3" fill="#231914" stroke="#e89c40" stroke-width="2.2"/>
+          <circle cx="32" cy="31" r="4.3" fill="#241a15" stroke="#e89c40" stroke-width="2.2"/>
           <path d="M24 36 L16 45 L24 44Z M40 36 L48 45 L40 44Z" fill="#c48f52"/>
           <path d="M28 44 L32 57 L36 44Z" fill="#e89c40"/>
         </g>
       </svg>
       <span>rosh</span>
     </a>
-    <div class="nav-links">
+    <nav class="nav-links">
       <a href="#benchmarks">Benchmarks</a>
-      <a href="#why">Why switch</a>
-      <a href="#start">Quick start</a>
-    </div>
-  </nav>
+      <a href="#start">Try it</a>
+    </nav>
+  </div>
 </header>
 
-<main id="top">
+<main class="wrap">
 
-  <section class="hero">
+  <div class="hero">
     <div>
-      <div class="eyebrow"><span class="dot"></span>Mobile Shell in Rust</div>
-      <h1>In a <span class="flare">rosh</span>?</h1>
-      <p class="lead">
-        A faster, modern mosh alternative in Rust. Keep your terminal alive through sleep,
-        spotty Wi-Fi, and network switches, with real scrollback and port forwarding built in.
+      <h1>In a <span>rosh</span>?</h1>
+      <p>
+        A mobile shell in Rust, like mosh, with local scrollback, port forwarding, and lower latency.
       </p>
-      <div class="cta-row">
-        <a class="btn btn-primary" href="#benchmarks">See the benchmarks &darr;</a>
-        <a class="btn btn-ghost" href="#start">Quick start</a>
-      </div>
+      <ul class="plain">
+        <li>Survives laptop sleep, bad Wi-Fi, and switching networks.</li>
+        <li>Scrolls into your normal terminal history and restores the screen after <code>vim</code>.</li>
+        <li>Forwards ports and agents (<code>-L</code>, <code>-R</code>, <code>-A</code>, <code>--pipe</code>) and lets you <code>--attach</code> to a running session.</li>
+        <li>One Rust binary per side. Not wire-compatible with mosh.</li>
+      </ul>
     </div>
 
-    <div class="hero-art" aria-hidden="true">
-      <svg class="rocket-svg" viewBox="0 0 360 300" fill="none" xmlns="http://www.w3.org/2000/svg">
-        <circle cx="195" cy="155" r="118" stroke="#3d2c22" stroke-width="1.2" stroke-dasharray="4 6"/>
-        <circle cx="195" cy="155" r="82" stroke="#3d2c22" stroke-width="1" opacity="0.7"/>
-        <path d="M 32 268 Q 130 228 212 134" stroke="#c48f52" stroke-width="2" stroke-dasharray="6 6" opacity="0.75"/>
-        <path d="M 24 276 Q 112 246 184 166" stroke="#df642b" stroke-width="1.4" stroke-dasharray="2 8" opacity="0.5"/>
-
-        <circle cx="62" cy="76" r="2.2" fill="#e89c40" opacity="0.8"/>
-        <circle cx="112" cy="48" r="1.5" fill="#f5ecdf" opacity="0.6"/>
-        <circle cx="298" cy="64" r="2.5" fill="#f5ecdf" opacity="0.75"/>
-        <circle cx="322" cy="142" r="1.8" fill="#e89c40" opacity="0.7"/>
-        <circle cx="296" cy="238" r="2" fill="#c48f52" opacity="0.65"/>
-        <circle cx="78" cy="186" r="1.6" fill="#f5ecdf" opacity="0.45"/>
-        <path d="M308 88 v8 M304 92 h8" stroke="#e89c40" stroke-width="1.4" stroke-linecap="round"/>
-        <path d="M84 114 v6 M81 117 h6" stroke="#c48f52" stroke-width="1.3" stroke-linecap="round"/>
-
-        <g class="rocket-ship">
-          <g class="rocket-flame">
-            <path d="M185 186 C164 205 144 226 124 238 C146 226 170 218 195 198 Z" fill="#df642b" opacity="0.92"/>
-            <path d="M184 189 C170 202 158 214 146 222 C161 213 176 207 192 195 Z" fill="#f6c169"/>
-          </g>
-
-          <g transform="translate(222 128) rotate(42)">
-            <path d="M-24 22 L-46 54 L-20 48 Z" fill="#b35327" stroke="#18110d" stroke-width="2" stroke-linejoin="round"/>
-            <path d="M24 22 L46 54 L20 48 Z" fill="#b35327" stroke="#18110d" stroke-width="2" stroke-linejoin="round"/>
-            <path d="M-13 44 L-17 56 L17 56 L13 44 Z" fill="#4f392c" stroke="#c48f52" stroke-width="1.6"/>
-            <path d="M0 -68 C22 -44 28 -10 24 44 L-24 44 C-28 -10 -22 -44 0 -68 Z" fill="#f5ecdf" stroke="#2d2019" stroke-width="2.2"/>
-            <path d="M4 -62 C22 -38 26 -8 23 44 L8 44 C10 -8 10 -38 4 -62 Z" fill="#dfd0bd" opacity="0.72"/>
-            <path d="M0 -68 C11 -55 18 -39 21 -22 L-21 -22 C-18 -39 -11 -55 0 -68 Z" fill="#df642b"/>
-            <rect x="-22" y="-23" width="44" height="5" rx="2" fill="#c48f52"/>
-            <rect x="-24" y="34" width="48" height="5" rx="2" fill="#c48f52"/>
-            <circle cx="0" cy="4" r="12.5" fill="#231914" stroke="#c48f52" stroke-width="3.2"/>
-            <circle cx="-3" cy="1" r="4" fill="#e89c40" opacity="0.35"/>
-            <path d="M0 24 L0 56" stroke="#c48f52" stroke-width="3.2" stroke-linecap="round"/>
-          </g>
+    <svg class="rocket" viewBox="0 0 320 280" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <circle cx="172" cy="145" r="104" stroke="#3c2b21" stroke-width="1.2" stroke-dasharray="4 6"/>
+      <path d="M 24 252 Q 112 214 190 124" stroke="#c48f52" stroke-width="1.8" stroke-dasharray="5 6" opacity="0.75"/>
+      <circle cx="52" cy="68" r="2" fill="#e89c40" opacity="0.8"/>
+      <circle cx="272" cy="58" r="2.2" fill="#f3eadc" opacity="0.7"/>
+      <circle cx="290" cy="146" r="1.8" fill="#e89c40" opacity="0.7"/>
+      <circle cx="264" cy="224" r="1.8" fill="#c48f52" opacity="0.6"/>
+      <g class="rocket-ship">
+        <path d="M164 174 C144 192 126 212 108 224 C128 212 150 205 174 186 Z" fill="#df642b" opacity="0.9"/>
+        <path d="M163 177 C150 189 139 200 128 208 C142 200 156 194 170 183 Z" fill="#f6c169"/>
+        <g transform="translate(198 118) rotate(42)">
+          <path d="M-22 20 L-42 50 L-18 44 Z" fill="#b35327" stroke="#1a130f" stroke-width="2" stroke-linejoin="round"/>
+          <path d="M22 20 L42 50 L18 44 Z" fill="#b35327" stroke="#1a130f" stroke-width="2" stroke-linejoin="round"/>
+          <path d="M-12 40 L-15 51 L15 51 L12 40 Z" fill="#4f392c" stroke="#c48f52" stroke-width="1.5"/>
+          <path d="M0 -62 C20 -40 25 -9 22 40 L-22 40 C-25 -9 -20 -40 0 -62 Z" fill="#f3eadc" stroke="#2d2019" stroke-width="2"/>
+          <path d="M4 -56 C20 -34 24 -7 21 40 L7 40 C9 -7 9 -34 4 -56 Z" fill="#dfd0bd" opacity="0.7"/>
+          <path d="M0 -62 C10 -50 16 -36 19 -20 L-19 -20 C-16 -36 -10 -50 0 -62 Z" fill="#df642b"/>
+          <rect x="-20" y="-21" width="40" height="4.5" rx="2" fill="#c48f52"/>
+          <rect x="-22" y="31" width="44" height="4.5" rx="2" fill="#c48f52"/>
+          <circle cx="0" cy="4" r="11" fill="#241a15" stroke="#c48f52" stroke-width="3"/>
+          <path d="M0 22 L0 51" stroke="#c48f52" stroke-width="3" stroke-linecap="round"/>
         </g>
-      </svg>
-    </div>
-  </section>
-
-  <!-- Quick Numbers -->
-  <div class="kpi-grid">
-    <div class="kpi">
-      <div class="kpi-val">1.4 <span class="unit">ms</span></div>
-      <div class="kpi-label">Keystroke echo on a fast link (mosh: 9.7 ms)</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-val">3&times; <span class="unit">faster</span></div>
-      <div class="kpi-label">Startup and slow-tail echo on lossy Wi-Fi</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-val">~40% <span class="unit">less</span></div>
-      <div class="kpi-label">Data on the wire, and 3&times; fewer idle packets</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-val">-L -R -A</div>
-      <div class="kpi-label">Port &amp; agent forwarding that survives sleep</div>
-    </div>
+      </g>
+    </svg>
   </div>
 
-  <!-- Benchmarks -->
   <section id="benchmarks">
-    <div class="sec-head">
-      <h2>How it compares to mosh</h2>
-      <span class="sec-note">Median of 3 runs on reserved cores</span>
-    </div>
+    <h2>Benchmarks</h2>
 
-    <div class="bench-list">
+    <figure>
+      <div class="chart">
+        <img src="charts/typing.svg" alt="Keystroke echo latency comparing mosh and rosh">
+      </div>
+      <figcaption>
+        Measured with local echo off, since it turns off anyway in vim normal mode, password prompts, and full-screen apps.
+      </figcaption>
+    </figure>
 
-      <article class="bench-row">
-        <div class="bench-copy">
-          <h3>Snappier typing when local echo can't help</h3>
-          <p>
-            Local echo hides lag in plain text, but it turns off in vim normal mode, passwords,
-            and full-screen apps. On a fast network mosh feels slightly softer than ssh, and on a
-            shaky plane or hotel link a single dropped packet stalls your cursor.
-          </p>
-          <p class="caveat">
-            Trade-off: on lossy links rosh doubles up small keystroke packets so they don't stall,
-            which spends a few extra bytes on very weak connections.
-          </p>
-        </div>
-        <div class="chart-frame">
-          <img src="charts/typing.svg" alt="Keystroke echo latency comparing mosh and rosh">
-        </div>
-      </article>
+    <figure>
+      <div class="chart">
+        <img src="charts/lossy.svg" alt="Full-screen redraw times on a 10% loss link for mosh and rosh">
+      </div>
+      <figcaption>
+        Full-screen redraws over a lossy link, like opening an editor or switching tmux windows. rosh resends only missing pieces instead of restarting the frame.
+      </figcaption>
+    </figure>
 
-      <article class="bench-row">
-        <div class="bench-copy">
-          <h3>No more multi-second screen freezes</h3>
-          <p>
-            Opening an editor or switching tmux windows over bad Wi-Fi sends a whole screen at once.
-            When one piece drops, mosh has to start the whole screen over; rosh only resends what's
-            missing and packs lightweight repair data alongside it.
-          </p>
-          <p class="caveat">
-            Across 72 full redraws, rosh was faster on 38, tied on 28, and slower on 6 (the first
-            frame before it realized the link was dropping packets).
-          </p>
-        </div>
-        <div class="chart-frame">
-          <img src="charts/lossy.svg" alt="Full-screen redraw times on a 10% loss link for mosh and rosh">
-        </div>
-      </article>
+    <figure>
+      <div class="chart">
+        <img src="charts/bytes.svg" alt="Wire bytes used by rosh compared to mosh">
+      </div>
+      <figcaption>
+        Less traffic on metered links, and fewer idle packets while a laptop sits open. On huge output floods rosh sends more bytes than mosh by default because it keeps scrollback (<code>--scrollback 0</code> turns that off).
+      </figcaption>
+    </figure>
 
-      <article class="bench-row">
-        <div class="bench-copy">
-          <h3>Lighter on travel data and laptop battery</h3>
-          <p>
-            Less framing overhead means ~40% less data for everyday typing, redraws, and paging.
-            When a session sits idle, both ends back off their heartbeats so leaving shells open
-            overnight wakes your radio far less often.
-          </p>
-          <p class="caveat">
-            One exception: dumping a million lines uses more bytes than mosh by default (15.7 vs
-            11.7 kB) because rosh keeps your scrollback; with <code>--scrollback 0</code> it drops
-            to 2.6 kB.
-          </p>
-        </div>
-        <div class="chart-frame">
-          <img src="charts/bytes.svg" alt="Wire bytes used by rosh compared to mosh">
-        </div>
-      </article>
+    <figure>
+      <div class="chart">
+        <img src="charts/speed.svg" alt="Startup time and output flood speed comparing mosh and rosh">
+      </div>
+      <figcaption>
+        Time to first screen, and how long a million lines of output take to settle.
+      </figcaption>
+    </figure>
 
-      <article class="bench-row">
-        <div class="bench-copy">
-          <h3>Faster to open, calmer under heavy output</h3>
-          <p>
-            Connecting to a host shouldn't pause before drawing your prompt, and accidentally
-            printing a huge log file shouldn't peg a remote CPU core while you wait for your
-            terminal to catch up.
-          </p>
-          <p class="caveat">
-            On real-world roaming and short outages, rosh and mosh are basically tied—both recover
-            in about a tenth of a second.
-          </p>
-        </div>
-        <div class="chart-frame">
-          <img src="charts/speed.svg" alt="Startup time and output flood speed comparing mosh and rosh">
-        </div>
-      </article>
+    <figure>
+      <div class="chart">
+        <img src="charts/cellular.svg" alt="Typing latency on simulated LTE and two-bar cellular links">
+      </div>
+      <figcaption>
+        Links that drop out in bursts like cellular radio. On two bars rosh spends more bytes per keystroke for lower typical delay; roaming and outage recovery are about the same as mosh.
+      </figcaption>
+    </figure>
 
-      <article class="bench-row">
-        <div class="bench-copy">
-          <h3>Tested on fading phone connections</h3>
-          <p>
-            Real cellular links drop out in short bursts when you go through a tunnel or switch
-            towers. On good LTE rosh stays noticeably snappier and cuts worst-case stalls in half.
-          </p>
-          <p class="caveat">
-            On a struggling two-bar link it's more of a trade-off: typical keys land sooner, while
-            the slowest keys depend on fade timing and use more bytes.
-          </p>
-        </div>
-        <div class="chart-frame">
-          <img src="charts/cellular.svg" alt="Typing latency on simulated LTE and two-bar cellular links">
-        </div>
-      </article>
-
-    </div>
-
-    <p class="more-note">
-      Full numbers—including mosh's own benchmarks, forwarded audio streams, port-forwarding
-      throughput, and every tie—live in <code>BENCHMARKS.md</code>.
+    <p class="note">
+      The full suite (including mosh's own tests, ties, and forwarded streams) is in <code>BENCHMARKS.md</code>.
     </p>
   </section>
 
-  <!-- Why switch -->
-  <section id="why">
-    <div class="sec-head">
-      <h2>Why switch from mosh</h2>
-    </div>
-    <div class="feat-grid">
-      <div class="feat">
-        <h3>Real scrollback</h3>
-        <p>Scroll up naturally in your own terminal instead of losing history or wrapping everything in tmux.</p>
-      </div>
-      <div class="feat">
-        <h3>Port &amp; agent forwarding</h3>
-        <p><code>-L</code>, <code>-R</code>, <code>-A</code>, and <code>--pipe</code> keep working after your laptop sleeps or changes Wi-Fi.</p>
-      </div>
-      <div class="feat">
-        <h3>Reattach to sessions</h3>
-        <p>Run <code>rosh --attach host</code> to pick up an existing session from another machine or after a reboot.</p>
-      </div>
-      <div class="feat">
-        <h3>Clean resizes &amp; vim</h3>
-        <p>Wrapped lines reflow when you resize the window, and closing full-screen apps restores your shell screen.</p>
-      </div>
-      <div class="feat">
-        <h3>Single binary</h3>
-        <p>Pure Rust on both ends—no Perl, no protobuf, no OpenSSL, and no broken locale errors.</p>
-      </div>
-      <div class="feat">
-        <h3>Good to know</h3>
-        <p>Not wire-compatible with mosh (install <code>rosh</code> on both ends), needs UDP 60001–60999 open, and isn't independently audited yet.</p>
-      </div>
-    </div>
-  </section>
-
-  <!-- Quick Start -->
   <section id="start">
-    <div class="sec-head">
-      <h2>Quick start</h2>
-    </div>
-    <div class="term">
-      <div class="term-bar">
-        <div class="term-dots" aria-hidden="true"><span></span><span></span><span></span></div>
-        <span>bash</span>
-        <button class="copy-btn" type="button" id="copyBtn">Copy</button>
-      </div>
-      <pre><code id="snippet"><span class="c-com"># Build from source (or `nix build`)</span>
-<span class="c-cmd">cargo build --release</span>
+    <h2>Try it</h2>
+    <pre><code><span class="com"># build from source (or: nix build)</span>
+cargo build --release
 
-<span class="c-com"># Connect like ssh</span>
-<span class="c-cmd">rosh</span> user@host
-<span class="c-cmd">rosh</span> -A -L 8080:localhost:80 host
-<span class="c-cmd">rosh</span> --attach host</code></pre>
-    </div>
+<span class="com"># connect (UDP 60001-60999 open on the server)</span>
+rosh user@host
+rosh -A -L 8080:localhost:80 host
+rosh --attach host</code></pre>
   </section>
+
+  <footer>
+    <span>rosh &middot; GPL-3.0-or-later</span>
+    <span>Rust, no C dependencies</span>
+  </footer>
 
 </main>
-
-<footer>
-  <span><strong>rosh</strong> &middot; GPL-3.0-or-later</span>
-  <span>Compared against mosh 1.4.0 on reserved cores</span>
-</footer>
-
-<script>
-  const btn = document.getElementById('copyBtn');
-  if (btn) {
-    btn.addEventListener('click', () => {
-      const text = document.getElementById('snippet').innerText;
-      navigator.clipboard?.writeText(text).then(() => {
-        btn.textContent = 'Copied';
-        setTimeout(() => { btn.textContent = 'Copy'; }, 1400);
-      });
-    });
-  }
-</script>
 </body>
 </html>
