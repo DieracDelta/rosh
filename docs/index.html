@@ -88,10 +88,12 @@
     }
     h1 span { color: var(--amber); }
     .hero p {
-      margin: 0 0 1.25rem;
-      font-size: 1.08rem;
+      margin: 0 0 0.85rem;
+      font-size: 1.03rem;
       color: var(--muted);
     }
+    .hero p:last-child { margin-bottom: 0; }
+    .hero p strong { color: var(--text); font-weight: 600; }
     .rocket {
       width: 100%;
       max-width: 240px;
@@ -228,14 +230,21 @@
     <div>
       <h1>In a <span>rosh</span>?</h1>
       <p>
-        A mobile shell in Rust, like mosh, with local scrollback, port forwarding, and lower latency.
+        <strong>rosh</strong> is a mobile shell in Rust that lives through laptop sleep, bad Wi-Fi,
+        and switching networks. It has scrollback like ET, so output lands in your terminal's
+        normal history and closing <code>vim</code> brings your shell screen back.
       </p>
-      <ul class="plain">
-        <li>Survives laptop sleep, bad Wi-Fi, and switching networks.</li>
-        <li>Scrolls into your normal terminal history and restores the screen after <code>vim</code>.</li>
-        <li>Forwards ports and agents (<code>-L</code>, <code>-R</code>, <code>-A</code>, <code>--pipe</code>) and lets you <code>--attach</code> to a running session.</li>
-        <li>One Rust binary per side. Not wire-compatible with mosh.</li>
-      </ul>
+      <p>
+        It supports ssh's forwarding flags (<code>-L</code>, <code>-R</code>, <code>-A</code>) and
+        picks up host aliases and forwards from <code>~/.ssh/config</code>. It also streams more
+        than just a pty: <code>rosh --pipe</code> carries plain stdin and stdout for tools that
+        shouldn't break when your laptop sleeps, and <code>--attach</code> lets you take over a
+        running session.
+      </p>
+      <p>
+        And it's faster than mosh! You install one Rust binary on each end (rosh isn't
+        wire-compatible with mosh).
+      </p>
     </div>
 
     <svg class="rocket" viewBox="0 0 320 280" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -272,7 +281,7 @@
         <img src="charts/typing.svg" alt="Keystroke echo latency comparing mosh and rosh">
       </div>
       <figcaption>
-        Measured with local echo off, since it turns off anyway in vim normal mode, password prompts, and full-screen apps.
+        This measures typing with local echo turned off, because local echo turns off anyway in vim normal mode, password prompts, and full-screen terminal apps.
       </figcaption>
     </figure>
 
@@ -281,7 +290,7 @@
         <img src="charts/lossy.svg" alt="Full-screen redraw times on a 10% loss link for mosh and rosh">
       </div>
       <figcaption>
-        Full-screen redraws over a lossy link, like opening an editor or switching tmux windows. rosh resends only missing pieces instead of restarting the frame.
+        Opening an editor or switching tmux windows over a lossy link sends a full screen at once. When a packet drops, rosh resends only the missing pieces instead of starting the frame over.
       </figcaption>
     </figure>
 
@@ -290,7 +299,7 @@
         <img src="charts/bytes.svg" alt="Wire bytes used by rosh compared to mosh">
       </div>
       <figcaption>
-        Less traffic on metered links, and fewer idle packets while a laptop sits open. On huge output floods rosh sends more bytes than mosh by default because it keeps scrollback (<code>--scrollback 0</code> turns that off).
+        rosh uses less traffic on metered links and sends fewer idle packets while a laptop sits open. The one place rosh sends more bytes by default is a huge output flood, because it sends scrollback lines that mosh drops (pass <code>--scrollback 0</code> to turn that off).
       </figcaption>
     </figure>
 
@@ -299,7 +308,7 @@
         <img src="charts/speed.svg" alt="Startup time and output flood speed comparing mosh and rosh">
       </div>
       <figcaption>
-        Time to first screen, and how long a million lines of output take to settle.
+        This compares how long it takes to draw the first screen after connecting, and how fast a million lines of output settle without pegging the server CPU.
       </figcaption>
     </figure>
 
@@ -308,7 +317,7 @@
         <img src="charts/cellular.svg" alt="Typing latency on simulated LTE and two-bar cellular links">
       </div>
       <figcaption>
-        Links that drop out in bursts like cellular radio. On two bars rosh spends more bytes per keystroke for lower typical delay; roaming and outage recovery are about the same as mosh.
+        Cellular links drop packets in short bursts rather than one at a time. On two bars rosh spends more bytes per keystroke to keep typical echo lower, while roaming and outage recovery come out about the same as mosh.
       </figcaption>
     </figure>
 
