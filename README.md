@@ -1,12 +1,13 @@
 # rosh
 
 A mobile shell in Rust: a remote terminal that survives roaming, sleep and
-packet loss, with local echo prediction. It follows the design of
-[mosh](https://mosh.org) (UDP State Synchronization Protocol plus speculative
-echo) and fixes a number of its long-standing problems along the way. See
+packet loss, with local echo prediction. It starts from
+[mosh](https://mosh.org)'s state-synchronization model and speculative
+echo, then replaces the wire format and loss-recovery layer while fixing a
+number of mosh's long-standing problems along the way. See
 [DESIGN.md](DESIGN.md) for the analysis of mosh, the changes and the wire
 protocol, and [BENCHMARKS.md](BENCHMARKS.md) for measurements against
-mosh 1.4.
+mosh.
 
 rosh is not wire-compatible with mosh: both ends must be rosh.
 
@@ -31,7 +32,7 @@ macOS `poll` does not support terminals; ECN is Linux-only).
   redraws and typing rarely wait for a retransmission at all: large
   updates carry repair packets, and keystrokes and their echoes go
   twice.
-* About half the server CPU of mosh 1.4 for a large output flood.
+* About half the server CPU of mosh for a large output flood.
 * Port forwarding (`-L`, `-R`) and ssh-agent forwarding (`-A`) that survive
   roaming and sleep like the terminal does.
 * Alternate screen support (the shell's screen comes back after `vim`),
