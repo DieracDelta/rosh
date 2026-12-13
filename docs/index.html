@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>rosh — In a rosh? A mobile shell in Rust</title>
-  <meta name="description" content="rosh is a roaming, loss-tolerant remote terminal in Rust. Benchmarks against mosh 1.4, why each workload matters, and where the two tie or trade off.">
+  <meta name="description" content="rosh is a roaming, loss-tolerant remote terminal in Rust. Benchmarks against mosh, why each workload matters, and where the two tie or trade off.">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%231b1410'/%3E%3Cg transform='rotate(35 32 32)'%3E%3Cpath d='M32 10 C39 18 41 29 39 42 L25 42 C23 29 25 18 32 10Z' fill='%23f5ecdf'/%3E%3Cpath d='M32 10 C36 15 38 20 39 24 L25 24 C26 20 28 15 32 10Z' fill='%23df642b'/%3E%3Ccircle cx='32' cy='31' r='4' fill='%232a1f19' stroke='%23e89c40' stroke-width='2'/%3E%3Cpath d='M25 36 L18 44 L25 43Z M39 36 L46 44 L39 43Z' fill='%23c48f52'/%3E%3Cpath d='M28 43 L32 55 L36 43Z' fill='%23e89c40'/%3E%3C/g%3E%3C/svg%3E">
   <style>
     :root {
@@ -606,9 +606,9 @@
       <div class="eyebrow"><span class="dot"></span>Mobile Shell in Rust</div>
       <h1>In a <span class="flare">rosh</span>?</h1>
       <p class="lead">
-        A roaming, loss-tolerant remote terminal in Rust. <strong>rosh</strong> follows mosh's
-        State Synchronization Protocol and speculative local echo, with a smaller wire format,
-        selective fragment recovery, local scrollback, and forwarded streams.
+        A roaming, loss-tolerant remote terminal in Rust. <strong>rosh</strong> starts from
+        mosh's state-synchronization model and speculative local echo, then replaces the wire
+        format and loss-recovery layer while adding local scrollback and forwarded streams.
       </p>
       <div class="cta-row">
         <a class="btn btn-primary" href="#benchmarks">Read the benchmarks &darr;</a>
@@ -666,17 +666,17 @@
     <div class="kpi">
       <div class="kpi-val">1.4 <span class="unit">ms</span></div>
       <div class="kpi-label">Fast-link keystroke echo</div>
-      <div class="kpi-sub">mosh 1.4: 9.7 ms (local echo off)</div>
+      <div class="kpi-sub">mosh: 9.7 ms (local echo off)</div>
     </div>
     <div class="kpi">
       <div class="kpi-val">88.6 <span class="unit">ms</span></div>
       <div class="kpi-label">p95 echo, 80 ms + 10% loss</div>
-      <div class="kpi-sub">mosh 1.4: 274 ms</div>
+      <div class="kpi-sub">mosh: 274 ms</div>
     </div>
     <div class="kpi">
       <div class="kpi-val">0.17 <span class="unit">s</span></div>
       <div class="kpi-label">p90 full redraw at 10% loss</div>
-      <div class="kpi-sub">mosh 1.4: 0.89 s (29 vs 93 kB)</div>
+      <div class="kpi-sub">mosh: 0.89 s (29 vs 93 kB)</div>
     </div>
     <div class="kpi">
       <div class="kpi-val">141 <span class="unit">MB/s</span></div>
@@ -688,7 +688,7 @@
   <!-- Core Benchmarks -->
   <section id="benchmarks">
     <div class="sec-head">
-      <h2>Benchmarks vs mosh 1.4</h2>
+      <h2>Benchmarks vs mosh</h2>
       <span class="sec-kicker">Reserved cores &middot; median of 3 runs</span>
     </div>
     <p class="sec-intro">
@@ -725,7 +725,7 @@
           </div>
         </div>
         <div class="chart-frame">
-          <img src="charts/typing.svg" alt="Keystroke echo latency comparing mosh 1.4 and rosh on fast, 80 ms, and 10% loss links">
+          <img src="charts/typing.svg" alt="Keystroke echo latency comparing mosh and rosh on fast, 80 ms, and 10% loss links">
         </div>
       </article>
 
@@ -754,7 +754,7 @@
           </div>
         </div>
         <div class="chart-frame">
-          <img src="charts/lossy.svg" alt="All 72 full-screen redraw times on a 10% loss link for mosh 1.4 and rosh">
+          <img src="charts/lossy.svg" alt="All 72 full-screen redraw times on a 10% loss link for mosh and rosh">
         </div>
       </article>
 
@@ -782,7 +782,7 @@
           </div>
         </div>
         <div class="chart-frame">
-          <img src="charts/bytes.svg" alt="Wire bytes used by rosh as a share of mosh 1.4 across typing, redraws, paging, lossy redraws, and idle">
+          <img src="charts/bytes.svg" alt="Wire bytes used by rosh as a share of mosh across typing, redraws, paging, lossy redraws, and idle">
         </div>
       </article>
 
@@ -811,7 +811,7 @@
           </div>
         </div>
         <div class="chart-frame">
-          <img src="charts/speed.svg" alt="Startup latency, output flood time, and server CPU time comparing mosh 1.4 and rosh">
+          <img src="charts/speed.svg" alt="Startup latency, output flood time, and server CPU time comparing mosh and rosh">
         </div>
       </article>
 
@@ -855,7 +855,7 @@
           <tr>
             <th>Workload</th>
             <th>Metric</th>
-            <th>mosh 1.4</th>
+            <th>mosh</th>
             <th>rosh</th>
           </tr>
         </thead>
@@ -957,7 +957,7 @@
           </div>
         </div>
         <div class="chart-frame">
-          <img src="charts/mosh-tests.svg" alt="mosh's benchmark program and 29% loss test comparing mosh 1.4 and rosh">
+          <img src="charts/mosh-tests.svg" alt="mosh's benchmark program and 29% loss test comparing mosh and rosh">
         </div>
       </article>
 

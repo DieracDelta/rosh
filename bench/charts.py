@@ -63,7 +63,7 @@ def tex(s):
     return s
 
 
-def heading(title, subtitle, width, first="mosh 1.4"):
+def heading(title, subtitle, width, first="mosh"):
     """The title, what is measured, and which colour is which."""
     return rf"""\begin{{tikzpicture}}[chart,x=1cm,y=1cm]
 \node[anchor=north west,inner sep=0,font=\large\bfseries] at (0,0) {{{tex(title)}}};
@@ -74,7 +74,7 @@ def heading(title, subtitle, width, first="mosh 1.4"):
 """
 
 
-def pairs(title, subtitle, rows, first="mosh 1.4", gain=None):
+def pairs(title, subtitle, rows, first="mosh", gain=None):
     """Rows of two bars, mosh (or `first`) over rosh, each row on its own
     scale from zero (the rows measure different things); the gain at the
     right, or what `gain` makes of the two values."""
@@ -156,7 +156,7 @@ def distribution(title, subtitle, mosh, rosh, x_max, x_label):
 \node[anchor=south west,inner sep=0,font=\large\bfseries] at (rel axis cs:-0.085,1.17) {{{tex(title)}}};
 \node[anchor=south west,inner sep=0,font=\small,text=soft] at (rel axis cs:-0.085,1.08) {{{tex(subtitle)}}};
 \addplot[const plot, mosh, line width=1.4pt] coordinates {{{steps(mosh)}}};
-\addlegendentry{{mosh 1.4}}
+\addlegendentry{{mosh}}
 \addplot[const plot, rosh, line width=1.8pt] coordinates {{{steps(rosh)}}};
 \addlegendentry{{rosh}}
 \node[anchor=south east,font=\small,text=soft] at (rel axis cs:0.99,0.16) {{{tex(said("mosh", mosh))}}};
