@@ -309,11 +309,11 @@
         A mobile shell in Rust, like mosh, written from scratch.
       </p>
       <ul class="plain">
-        <li>Lives through laptop sleep, bad Wi-Fi, and switching networks.</li>
-        <li>Has scrollback like ET, so output goes into your normal terminal history.</li>
-        <li>Supports ssh's forwarding flags (<code>-L</code>, <code>-R</code>, <code>-A</code>) and reads host aliases and forwards from <code>~/.ssh/config</code>.</li>
-        <li>Streams more than just a pty: <code>rosh --pipe</code> carries plain stdin and stdout for tools that shouldn't break on sleep, and <code>--attach</code> lets you take over a running session.</li>
-        <li>Faster than mosh! One Rust binary on each end (not wire-compatible with mosh).</li>
+        <li><strong>Just like mosh:</strong> lives through laptop sleep, bad Wi-Fi, and switching networks.</li>
+        <li><strong>Scrollback like ET:</strong> output goes into your normal terminal history.</li>
+        <li><strong>Familiar ssh flags:</strong> supports <code>-L</code>, <code>-R</code>, <code>-A</code>, and your <code>~/.ssh/config</code> forwards and aliases.</li>
+        <li><strong>More than a pty:</strong> check out <code>--pipe</code> to stream arbitrary data, and <code>--attach</code> to take over a running session.</li>
+        <li><strong>Faster than mosh!</strong> We dropped as much as we could from our wire format.</li>
       </ul>
     </div>
 
