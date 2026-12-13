@@ -12,10 +12,12 @@
       --bg: #1a130f;
       --bg-deep: #130d0a;
       --surface: #241a15;
+      --track: #18110d;
       --border: #3c2b21;
       --text: #f3eadc;
       --muted: #bfa992;
       --soft: #947e6a;
+      --mosh: #746050;
       --accent: #df642b;
       --amber: #e89c40;
       --brass: #c48f52;
@@ -109,7 +111,8 @@
       font-size: 1.05rem;
       color: var(--muted);
     }
-    .hero p strong { color: var(--text); font-weight: 600; }
+    .hero p strong,
+    ul.plain li strong { color: var(--text); font-weight: 600; }
     ul.plain {
       margin: 0;
       padding-left: 1.2rem;
@@ -145,49 +148,223 @@
       padding: 2rem 0 0.5rem;
     }
     h2 {
-      margin: 0 0 1.1rem;
+      margin: 0 0 1.25rem;
       font-size: 1.32rem;
       letter-spacing: -0.02em;
       padding-bottom: 0.45rem;
       border-bottom: 1px solid var(--border);
     }
 
-    /* Charts */
-    figure {
-      margin: 0 0 2rem;
+    /* Inline benchmark cards */
+    .bench {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.25rem 1.35rem 1.35rem;
+      margin-bottom: 1.35rem;
+      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.24);
     }
-    a.chart {
-      display: block;
-      background: #ffffff;
-      border-radius: 10px;
-      border: 1px solid rgba(232, 156, 64, 0.28);
-      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.32);
+    .bench-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.5rem 1rem;
+      margin-bottom: 0.45rem;
+    }
+    .bench h3 {
+      margin: 0;
+      font-size: 1.08rem;
+      letter-spacing: -0.015em;
+      color: var(--text);
+    }
+    .legend {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.9rem;
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+    .legend span {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+    }
+    .swatch {
+      width: 10px;
+      height: 10px;
+      border-radius: 2px;
+      display: inline-block;
+    }
+    .swatch.rosh { background: linear-gradient(90deg, var(--accent), var(--amber)); }
+    .swatch.mosh { background: var(--mosh); }
+
+    .bench-desc {
+      margin: 0 0 1.1rem;
+      font-size: 0.93rem;
+      color: var(--muted);
+      line-height: 1.55;
+    }
+
+    /* Paired bar charts */
+    .rows {
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+    }
+    .row-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.5rem;
+      margin-bottom: 0.38rem;
+    }
+    .row-label {
+      font-size: 0.92rem;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .row-sub {
+      font-weight: 400;
+      color: var(--soft);
+      font-size: 0.84rem;
+      margin-left: 0.35rem;
+    }
+    .gain {
+      font-size: 0.83rem;
+      font-weight: 600;
+      color: var(--amber);
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .pair {
+      display: flex;
+      flex-direction: column;
+      gap: 0.28rem;
+    }
+    .bar-line {
+      display: grid;
+      grid-template-columns: 2.8rem 1fr 4.4rem;
+      align-items: center;
+      gap: 0.55rem;
+    }
+    .tool {
+      font-size: 0.79rem;
+      font-family: var(--mono);
+      color: var(--soft);
+      text-align: right;
+    }
+    .tool.rosh { color: var(--amber); }
+    .track {
+      height: 11px;
+      background: var(--track);
+      border-radius: 999px;
       overflow: hidden;
+      border: 1px solid rgba(60, 43, 33, 0.7);
     }
-    a.chart:hover {
-      border-color: rgba(232, 156, 64, 0.55);
+    .fill {
+      height: 100%;
+      border-radius: 999px;
     }
-    .chart img {
+    .fill.mosh {
+      background: var(--mosh);
+    }
+    .fill.rosh {
+      background: linear-gradient(90deg, var(--accent), var(--amber));
+    }
+    .val {
+      font-size: 0.82rem;
+      font-family: var(--mono);
+      color: var(--muted);
+      text-align: right;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .val.rosh {
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    /* Share-of-mosh bar chart */
+    .share-rows {
+      display: flex;
+      flex-direction: column;
+      gap: 0.85rem;
+    }
+    .share-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.5rem;
+      margin-bottom: 0.32rem;
+    }
+    .share-meta {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 0.55rem;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .share-raw {
+      font-size: 0.8rem;
+      font-family: var(--mono);
+      color: var(--soft);
+    }
+    .share-pct {
+      font-size: 0.86rem;
+      font-family: var(--mono);
+      font-weight: 700;
+      color: var(--amber);
+      min-width: 2.3rem;
+      text-align: right;
+    }
+    .share-track {
+      height: 12px;
+      background: var(--track);
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid rgba(60, 43, 33, 0.7);
+      border-right: 2px dashed var(--mosh);
+    }
+    .share-foot {
+      margin-top: 0.5rem;
+      text-align: right;
+      font-size: 0.78rem;
+      color: var(--soft);
+    }
+
+    /* Inline SVG CDF chart */
+    .cdf-box {
+      background: var(--bg-deep);
+      border: 1px solid rgba(60, 43, 33, 0.85);
+      border-radius: 9px;
+      padding: 0.65rem 0.65rem 0.45rem;
+    }
+    .cdf-svg {
       display: block;
       width: 100%;
       height: auto;
     }
-    figcaption {
-      margin-top: 0.65rem;
-      font-size: 0.93rem;
+    .cdf-stats {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem 1.4rem;
+      margin-top: 0.75rem;
+      font-size: 0.85rem;
       color: var(--muted);
+      font-variant-numeric: tabular-nums;
     }
-    .zoom-hint {
-      display: none;
-      margin: -0.4rem 0 1.2rem;
-      font-size: 0.82rem;
+    .cdf-stats strong { color: var(--text); }
+    .cdf-stats .tag-rosh { color: var(--amber); font-family: var(--mono); font-weight: 600; margin-right: 0.3rem; }
+    .cdf-stats .tag-mosh { color: var(--soft); font-family: var(--mono); font-weight: 600; margin-right: 0.3rem; }
+
+    .plot-note {
+      margin: 0.75rem 0 0;
+      font-size: 0.79rem;
       color: var(--soft);
     }
-    @media (hover: none) and (max-width: 640px) {
-      .zoom-hint { display: block; }
-    }
     .note {
-      margin: 0;
+      margin: 0.25rem 0 0;
       font-size: 0.92rem;
       color: var(--soft);
     }
@@ -250,12 +427,18 @@
       }
       .hero p { font-size: 0.98rem; }
       section { padding-top: 1.6rem; }
-      figure { margin-bottom: 1.6rem; }
-      a.chart {
-        margin: 0 -0.45rem;
-        border-radius: 8px;
+      .bench {
+        padding: 1.05rem 1rem 1.15rem;
+        margin-bottom: 1.1rem;
       }
-      figcaption { font-size: 0.9rem; }
+      .bench-desc { font-size: 0.9rem; margin-bottom: 0.95rem; }
+      .row-sub { display: block; margin-left: 0; font-size: 0.8rem; }
+      .bar-line {
+        grid-template-columns: 2.5rem 1fr 4.1rem;
+        gap: 0.45rem;
+      }
+      .share-top { flex-wrap: wrap; }
+      .cdf-box { padding: 0.45rem 0.35rem 0.35rem; }
       pre { font-size: 0.8rem; padding: 0.9rem 0.95rem; }
     }
   </style>
@@ -345,52 +528,357 @@
 
   <section id="benchmarks">
     <h2>Benchmarks</h2>
-    <p class="zoom-hint">Tap any chart to open full size and pinch to zoom.</p>
 
-    <figure>
-      <a class="chart" href="charts/typing.svg" title="Open full size">
-        <img src="charts/typing.svg" alt="Keystroke echo latency comparing mosh and rosh">
-      </a>
-      <figcaption>
-        How long it takes after you press a key for the remote machine to respond, like moving around in vim, typing a password, or navigating a full-screen app.
-      </figcaption>
-    </figure>
+    <article class="bench">
+      <div class="bench-head">
+        <h3>Typing delay</h3>
+        <div class="legend" aria-hidden="true">
+          <span><i class="swatch mosh"></i>mosh</span>
+          <span><i class="swatch rosh"></i>rosh</span>
+        </div>
+      </div>
+      <p class="bench-desc">
+        Time from pressing a key until the remote machine answers, like moving around in vim or typing a password. Lower is better.
+      </p>
+      <div class="rows">
+        <div>
+          <div class="row-top">
+            <span class="row-label">Fast link <span class="row-sub">typical</span></span>
+            <span class="gain">6.8&times; faster</span>
+          </div>
+          <div class="pair">
+            <div class="bar-line">
+              <span class="tool">mosh</span>
+              <div class="track"><div class="fill mosh" style="width: 100%"></div></div>
+              <span class="val">9.7 ms</span>
+            </div>
+            <div class="bar-line">
+              <span class="tool rosh">rosh</span>
+              <div class="track"><div class="fill rosh" style="width: 14.8%"></div></div>
+              <span class="val rosh">1.4 ms</span>
+            </div>
+          </div>
+        </div>
 
-    <figure>
-      <a class="chart" href="charts/lossy.svg" title="Open full size">
-        <img src="charts/lossy.svg" alt="Full-screen redraw times on a 10% loss link for mosh and rosh">
-      </a>
-      <figcaption>
-        Opening a file or switching tmux windows on shaky Wi-Fi. When a packet drops, rosh only resends the missing piece instead of redrawing the whole screen from scratch.
-      </figcaption>
-    </figure>
+        <div>
+          <div class="row-top">
+            <span class="row-label">80 ms link <span class="row-sub">typical</span></span>
+            <span class="gain">6% less</span>
+          </div>
+          <div class="pair">
+            <div class="bar-line">
+              <span class="tool">mosh</span>
+              <div class="track"><div class="fill mosh" style="width: 100%"></div></div>
+              <span class="val">89.8 ms</span>
+            </div>
+            <div class="bar-line">
+              <span class="tool rosh">rosh</span>
+              <div class="track"><div class="fill rosh" style="width: 94.1%"></div></div>
+              <span class="val rosh">84.5 ms</span>
+            </div>
+          </div>
+        </div>
 
-    <figure>
-      <a class="chart" href="charts/bytes.svg" title="Open full size">
-        <img src="charts/bytes.svg" alt="Wire bytes used by rosh compared to mosh">
-      </a>
-      <figcaption>
-        How much data gets sent over your connection. rosh uses less on travel data and wakes your laptop's radio less often while idle. Dumping a huge log sends more by default because rosh keeps your scrollback (<code>--scrollback 0</code> turns that off).
-      </figcaption>
-    </figure>
+        <div>
+          <div class="row-top">
+            <span class="row-label">80 ms link, 10% loss <span class="row-sub">slowest 5%</span></span>
+            <span class="gain">3.1&times; faster</span>
+          </div>
+          <div class="pair">
+            <div class="bar-line">
+              <span class="tool">mosh</span>
+              <div class="track"><div class="fill mosh" style="width: 100%"></div></div>
+              <span class="val">274 ms</span>
+            </div>
+            <div class="bar-line">
+              <span class="tool rosh">rosh</span>
+              <div class="track"><div class="fill rosh" style="width: 32.3%"></div></div>
+              <span class="val rosh">88.6 ms</span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <p class="plot-note">Each row is on its own scale, starting from zero.</p>
+    </article>
 
-    <figure>
-      <a class="chart" href="charts/speed.svg" title="Open full size">
-        <img src="charts/speed.svg" alt="Startup time and output flood speed comparing mosh and rosh">
-      </a>
-      <figcaption>
-        How quickly a new shell opens after connecting, and how fast a million lines of build output finish without maxing out the remote CPU.
-      </figcaption>
-    </figure>
+    <article class="bench">
+      <div class="bench-head">
+        <h3>Full-screen redraws on a lossy link</h3>
+        <div class="legend" aria-hidden="true">
+          <span><i class="swatch mosh"></i>mosh</span>
+          <span><i class="swatch rosh"></i>rosh</span>
+        </div>
+      </div>
+      <p class="bench-desc">
+        Switching tmux windows or opening a file when 10% of packets are dropped. When a piece goes missing, rosh resends that piece instead of sending a fresh full screen.
+      </p>
+      <div class="cdf-box">
+        <svg class="cdf-svg" viewBox="0 0 560 232" role="img" aria-label="Redraw completion times across 72 full-screen redraws at 10% packet loss. 90% finish within 0.17 seconds on rosh versus 0.89 seconds on mosh.">
+          <!-- horizontal grid -->
+          <g stroke="#2c2019" stroke-width="1">
+            <line x1="44" y1="196" x2="540" y2="196"/>
+            <line x1="44" y1="151.5" x2="540" y2="151.5"/>
+            <line x1="44" y1="107" x2="540" y2="107"/>
+            <line x1="44" y1="62.5" x2="540" y2="62.5"/>
+            <line x1="44" y1="18" x2="540" y2="18"/>
+          </g>
+          <!-- axes -->
+          <g stroke="#543e30" stroke-width="1.2">
+            <line x1="44" y1="18" x2="44" y2="196"/>
+            <line x1="44" y1="196" x2="540" y2="196"/>
+          </g>
+          <!-- 90% reference line -->
+          <line x1="44" y1="35.8" x2="540" y2="35.8" stroke="#695140" stroke-width="1" stroke-dasharray="4 4"/>
+          <text x="538" y="31.5" text-anchor="end" fill="#947e6a" font-size="10.5" font-family="ui-monospace, Menlo, monospace">90% done</text>
 
-    <figure>
-      <a class="chart" href="charts/cellular.svg" title="Open full size">
-        <img src="charts/cellular.svg" alt="Typing latency on simulated LTE and two-bar cellular links">
-      </a>
-      <figcaption>
-        Tethering off your phone on a train or in a building where signal cuts out for a split second at a time. On weak two-bar signal rosh trades extra data for faster typing; switching networks and coming back from a dead link are about the same as mosh.
-      </figcaption>
-    </figure>
+          <!-- y ticks -->
+          <g fill="#947e6a" font-size="11" font-family="ui-monospace, Menlo, monospace" text-anchor="end">
+            <text x="38" y="200">0%</text>
+            <text x="38" y="155">25%</text>
+            <text x="38" y="111">50%</text>
+            <text x="38" y="66">75%</text>
+            <text x="38" y="22">100%</text>
+          </g>
+          <!-- x ticks -->
+          <g fill="#947e6a" font-size="11" font-family="ui-monospace, Menlo, monospace" text-anchor="middle">
+            <text x="44" y="213">0s</text>
+            <text x="168" y="213">0.4s</text>
+            <text x="292" y="213">0.8s</text>
+            <text x="416" y="213">1.2s</text>
+            <text x="540" y="213">1.6s</text>
+          </g>
+          <text x="292" y="229" text-anchor="middle" fill="#947e6a" font-size="11" font-family="system-ui, -apple-system, sans-serif">seconds until redraw is on screen</text>
+
+          <!-- mosh step curve (72 redraws) -->
+          <polyline fill="none" stroke="#856f5d" stroke-width="2" stroke-linejoin="round"
+            points="44.0,196.0 70.7,196.0 70.7,141.6 71.0,141.6 71.0,121.8 71.3,121.8 71.3,111.9 75.3,111.9 75.3,109.5 85.5,109.5 85.5,104.5 99.2,104.5 99.2,102.1 100.7,102.1 100.7,99.6 130.2,99.6 130.2,97.1 158.1,97.1 158.1,94.6 158.7,94.6 158.7,92.2 159.0,92.2 159.0,89.7 162.1,89.7 162.1,87.2 162.7,87.2 162.7,82.3 163.0,82.3 163.0,79.8 163.4,79.8 163.4,77.3 163.7,77.3 163.7,74.9 167.1,74.9 167.1,72.4 170.2,72.4 170.2,69.9 170.5,69.9 170.5,67.4 170.8,67.4 170.8,62.5 171.1,62.5 171.1,60.0 171.4,60.0 171.4,57.6 182.9,57.6 182.9,55.1 254.2,55.1 254.2,52.6 254.8,52.6 254.8,50.1 256.7,50.1 256.7,47.7 270.0,47.7 270.0,45.2 270.3,45.2 270.3,42.7 284.9,42.7 284.9,40.2 305.9,40.2 305.9,37.8 319.9,37.8 319.9,35.3 333.8,35.3 333.8,32.8 371.4,32.8 371.4,30.4 412.3,30.4 412.3,27.9 412.6,27.9 412.6,25.4 469.0,25.4 469.0,22.9 470.2,22.9 470.2,20.5 506.5,20.5 506.5,18.0 540.0,18.0"/>
+
+          <!-- rosh step curve (72 redraws) -->
+          <polyline fill="none" stroke="#e89c40" stroke-width="2.6" stroke-linejoin="round"
+            points="44.0,196.0 70.3,196.0 70.3,141.6 70.7,141.6 70.7,92.2 71.0,92.2 71.0,82.3 97.0,82.3 97.0,67.4 97.3,67.4 97.3,45.2 97.6,45.2 97.6,37.8 97.9,37.8 97.9,35.3 107.9,35.3 107.9,32.8 110.3,32.8 110.3,30.4 111.3,30.4 111.3,27.9 123.7,27.9 123.7,25.4 141.6,25.4 141.6,22.9 152.5,22.9 152.5,20.5 172.6,20.5 172.6,18.0 540.0,18.0"/>
+
+          <!-- 90% callout markers -->
+          <circle cx="97.9" cy="35.8" r="4" fill="#df642b" stroke="#f3eadc" stroke-width="1.5"/>
+          <circle cx="319.9" cy="35.8" r="3.6" fill="#856f5d" stroke="#130d0a" stroke-width="1.5"/>
+          <text x="106" y="48" fill="#e89c40" font-size="11" font-weight="600" font-family="ui-monospace, Menlo, monospace">0.17s</text>
+          <text x="328" y="49" fill="#bfa992" font-size="11" font-family="ui-monospace, Menlo, monospace">0.89s</text>
+        </svg>
+      </div>
+      <div class="cdf-stats">
+        <span><span class="tag-rosh">rosh</span>9 in 10 within <strong>0.17 s</strong>, worst 0.41 s</span>
+        <span><span class="tag-mosh">mosh</span>9 in 10 within <strong>0.89 s</strong>, worst 1.49 s</span>
+      </div>
+    </article>
+
+    <article class="bench">
+      <div class="bench-head">
+        <h3>Data sent over the wire</h3>
+      </div>
+      <p class="bench-desc">
+        Total traffic sent for the same work, as a share of what mosh sends. Dumping a huge log sends more by default because rosh keeps scrollback (<code>--scrollback 0</code> turns that off).
+      </p>
+      <div class="share-rows">
+        <div>
+          <div class="share-top">
+            <span class="row-label">Keystroke and response</span>
+            <span class="share-meta">
+              <span class="share-raw">125 vs 220 B</span>
+              <span class="share-pct">57%</span>
+            </span>
+          </div>
+          <div class="share-track"><div class="fill rosh" style="width: 57.0%"></div></div>
+        </div>
+
+        <div>
+          <div class="share-top">
+            <span class="row-label">Full-screen redraws (htop)</span>
+            <span class="share-meta">
+              <span class="share-raw">111 vs 196 kB</span>
+              <span class="share-pct">57%</span>
+            </span>
+          </div>
+          <div class="share-track"><div class="fill rosh" style="width: 56.7%"></div></div>
+        </div>
+
+        <div>
+          <div class="share-top">
+            <span class="row-label">Paging through a file</span>
+            <span class="share-meta">
+              <span class="share-raw">65 vs 113 kB</span>
+              <span class="share-pct">57%</span>
+            </span>
+          </div>
+          <div class="share-track"><div class="fill rosh" style="width: 57.5%"></div></div>
+        </div>
+
+        <div>
+          <div class="share-top">
+            <span class="row-label">Redraws at 10% loss</span>
+            <span class="share-meta">
+              <span class="share-raw">28.8 vs 93.4 kB</span>
+              <span class="share-pct">31%</span>
+            </span>
+          </div>
+          <div class="share-track"><div class="fill rosh" style="width: 30.8%"></div></div>
+        </div>
+
+        <div>
+          <div class="share-top">
+            <span class="row-label">A minute idle</span>
+            <span class="share-meta">
+              <span class="share-raw">0.67 vs 3.8 kB</span>
+              <span class="share-pct">18%</span>
+            </span>
+          </div>
+          <div class="share-track"><div class="fill rosh" style="width: 17.6%"></div></div>
+        </div>
+      </div>
+      <div class="share-foot">full track = mosh (100%)</div>
+    </article>
+
+    <article class="bench">
+      <div class="bench-head">
+        <h3>Startup and heavy output</h3>
+        <div class="legend" aria-hidden="true">
+          <span><i class="swatch mosh"></i>mosh</span>
+          <span><i class="swatch rosh"></i>rosh</span>
+        </div>
+      </div>
+      <p class="bench-desc">
+        How long a new session takes to open on a 40 ms link, and how long it takes to get through a million lines of output without pinning the server CPU.
+      </p>
+      <div class="rows">
+        <div>
+          <div class="row-top">
+            <span class="row-label">Startup <span class="row-sub">connect to first screen, 40 ms link</span></span>
+            <span class="gain">3.2&times; faster</span>
+          </div>
+          <div class="pair">
+            <div class="bar-line">
+              <span class="tool">mosh</span>
+              <div class="track"><div class="fill mosh" style="width: 100%"></div></div>
+              <span class="val">201 ms</span>
+            </div>
+            <div class="bar-line">
+              <span class="tool rosh">rosh</span>
+              <div class="track"><div class="fill rosh" style="width: 31.5%"></div></div>
+              <span class="val rosh">63.3 ms</span>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="row-top">
+            <span class="row-label">Million lines <span class="row-sub">time to last line</span></span>
+            <span class="gain">2.0&times; faster</span>
+          </div>
+          <div class="pair">
+            <div class="bar-line">
+              <span class="tool">mosh</span>
+              <div class="track"><div class="fill mosh" style="width: 100%"></div></div>
+              <span class="val">0.84 s</span>
+            </div>
+            <div class="bar-line">
+              <span class="tool rosh">rosh</span>
+              <div class="track"><div class="fill rosh" style="width: 48.8%"></div></div>
+              <span class="val rosh">0.41 s</span>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="row-top">
+            <span class="row-label">Million lines <span class="row-sub">server CPU</span></span>
+            <span class="gain">2.1&times; faster</span>
+          </div>
+          <div class="pair">
+            <div class="bar-line">
+              <span class="tool">mosh</span>
+              <div class="track"><div class="fill mosh" style="width: 100%"></div></div>
+              <span class="val">0.82 s</span>
+            </div>
+            <div class="bar-line">
+              <span class="tool rosh">rosh</span>
+              <div class="track"><div class="fill rosh" style="width: 47.6%"></div></div>
+              <span class="val rosh">0.39 s</span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <p class="plot-note">Each row is on its own scale, starting from zero.</p>
+    </article>
+
+    <article class="bench">
+      <div class="bench-head">
+        <h3>Over a phone connection</h3>
+        <div class="legend" aria-hidden="true">
+          <span><i class="swatch mosh"></i>mosh</span>
+          <span><i class="swatch rosh"></i>rosh</span>
+        </div>
+      </div>
+      <p class="bench-desc">
+        Typing over simulated LTE and a weak two-bar link with short dropouts. On two bars, rosh uses more bandwidth to stay responsive. Switching networks and recovering from a dead link are about the same as mosh.
+      </p>
+      <div class="rows">
+        <div>
+          <div class="row-top">
+            <span class="row-label">Good LTE <span class="row-sub">typical</span></span>
+            <span class="gain">10% less</span>
+          </div>
+          <div class="pair">
+            <div class="bar-line">
+              <span class="tool">mosh</span>
+              <div class="track"><div class="fill mosh" style="width: 100%"></div></div>
+              <span class="val">89.9 ms</span>
+            </div>
+            <div class="bar-line">
+              <span class="tool rosh">rosh</span>
+              <div class="track"><div class="fill rosh" style="width: 90.0%"></div></div>
+              <span class="val rosh">80.9 ms</span>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="row-top">
+            <span class="row-label">Good LTE <span class="row-sub">slowest 5%</span></span>
+            <span class="gain">1.2&times; faster</span>
+          </div>
+          <div class="pair">
+            <div class="bar-line">
+              <span class="tool">mosh</span>
+              <div class="track"><div class="fill mosh" style="width: 100%"></div></div>
+              <span class="val">114 ms</span>
+            </div>
+            <div class="bar-line">
+              <span class="tool rosh">rosh</span>
+              <div class="track"><div class="fill rosh" style="width: 86.3%"></div></div>
+              <span class="val rosh">98.6 ms</span>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="row-top">
+            <span class="row-label">Two bars <span class="row-sub">typical</span></span>
+            <span class="gain">7% less</span>
+          </div>
+          <div class="pair">
+            <div class="bar-line">
+              <span class="tool">mosh</span>
+              <div class="track"><div class="fill mosh" style="width: 100%"></div></div>
+              <span class="val">512 ms</span>
+            </div>
+            <div class="bar-line">
+              <span class="tool rosh">rosh</span>
+              <div class="track"><div class="fill rosh" style="width: 92.6%"></div></div>
+              <span class="val rosh">474 ms</span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <p class="plot-note">Each row is on its own scale, starting from zero.</p>
+    </article>
 
     <p class="note">
       The full suite (including mosh's own tests, ties, and forwarded streams) is in <code>BENCHMARKS.md</code>.
@@ -410,7 +898,7 @@ rosh --attach host</code></pre>
 
   <footer>
     <span>rosh &middot; GPL-3.0-or-later</span>
-    <span>Rust, no C dependencies</span>
+    <span>Written in Rust</span>
   </footer>
 
 </main>

@@ -37,7 +37,7 @@ macOS `poll` does not support terminals; ECN is Linux-only).
   roaming and sleep like the terminal does.
 * Alternate screen support (the shell's screen comes back after `vim`),
   DECSCUSR cursor shapes, DEC line drawing, OSC 52 up to 64 KB.
-* One self-contained binary per side. No Perl, protobuf, OpenSSL or locale
+* One binary per side. No Perl, protobuf, OpenSSL or locale
   requirements; ChaCha20-Poly1305 with 256-bit keys; the session key never
   leaves the client process.
 
@@ -158,7 +158,7 @@ nix develop -c cargo clippy --all-targets
 nix develop -c cargo run --release --example emubench
 ```
 
-Plain `cargo build --release` works too (Rust 2024 edition, no C dependencies).
+Plain `cargo build --release` works too (Rust 2024 edition; pure-Rust crates, no third-party C libraries).
 
 ## Layout
 
