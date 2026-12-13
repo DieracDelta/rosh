@@ -40,6 +40,14 @@ vte = { version = "0.15", default-features = false }
 lto = "thin"
 codegen-units = 1
 
+[profile.tiny]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
 [lints.rust]
 unsafe_code = "deny"
 rust_2018_idioms = { level = "deny", priority = -1 }

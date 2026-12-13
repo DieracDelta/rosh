@@ -37,9 +37,16 @@
       nixosModules.default = ./nixos-module.nix;
 
       # What the overlay gives, on this flake's nixpkgs.
-      packages = perSystem (pkgs: {
-        default = pkgs.rosh;
-      });
+      packages = perSystem (
+        pkgs:
+        {
+          default = pkgs.rosh;
+          tiny = pkgs.callPackage ./package.nix { optimizeSize = true; };
+        }
+        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          static = pkgs.pkgsStatic.callPackage ./package.nix { optimizeSize = true; };
+        }
+      );
 
       # The toolchain rosh is built with, and what goes with it.
       devShells = perSystem (pkgs: {
