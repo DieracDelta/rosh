@@ -377,6 +377,7 @@ impl DrawState {
 struct SavedScreen {
     rows: Vec<Rc<Row>>,
     cursor: SavedCursor,
+    kitty_graphics: super::kitty::KittyGraphicsState,
 }
 
 #[derive(Debug, Clone)]
@@ -387,6 +388,7 @@ pub struct Framebuffer {
     window_title: String,
     title_initialized: bool,
     clipboard: Option<Arc<str>>,
+    kitty_graphics: super::kitty::KittyGraphicsState,
     bell_count: u32,
     alt: Option<Box<SavedScreen>>,
     /// Record rows that scroll off the top of the primary screen.
@@ -404,6 +406,7 @@ impl PartialEq for Framebuffer {
             && self.window_title == x.window_title
             && self.icon_name == x.icon_name
             && self.clipboard == x.clipboard
+            && self.kitty_graphics == x.kitty_graphics
             && self.rows.len() == x.rows.len()
             && self
                 .rows
@@ -436,6 +439,7 @@ impl Framebuffer {
             window_title: String::new(),
             title_initialized: false,
             clipboard: None,
+            kitty_graphics: super::kitty::KittyGraphicsState::default(),
             bell_count: 0,
             alt: None,
             record_scrollback: false,
@@ -638,6 +642,7 @@ impl Framebuffer {
         self.window_title.clear();
         self.icon_name.clear();
         self.clipboard = None;
+        self.kitty_graphics.clear();
     }
 
     /// DECSTR: soft reset.
@@ -837,12 +842,14 @@ impl Framebuffer {
         self.alt = Some(Box::new(SavedScreen {
             rows: primary,
             cursor: self.ds.save.clone(),
+            kitty_graphics: std::mem::take(&mut self.kitty_graphics),
         }));
     }
 
     pub fn leave_alt_screen(&mut self, restore_cursor: bool) {
         if let Some(saved) = self.alt.take() {
             self.rows = saved.rows;
+            self.kitty_graphics = saved.kitty_graphics;
             if restore_cursor {
                 self.ds.save = saved.cursor;
                 self.ds.restore_cursor();
@@ -888,6 +895,17 @@ impl Framebuffer {
 
     pub fn set_clipboard(&mut self, s: &str) {
         self.clipboard = Some(Arc::from(s));
+    }
+
+    pub fn apply_kitty_graphics(&mut self, payload: &str) {
+        let row = self.ds.cursor_row();
+        let col = self.ds.cursor_col();
+        self.kitty_graphics.apply(row, col, payload);
+    }
+
+    #[must_use]
+    pub fn kitty_graphics(&self) -> &super::kitty::KittyGraphicsState {
+        &self.kitty_graphics
     }
 
     #[must_use]

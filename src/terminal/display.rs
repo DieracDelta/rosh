@@ -29,6 +29,8 @@ pub struct Display {
     pub has_bce: bool,
     /// Emit window title changes.
     pub has_title: bool,
+    /// Terminal supports Kitty graphics protocol APC sequences.
+    pub has_kitty_graphics: bool,
     /// Hide the cursor while drawing (a real terminal shows it moving
     /// around otherwise; an emulator fed whole updates does not need it).
     pub hide_cursor: bool,
@@ -42,11 +44,13 @@ impl Display {
             has_ech: true,
             has_bce: true,
             has_title: true,
+            has_kitty_graphics: true,
             hide_cursor: false,
         }
     }
 
-    /// Settings for a real local terminal, guessed from `$TERM`.
+    /// Settings for a real local terminal, guessed from `$TERM` and outer
+    /// terminal environment variables.
     #[must_use]
     pub fn for_term(term: &str) -> Self {
         let bce = [
@@ -62,10 +66,22 @@ impl Display {
         ]
         .iter()
         .any(|p| term.contains(p));
+        let lower = term.to_ascii_lowercase();
+        let term_program = std::env::var("TERM_PROGRAM")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let has_kitty_graphics = lower.contains("ghostty")
+            || lower.contains("kitty")
+            || lower.contains("wezterm")
+            || matches!(term_program.as_str(), "ghostty" | "kitty" | "wezterm")
+            || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("KITTY_WINDOW_ID").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WEZTERM_EXECUTABLE").is_some_and(|v| !v.is_empty());
         Self {
             has_ech: true,
             has_bce: bce,
             has_title: true,
+            has_kitty_graphics,
             hide_cursor: true,
         }
     }
@@ -178,6 +194,10 @@ impl Display {
                 frame.cursor_x = -1;
                 frame.cursor_y = -1;
             }
+        }
+
+        if self.has_kitty_graphics {
+            emit_kitty_graphics_diff(&mut frame, initialized, last, f);
         }
 
         if !initialized
@@ -554,6 +574,88 @@ fn cup(y: i64, x: i64) -> String {
     }
 }
 
+fn emit_kitty_graphics_diff(
+    frame: &mut FrameState,
+    initialized: bool,
+    last: &Framebuffer,
+    f: &Framebuffer,
+) {
+    let prev = last.kitty_graphics();
+    let curr = f.kitty_graphics();
+    if initialized && prev == curr {
+        return;
+    }
+    let emit_image = |frame: &mut FrameState, img: &super::kitty::KittyImage| {
+        frame.append_silent_move(img.row as i64, img.col as i64);
+        for chunk in &img.chunks {
+            frame.out.push_str("\x1b_");
+            frame.out.push_str(chunk);
+            frame.out.push_str("\x1b\\");
+        }
+        frame.cursor_x = -1;
+        frame.cursor_y = -1;
+    };
+
+    if !initialized {
+        if !curr.is_empty() {
+            frame.out.push_str(super::kitty::DELETE_ALL_SEQ);
+            for img in curr.images() {
+                emit_image(frame, img);
+            }
+        }
+        return;
+    }
+
+    if curr.is_empty() {
+        if !prev.is_empty() {
+            frame.out.push_str(super::kitty::DELETE_ALL_SEQ);
+        }
+        return;
+    }
+
+    // Find removed or replaced images from `prev`. If any removed/replaced
+    // image lacked an explicit Kitty image ID, fall back to delete-all + redraw.
+    let mut removed_ids = Vec::new();
+    let mut need_full_redraw = false;
+    for old in prev.images() {
+        let same = curr
+            .images()
+            .iter()
+            .find(|n| n.key == old.key)
+            .is_some_and(|n| n.row == old.row && n.col == old.col && n.chunks == old.chunks);
+        if !same {
+            if let Some(id) = old.explicit_id {
+                removed_ids.push(id);
+            } else {
+                need_full_redraw = true;
+                break;
+            }
+        }
+    }
+
+    if need_full_redraw {
+        frame.out.push_str(super::kitty::DELETE_ALL_SEQ);
+        for img in curr.images() {
+            emit_image(frame, img);
+        }
+        return;
+    }
+
+    for id in removed_ids {
+        let _ = write!(frame.out, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\");
+    }
+    for img in curr.images() {
+        let unchanged = prev
+            .images()
+            .iter()
+            .find(|o| o.key == img.key)
+            .is_some_and(|o| o.row == img.row && o.col == img.col && o.chunks == img.chunks);
+        if !unchanged {
+            emit_image(frame, img);
+        }
+    }
+}
+
 fn cuf(n: i64) -> String {
     if n == 1 {
         "\x1b[C".into()
@@ -751,5 +853,25 @@ mod tests {
         replay.resize(12, 3);
         feed(&mut replay, d.as_bytes());
         assert_eq!(replay.text(), b.text());
+    }
+
+    #[test]
+    fn kitty_graphics_roundtrip_over_wire_and_deletes_cleanly() {
+        let a = Framebuffer::new(20, 6);
+        let mut b = a.clone();
+        feed(
+            &mut b,
+            b"\x1b[2;3H\x1b_Ga=T,f=100,i=42,q=2,C=1,m=1;AAAA\x1b\\\x1b_Gm=0;BBBB\x1b\\",
+        );
+        assert_eq!(b.kitty_graphics().images().len(), 1);
+        check_roundtrip(&a, &b);
+
+        // Removing the image emits a targeted delete and round-trips cleanly.
+        let mut c = b.clone();
+        feed(&mut c, b"\x1b_Ga=d,d=I,i=42,q=2\x1b\\");
+        assert!(c.kitty_graphics().is_empty());
+        let diff = Display::for_wire().new_frame(true, &b, &c);
+        assert!(diff.contains("\x1b_Ga=d,d=A,q=2\x1b\\"), "{diff:?}");
+        check_roundtrip(&b, &c);
     }
 }
