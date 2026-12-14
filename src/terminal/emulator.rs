@@ -18,12 +18,32 @@ const BLANK_VISIBLE: u16 =
 pub const OSC_MAX: usize = 1 << 16;
 const TITLE_MAX: usize = 1024;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ApcScan {
+    #[default]
+    Ground,
+    SawEsc,
+    SawApc,
+    InKitty,
+    InKittyEsc,
+    DropKitty,
+    DropKittyEsc,
+}
+
 /// Escape-sequence parser state. Boxed: the OSC buffer is inline.
-pub struct Parser(Box<vte::Parser<OSC_MAX>>);
+pub struct Parser {
+    vte: Box<vte::Parser<OSC_MAX>>,
+    apc_state: ApcScan,
+    apc_buf: Vec<u8>,
+}
 
 impl Default for Parser {
     fn default() -> Self {
-        Self(Box::new(vte::Parser::new_with_size()))
+        Self {
+            vte: Box::new(vte::Parser::new_with_size()),
+            apc_state: ApcScan::Ground,
+            apc_buf: Vec::new(),
+        }
     }
 }
 
@@ -38,8 +58,100 @@ impl Parser {
     /// would send to the application (e.g. cursor position reports) are
     /// appended to `to_host`.
     pub fn feed(&mut self, fb: &mut Framebuffer, to_host: &mut Vec<u8>, bytes: &[u8]) {
-        let mut p = Performer { fb, to_host };
-        self.0.advance(&mut p, bytes);
+        let mut plain_start = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match self.apc_state {
+                ApcScan::Ground => {
+                    if b == 0x1b {
+                        if plain_start < i {
+                            let mut p = Performer { fb, to_host };
+                            self.vte.advance(&mut p, &bytes[plain_start..i]);
+                        }
+                        self.apc_state = ApcScan::SawEsc;
+                        plain_start = i + 1;
+                    }
+                }
+                ApcScan::SawEsc => {
+                    if b == b'_' {
+                        self.apc_state = ApcScan::SawApc;
+                        plain_start = i + 1;
+                    } else {
+                        let mut p = Performer { fb, to_host };
+                        self.vte.advance(&mut p, &[0x1b, b]);
+                        self.apc_state = ApcScan::Ground;
+                        plain_start = i + 1;
+                    }
+                }
+                ApcScan::SawApc => {
+                    if b == b'G' {
+                        self.apc_buf.clear();
+                        self.apc_buf.push(b'G');
+                        self.apc_state = ApcScan::InKitty;
+                        plain_start = i + 1;
+                    } else {
+                        let mut p = Performer { fb, to_host };
+                        self.vte.advance(&mut p, &[0x1b, b'_', b]);
+                        self.apc_state = ApcScan::Ground;
+                        plain_start = i + 1;
+                    }
+                }
+                ApcScan::InKitty => {
+                    if b == 0x1b {
+                        self.apc_state = ApcScan::InKittyEsc;
+                    } else if b == 0x18 || b == 0x1a {
+                        self.apc_buf.clear();
+                        self.apc_state = ApcScan::Ground;
+                    } else if self.apc_buf.len() < super::kitty::MAX_PAYLOAD_BYTES {
+                        self.apc_buf.push(b);
+                    } else {
+                        self.apc_buf.clear();
+                        self.apc_state = ApcScan::DropKitty;
+                    }
+                    plain_start = i + 1;
+                }
+                ApcScan::InKittyEsc => {
+                    if b == b'\\' {
+                        if let Ok(payload) = std::str::from_utf8(&self.apc_buf) {
+                            fb.apply_kitty_graphics(payload);
+                        }
+                        self.apc_buf.clear();
+                        self.apc_state = ApcScan::Ground;
+                    } else if b == 0x18 || b == 0x1a {
+                        self.apc_buf.clear();
+                        self.apc_state = ApcScan::Ground;
+                    } else {
+                        self.apc_buf.clear();
+                        self.apc_state = ApcScan::Ground;
+                        let mut p = Performer { fb, to_host };
+                        self.vte.advance(&mut p, &[0x1b, b]);
+                    }
+                    plain_start = i + 1;
+                }
+                ApcScan::DropKitty => {
+                    if b == 0x1b {
+                        self.apc_state = ApcScan::DropKittyEsc;
+                    } else if b == 0x18 || b == 0x1a {
+                        self.apc_state = ApcScan::Ground;
+                    }
+                    plain_start = i + 1;
+                }
+                ApcScan::DropKittyEsc => {
+                    if b == b'\\' || b == 0x18 || b == 0x1a {
+                        self.apc_state = ApcScan::Ground;
+                    } else {
+                        self.apc_state = ApcScan::DropKitty;
+                    }
+                    plain_start = i + 1;
+                }
+            }
+            i += 1;
+        }
+        if self.apc_state == ApcScan::Ground && plain_start < bytes.len() {
+            let mut p = Performer { fb, to_host };
+            self.vte.advance(&mut p, &bytes[plain_start..]);
+        }
     }
 }
 

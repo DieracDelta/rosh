@@ -624,7 +624,12 @@ pub fn run(key: &Key, servers: Vec<SocketAddr>, opts: ClientOptions) -> Result<E
     c.notifications.server_acked(now);
     let _ = c.output_frame(now);
     let _ = write_out(&format!(
-        "{}{}",
+        "{}{}{}",
+        if c.display.has_kitty_graphics {
+            crate::terminal::kitty::DELETE_ALL_SEQ
+        } else {
+            ""
+        },
         Display::close(),
         leave_seq(c.opts.scrollback)
     ));
@@ -918,7 +923,12 @@ impl Client {
 
     fn suspend(&mut self, raw: &RawMode) -> io::Result<()> {
         write_out(&format!(
-            "{}{}",
+            "{}{}{}",
+            if self.display.has_kitty_graphics {
+                crate::terminal::kitty::DELETE_ALL_SEQ
+            } else {
+                ""
+            },
             Display::close(),
             leave_seq(self.opts.scrollback)
         ))?;
