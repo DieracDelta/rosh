@@ -129,7 +129,7 @@ is not used or fetched for that; `inputs.rosh.inputs.nixpkgs.follows =
 
 ```nix
 {
-  inputs.rosh.url = "git+https://forgejo.desktop.restivo.me/jrestivo/rosh.git";
+  inputs.rosh.url = "github:DieracDelta/rosh";
   # nixpkgs.overlays = [ rosh.overlays.default ];
   # environment.systemPackages = [ pkgs.rosh ];
 }
