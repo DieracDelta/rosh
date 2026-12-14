@@ -17,12 +17,12 @@ pub struct Pty {
 }
 
 #[must_use]
-pub fn winsize(width: u16, height: u16) -> Winsize {
+pub fn winsize(width: u16, height: u16, xpixel: u16, ypixel: u16) -> Winsize {
     Winsize {
         ws_row: height,
         ws_col: width,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
+        ws_xpixel: xpixel,
+        ws_ypixel: ypixel,
     }
 }
 
@@ -67,7 +67,13 @@ fn open_master() -> io::Result<OwnedFd> {
 ///
 /// # Errors
 /// Fails if the pty cannot be set up or the program cannot be started.
-pub fn spawn(cmd: &SessionCommand, width: u16, height: u16) -> io::Result<Pty> {
+pub fn spawn(
+    cmd: &SessionCommand,
+    width: u16,
+    height: u16,
+    xpixel: u16,
+    ypixel: u16,
+) -> io::Result<Pty> {
     let master = open_master()?;
     grantpt(&master)?;
     unlockpt(&master)?;
@@ -83,7 +89,7 @@ pub fn spawn(cmd: &SessionCommand, width: u16, height: u16) -> io::Result<Pty> {
         t.input_modes |= InputModes::IUTF8;
         let _ = tcsetattr(&slave, OptionalActions::Now, &t);
     }
-    tcsetwinsize(&slave, winsize(width, height))?;
+    tcsetwinsize(&slave, winsize(width, height, xpixel, ypixel))?;
 
     let mut command = match &cmd.argv {
         Some(argv) if !argv.is_empty() => {
@@ -130,6 +136,15 @@ pub fn spawn(cmd: &SessionCommand, width: u16, height: u16) -> io::Result<Pty> {
     Ok(Pty { master, child })
 }
 
-pub fn resize(master: &OwnedFd, width: u16, height: u16) -> io::Result<()> {
-    Ok(tcsetwinsize(master, winsize(width, height))?)
+pub fn resize(
+    master: &OwnedFd,
+    width: u16,
+    height: u16,
+    xpixel: u16,
+    ypixel: u16,
+) -> io::Result<()> {
+    Ok(tcsetwinsize(
+        master,
+        winsize(width, height, xpixel, ypixel),
+    )?)
 }

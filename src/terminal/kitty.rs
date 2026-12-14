@@ -60,7 +60,9 @@ impl Eq for KittyGraphicsState {}
 struct Control<'a> {
     action: Option<&'a str>,
     delete: Option<&'a str>,
+    medium: Option<&'a str>,
     image_id: Option<u32>,
+    image_number: Option<u32>,
     more: bool,
     has_more_key: bool,
 }
@@ -76,7 +78,9 @@ fn parse_control(payload: &str) -> Option<Control<'_>> {
         match k {
             "a" => ctrl.action = Some(v),
             "d" => ctrl.delete = Some(v),
+            "t" => ctrl.medium = Some(v),
             "i" => ctrl.image_id = v.parse::<u32>().ok(),
+            "I" => ctrl.image_number = v.parse::<u32>().ok(),
             "m" => {
                 ctrl.has_more_key = true;
                 ctrl.more = v == "1";
@@ -85,6 +89,39 @@ fn parse_control(payload: &str) -> Option<Control<'_>> {
         }
     }
     Some(ctrl)
+}
+
+/// If `payload` is a Kitty graphics capability query (`a=q`), return the
+/// reply sequence to send back to the remote application. Only direct
+/// (`t=d`, the default) transmission works over rosh; file and shared-memory
+/// probes (`t=f`, `t=t`, `t=s`) are refused so tools like `kitten icat`
+/// automatically choose stream mode.
+#[must_use]
+pub fn query_reply(payload: &str) -> Option<String> {
+    let ctrl = parse_control(payload)?;
+    if ctrl.action != Some("q") {
+        return None;
+    }
+    let mut out = String::from("\x1b_G");
+    let mut sep = false;
+    if let Some(id) = ctrl.image_id {
+        use std::fmt::Write as _;
+        let _ = write!(out, "i={id}");
+        sep = true;
+    }
+    if let Some(num) = ctrl.image_number {
+        use std::fmt::Write as _;
+        if sep {
+            out.push(',');
+        }
+        let _ = write!(out, "I={num}");
+    }
+    if matches!(ctrl.medium, None | Some("d")) {
+        out.push_str(";OK\x1b\\");
+    } else {
+        out.push_str(";ENOTSUP:direct transmission only\x1b\\");
+    }
+    Some(out)
 }
 
 impl KittyGraphicsState {

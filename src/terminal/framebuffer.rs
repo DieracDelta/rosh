@@ -397,6 +397,12 @@ pub struct Framebuffer {
     /// Colors (OSC 10, 11, 12) reported by the client's terminal, used to
     /// answer applications' color queries. Not part of the displayed state.
     reported_colors: Option<Rc<[Option<String>; 3]>>,
+    /// Local terminal pixel dimensions `(xpixel, ypixel)` from `TIOCGWINSZ`,
+    /// used to answer `CSI 14 t` / `CSI 16 t` queries. Not displayed state.
+    pixel_size: (u16, u16),
+    /// Whether the client's terminal supports Kitty graphics (used to answer
+    /// Kitty `a=q` capability queries). Not displayed state.
+    kitty_graphics_capable: bool,
 }
 
 impl PartialEq for Framebuffer {
@@ -445,7 +451,28 @@ impl Framebuffer {
             record_scrollback: false,
             scrolled_off: Vec::new(),
             reported_colors: None,
+            pixel_size: (0, 0),
+            kitty_graphics_capable: false,
         }
+    }
+
+    /// Local terminal size in pixels `(width_px, height_px)`, or `(0, 0)` if unknown.
+    #[must_use]
+    pub const fn pixel_size(&self) -> (u16, u16) {
+        self.pixel_size
+    }
+
+    pub const fn set_pixel_size(&mut self, xpixel: u16, ypixel: u16) {
+        self.pixel_size = (xpixel, ypixel);
+    }
+
+    #[must_use]
+    pub const fn kitty_graphics_capable(&self) -> bool {
+        self.kitty_graphics_capable
+    }
+
+    pub const fn set_kitty_graphics_capable(&mut self, capable: bool) {
+        self.kitty_graphics_capable = capable;
     }
 
     /// Color `idx` (0 = foreground, 1 = background, 2 = cursor) as the

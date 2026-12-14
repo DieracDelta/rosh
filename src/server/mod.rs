@@ -190,7 +190,7 @@ struct Server<'a> {
     net: Transport<Complete, UserStream>,
     pty: Option<pty::Pty>,
     to_pty: VecDeque<u8>,
-    size: Option<(u16, u16)>,
+    size: Option<(u16, u16, u16, u16)>,
     last_remote_num: u64,
     last_remote_time: u64,
     mux: Mux,
@@ -443,10 +443,20 @@ impl Server<'_> {
                     had_input = true;
                     self.last_input = now;
                 }
-                UserEvent::Resize { width, height } => {
+                UserEvent::Resize {
+                    width,
+                    height,
+                    xpixel,
+                    ypixel,
+                } => {
                     if *width > 0 && *height > 0 {
-                        resized = Some((*width, *height));
+                        resized = Some((*width, *height, *xpixel, *ypixel));
                     }
+                }
+                UserEvent::Capabilities(caps) => {
+                    self.terminal
+                        .fb_mut()
+                        .set_kitty_graphics_capable(*caps & crate::user::CAP_KITTY_GRAPHICS != 0);
                 }
                 UserEvent::Channel(ev) => self.mux.handle(ev.clone()),
                 UserEvent::Keepalive(ms) => self.net.set_ack_interval(u64::from(*ms)),
@@ -459,12 +469,13 @@ impl Server<'_> {
                 }
             }
         }
-        if let Some((w, h)) = resized {
+        if let Some((w, h, xp, yp)) = resized {
             self.urgent = true;
-            self.size = Some((w, h));
+            self.size = Some((w, h, xp, yp));
             self.terminal.resize(w.into(), h.into());
+            self.terminal.fb_mut().set_pixel_size(xp, yp);
             if let Some(p) = &self.pty
-                && let Err(e) = pty::resize(&p.master, w, h)
+                && let Err(e) = pty::resize(&p.master, w, h, xp, yp)
             {
                 eprintln!("rosh-server: resize: {e}");
             }
@@ -475,7 +486,7 @@ impl Server<'_> {
             self.net.expedite();
         }
         if self.pty.is_none() && !self.opts.no_pty && !self.net.shutdown_in_progress() {
-            let (w, h) = self.size.unwrap_or((80, 24));
+            let (w, h, xp, yp) = self.size.unwrap_or((80, 24, 0, 0));
             let mut env = session_env(self.opts);
             if let Some(sock) = self.mux.agent_socket() {
                 env.push(("SSH_AUTH_SOCK".into(), sock.into()));
@@ -484,7 +495,7 @@ impl Server<'_> {
                 argv: self.opts.command.clone(),
                 env,
             };
-            match pty::spawn(&cmd, w, h) {
+            match pty::spawn(&cmd, w, h, xp, yp) {
                 Ok(p) => self.pty = Some(p),
                 Err(e) => {
                     let msg = format!("rosh-server: cannot start session: {e}\r\n");

@@ -109,6 +109,7 @@ impl Complete {
         self.input_history.clear();
         self.channel.clear();
         self.channel_base = 0;
+        self.fb.set_kitty_graphics_capable(false);
     }
 
     /// Append a channel event for the client.

@@ -146,12 +146,14 @@ impl Sim {
                             let echo = self.terminal.act_user(&b);
                             self.terminal.act_host(&echo);
                         }
-                        UserEvent::Resize { width, height } => {
+                        UserEvent::Resize { width, height, .. } => {
                             had_input = true;
                             self.terminal.resize(width.into(), height.into());
                         }
                         UserEvent::Keepalive(ms) => self.server.set_ack_interval(ms.into()),
-                        UserEvent::Channel(_) | UserEvent::Color { .. } => {}
+                        UserEvent::Channel(_)
+                        | UserEvent::Color { .. }
+                        | UserEvent::Capabilities(_) => {}
                     }
                 }
                 // Like the real server: only input frames get echo acks,

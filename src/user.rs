@@ -19,6 +19,8 @@ use crate::wire::{Reader, WireError, Writer};
 
 /// Upper bound on terminal dimensions accepted from the network.
 pub const MAX_DIMENSION: u16 = 4096;
+/// Client capability bit: local terminal displays Kitty graphics sequences.
+pub const CAP_KITTY_GRAPHICS: u8 = 1 << 0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserEvent {
@@ -26,6 +28,8 @@ pub enum UserEvent {
     Resize {
         width: u16,
         height: u16,
+        xpixel: u16,
+        ypixel: u16,
     },
     Channel(ChanEvent),
     /// The client asks the server to send heartbeats this often (ms).
@@ -35,6 +39,8 @@ pub enum UserEvent {
         idx: u8,
         value: String,
     },
+    /// Bitmask of local client terminal capabilities (`CAP_*`).
+    Capabilities(u8),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -49,6 +55,8 @@ const TAG_RESIZE: u8 = 1;
 const TAG_CHANNEL: u8 = 2;
 const TAG_KEEPALIVE: u8 = 3;
 const TAG_COLOR: u8 = 4;
+const TAG_RESIZE_PIXELS: u8 = 5;
+const TAG_CAPS: u8 = 6;
 
 impl UserStream {
     #[must_use]
@@ -74,7 +82,20 @@ impl UserStream {
     }
 
     pub fn push_resize(&mut self, width: u16, height: u16) {
-        self.events.push_back(UserEvent::Resize { width, height });
+        self.push_resize_pixels(width, height, 0, 0);
+    }
+
+    pub fn push_resize_pixels(&mut self, width: u16, height: u16, xpixel: u16, ypixel: u16) {
+        self.events.push_back(UserEvent::Resize {
+            width,
+            height,
+            xpixel,
+            ypixel,
+        });
+    }
+
+    pub fn push_capabilities(&mut self, caps: u8) {
+        self.events.push_back(UserEvent::Capabilities(caps));
     }
 
     pub fn push_color(&mut self, idx: u8, value: String) {
@@ -121,8 +142,26 @@ impl UserStream {
                 TAG_RESIZE => {
                     let width = r.varint_u16()?;
                     let height = r.varint_u16()?;
-                    out.push(UserEvent::Resize { width, height });
+                    out.push(UserEvent::Resize {
+                        width,
+                        height,
+                        xpixel: 0,
+                        ypixel: 0,
+                    });
                 }
+                TAG_RESIZE_PIXELS => {
+                    let width = r.varint_u16()?;
+                    let height = r.varint_u16()?;
+                    let xpixel = r.varint_u16()?;
+                    let ypixel = r.varint_u16()?;
+                    out.push(UserEvent::Resize {
+                        width,
+                        height,
+                        xpixel,
+                        ypixel,
+                    });
+                }
+                TAG_CAPS => out.push(UserEvent::Capabilities(r.u8()?)),
                 TAG_CHANNEL => out.push(UserEvent::Channel(ChanEvent::read(&mut r)?)),
                 TAG_COLOR => {
                     let idx = r.u8()?;
@@ -149,10 +188,26 @@ impl SyncState for UserStream {
                 UserEvent::Bytes(b) => {
                     w.u8(TAG_BYTES).bytes(b);
                 }
-                UserEvent::Resize { width, height } => {
-                    w.u8(TAG_RESIZE)
-                        .varint(u64::from(*width))
-                        .varint(u64::from(*height));
+                UserEvent::Resize {
+                    width,
+                    height,
+                    xpixel,
+                    ypixel,
+                } => {
+                    if *xpixel == 0 && *ypixel == 0 {
+                        w.u8(TAG_RESIZE)
+                            .varint(u64::from(*width))
+                            .varint(u64::from(*height));
+                    } else {
+                        w.u8(TAG_RESIZE_PIXELS)
+                            .varint(u64::from(*width))
+                            .varint(u64::from(*height))
+                            .varint(u64::from(*xpixel))
+                            .varint(u64::from(*ypixel));
+                    }
+                }
+                UserEvent::Capabilities(caps) => {
+                    w.u8(TAG_CAPS).u8(*caps);
                 }
                 UserEvent::Channel(ev) => {
                     w.u8(TAG_CHANNEL);
@@ -205,9 +260,27 @@ mod tests {
             vec![
                 UserEvent::Resize {
                     width: 80,
-                    height: 24
+                    height: 24,
+                    xpixel: 0,
+                    ypixel: 0,
                 },
                 UserEvent::Bytes(Arc::from(&b"\r"[..]))
+            ]
+        );
+        let mut p = UserStream::new();
+        p.push_resize_pixels(120, 40, 1200, 800);
+        p.push_capabilities(CAP_KITTY_GRAPHICS);
+        let pd = p.diff_from(&UserStream::new());
+        assert_eq!(
+            UserStream::parse_diff(&pd).expect("parse pixels"),
+            vec![
+                UserEvent::Resize {
+                    width: 120,
+                    height: 40,
+                    xpixel: 1200,
+                    ypixel: 800,
+                },
+                UserEvent::Capabilities(CAP_KITTY_GRAPHICS),
             ]
         );
         a.subtract(&snapshot);

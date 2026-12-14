@@ -114,7 +114,13 @@ impl Parser {
                 ApcScan::InKittyEsc => {
                     if b == b'\\' {
                         if let Ok(payload) = std::str::from_utf8(&self.apc_buf) {
-                            fb.apply_kitty_graphics(payload);
+                            if fb.kitty_graphics_capable()
+                                && let Some(reply) = super::kitty::query_reply(payload)
+                            {
+                                to_host.extend_from_slice(reply.as_bytes());
+                            } else {
+                                fb.apply_kitty_graphics(payload);
+                            }
                         }
                         self.apc_buf.clear();
                         self.apc_state = ApcScan::Ground;
@@ -805,6 +811,34 @@ impl vte::Perform for Performer<'_> {
                 }
                 _ => {}
             },
+            ([], 't') => match p.raw(0) {
+                14 => {
+                    let (xp, yp) = fb.pixel_size();
+                    if xp > 0 && yp > 0 {
+                        self.to_host
+                            .extend_from_slice(format!("\x1b[4;{yp};{xp}t").as_bytes());
+                    }
+                }
+                16 => {
+                    let (xp, yp) = fb.pixel_size();
+                    let w = u16::try_from(fb.width()).unwrap_or(0);
+                    let h = u16::try_from(fb.height()).unwrap_or(0);
+                    if xp > 0 && yp > 0 && w > 0 && h > 0 {
+                        let cw = xp / w;
+                        let ch = yp / h;
+                        if cw > 0 && ch > 0 {
+                            self.to_host
+                                .extend_from_slice(format!("\x1b[6;{ch};{cw}t").as_bytes());
+                        }
+                    }
+                }
+                18 => {
+                    let (w, h) = (fb.width(), fb.height());
+                    self.to_host
+                        .extend_from_slice(format!("\x1b[8;{h};{w}t").as_bytes());
+                }
+                _ => {}
+            },
             ([], 'c') => self.to_host.extend_from_slice(b"\x1b[?62c"),
             ([b'>'], 'c') => self.to_host.extend_from_slice(b"\x1b[>1;10;0c"),
             ([b'!'], 'p') => fb.soft_reset(),
@@ -1172,5 +1206,32 @@ mod tests {
         }
         fb.resize(1, 1);
         p.feed(&mut fb, &mut out, "中x\u{301}".as_bytes());
+    }
+
+    #[test]
+    fn pixel_size_and_kitty_query_replies() {
+        let mut fb = Framebuffer::new(80, 24);
+        let mut p = Parser::default();
+        let mut out = Vec::new();
+        // Without pixel dimensions or Kitty capability, 14t/16t and a=q stay silent.
+        p.feed(
+            &mut fb,
+            &mut out,
+            b"\x1b[14t\x1b[16t\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\",
+        );
+        assert!(out.is_empty());
+
+        fb.set_pixel_size(800, 480);
+        fb.set_kitty_graphics_capable(true);
+        p.feed(
+            &mut fb,
+            &mut out,
+            b"\x1b[14t\x1b[16t\x1b[18t\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b_Gi=32,a=q,t=t,s=1,v=1;AAAA\x1b\\",
+        );
+        assert_eq!(
+            out,
+            b"\x1b[4;480;800t\x1b[6;20;10t\x1b[8;24;80t\x1b_Gi=31;OK\x1b\\\x1b_Gi=32;ENOTSUP:direct transmission only\x1b\\"
+        );
+        assert!(fb.kitty_graphics().is_empty());
     }
 }

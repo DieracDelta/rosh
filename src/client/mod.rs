@@ -321,11 +321,13 @@ impl Drop for RawMode {
     }
 }
 
-fn window_size() -> (u16, u16) {
+fn window_size() -> (u16, u16, u16, u16) {
     match tcgetwinsize(io::stdout().as_fd()) {
-        Ok(ws) if ws.ws_col > 0 && ws.ws_row > 0 => (ws.ws_col, ws.ws_row),
+        Ok(ws) if ws.ws_col > 0 && ws.ws_row > 0 => {
+            (ws.ws_col, ws.ws_row, ws.ws_xpixel, ws.ws_ypixel)
+        }
         // Not a tty or a 0x0 pty (mosh #1386): pick something sane.
-        _ => (80, 24),
+        _ => (80, 24, 0, 0),
     }
 }
 
@@ -393,8 +395,9 @@ pub fn run(key: &Key, servers: Vec<SocketAddr>, opts: ClientOptions) -> Result<E
     let signals = sys::Signals::new(&[SIGWINCH, SIGTERM, SIGINT, SIGHUP, SIGCONT])?;
     let raw = RawMode::enter().context("stdin must be a terminal")?;
     let now = sys::now_ms();
-    let (w, h) = window_size();
+    let (w, h, xp, yp) = window_size();
     let term = std::env::var("TERM").unwrap_or_default();
+    let display = Display::for_term(&term);
 
     let mut conn = Connection::new_client(key, server);
     if let Some(sz) = opts.datagram_size {
@@ -407,7 +410,11 @@ pub fn run(key: &Key, servers: Vec<SocketAddr>, opts: ClientOptions) -> Result<E
         now,
     );
     net.set_send_delay(0);
-    net.current_state_mut().push_resize(w, h);
+    net.current_state_mut().push_resize_pixels(w, h, xp, yp);
+    if display.has_kitty_graphics {
+        net.current_state_mut()
+            .push_capabilities(crate::user::CAP_KITTY_GRAPHICS);
+    }
 
     let mut notifications = NotificationEngine::new(now);
     if let Some(k) = opts.escape_key {
@@ -439,7 +446,7 @@ pub fn run(key: &Key, servers: Vec<SocketAddr>, opts: ClientOptions) -> Result<E
         sockets: Sockets::new(servers, now)?,
         opts,
         net,
-        display: Display::for_term(&term),
+        display,
         local: Framebuffer::new(w.into(), h.into()),
         predictions,
         notifications,
@@ -943,10 +950,12 @@ impl Client {
     }
 
     fn resize(&mut self) {
-        let (w, h) = window_size();
+        let (w, h, xp, yp) = window_size();
         self.term_rows = h;
         if !self.net.shutdown_in_progress() {
-            self.net.current_state_mut().push_resize(w, h);
+            self.net
+                .current_state_mut()
+                .push_resize_pixels(w, h, xp, yp);
         }
         self.predictions.reset();
     }
