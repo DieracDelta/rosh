@@ -1,4 +1,0 @@
-Cell = 24 bytes, Renditions = 10
-emulate 16 MB (scrollback 0): 445.345365ms = 38 MB/s
-emulate 16 MB (scrollback 500): 693.321658ms = 24 MB/s
-2000 full-screen diffs: 431.830517ms (16511 KB)

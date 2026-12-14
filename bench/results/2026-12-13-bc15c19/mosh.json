@@ -3,32 +3,32 @@
   "mosh": [
    {
     "response_ms": {
-     "median": 153.8,
-     "p95": 621.1,
-     "worst": 973.8
+     "median": 152.8,
+     "p95": 593.0,
+     "worst": 945.6
     },
-    "mean_ms": 242.1,
-    "stddev_ms": 172.8,
+    "mean_ms": 231.5,
+    "stddev_ms": 161.8,
     "never": 0
    },
    {
     "response_ms": {
      "median": 151.8,
-     "p95": 515.7,
-     "worst": 965.4
+     "p95": 571.1,
+     "worst": 948.5
     },
-    "mean_ms": 225.3,
-    "stddev_ms": 160.8,
+    "mean_ms": 229.5,
+    "stddev_ms": 166.7,
     "never": 0
    },
    {
     "response_ms": {
-     "median": 160.0,
-     "p95": 582.9,
-     "worst": 973.7
+     "median": 150.8,
+     "p95": 516.0,
+     "worst": 945.6
     },
-    "mean_ms": 240.1,
-    "stddev_ms": 165.0,
+    "mean_ms": 220.3,
+    "stddev_ms": 157.0,
     "never": 0
    }
   ],
@@ -37,30 +37,30 @@
     "response_ms": {
      "median": 101.6,
      "p95": 304.8,
-     "worst": 426.7
+     "worst": 428.7
     },
-    "mean_ms": 138.6,
-    "stddev_ms": 76.2,
+    "mean_ms": 132.3,
+    "stddev_ms": 72.2,
     "never": 0
    },
    {
     "response_ms": {
      "median": 101.6,
-     "p95": 304.8,
-     "worst": 427.8
+     "p95": 304.9,
+     "worst": 405.9
     },
     "mean_ms": 131.8,
-    "stddev_ms": 71.2,
+    "stddev_ms": 70.0,
     "never": 0
    },
    {
     "response_ms": {
      "median": 101.6,
-     "p95": 304.8,
-     "worst": 426.7
+     "p95": 304.7,
+     "worst": 373.8
     },
-    "mean_ms": 130.9,
-    "stddev_ms": 70.1,
+    "mean_ms": 133.0,
+    "stddev_ms": 70.6,
     "never": 0
    }
   ]
@@ -72,7 +72,7 @@
     "response_ms": {
      "median": 0.1,
      "p95": 0.5,
-     "worst": 616.5
+     "worst": 616.8
     },
     "mean_ms": 19.6
    },
@@ -80,7 +80,7 @@
     "shown_at_once": 0.95,
     "response_ms": {
      "median": 0.1,
-     "p95": 0.5,
+     "p95": 0.4,
      "worst": 616.5
     },
     "mean_ms": 19.6
@@ -90,7 +90,7 @@
     "response_ms": {
      "median": 0.1,
      "p95": 0.6,
-     "worst": 616.6
+     "worst": 616.7
     },
     "mean_ms": 19.6
    }
@@ -100,17 +100,8 @@
     "shown_at_once": 0.95,
     "response_ms": {
      "median": 0.1,
-     "p95": 0.3,
+     "p95": 0.4,
      "worst": 501.7
-    },
-    "mean_ms": 18.3
-   },
-   {
-    "shown_at_once": 0.95,
-    "response_ms": {
-     "median": 0.1,
-     "p95": 0.3,
-     "worst": 501.6
     },
     "mean_ms": 18.3
    },
@@ -119,7 +110,16 @@
     "response_ms": {
      "median": 0.1,
      "p95": 0.4,
-     "worst": 501.7
+     "worst": 501.8
+    },
+    "mean_ms": 18.3
+   },
+   {
+    "shown_at_once": 0.95,
+    "response_ms": {
+     "median": 0.1,
+     "p95": 0.7,
+     "worst": 501.8
     },
     "mean_ms": 18.3
    }

@@ -12,7 +12,7 @@ python3 -I bench/compare.py --mosh /nix/store/...-mosh-1.4.0/bin \
     --rosh target/release --repeat 3 --json results.json
 ```
 
-Results: median of 3 runs, rosh at `574c15c` (built with rustc 1.98.1),
+Results: median of 3 runs, rosh at `bc15c19` (built with rustc 1.98.1),
 mosh 1.4.0 (nixpkgs), on an AMD Ryzen 9 5950X running Linux 7.3, with 8
 CPUs reserved for each benchmark while it ran (`bench/run.sh`). The run is
 in [`bench/results`](bench/results), and `bench/charts.py` draws the
@@ -31,26 +31,26 @@ charts from it, as TikZ (the `.tex` of each is beside its `.svg` in
 
 | Workload | Metric | mosh 1.4 | rosh |
 |---|---|---|---|
-| typing | key-to-echo latency, median (p95) | 9.7 ms (9.7) | **1.4 ms (1.5)** |
-| typing | bytes per keystroke, up / down | 107 / 113 | **61 / 64** |
+| typing | key-to-echo latency, median (p95) | 9.7 ms (9.8) | **1.4 ms (1.5)** |
+| typing | bytes per keystroke, up / down | 106 / 113 | **61 / 64** |
 | typing, 80 ms RTT | key-to-echo latency, median (p95) | 89.8 ms (90.8) | **84.5 ms (88.5)** |
-| typing, 80 ms RTT, 10% loss | key-to-echo latency, median (p95), slowest | 90.7 ms (274), 472 | **84.5 ms (88.6), 268** |
+| typing, 80 ms RTT, 10% loss | key-to-echo latency, median (p95), slowest | 90.7 ms (274), 471 | **84.5 ms (88.5), 267** |
 | typing, 80 ms RTT, 10% loss | bytes per keystroke, up / down | 120 / 241 | 119 / **196** |
-| typing, 60 ms RTT, local echo | bytes per keystroke, up / down | 110 / 118 | **67 / 67** |
-| startup, 40 ms RTT | connect to first screen | 201 ms | **63 ms** |
-| flood (`seq 1 1000000`) | time to last line | 0.84 s | **0.41 s** |
-| flood | server CPU | 0.82 s | **0.39 s** |
-| flood | datagrams down | 44 | **17** |
-| flood | bytes down | 11.7 kB | 15.7 kB with scrollback; **2.6 kB** without |
+| typing, 60 ms RTT, local echo | bytes per keystroke, up / down | 109 / 118 | **67 / 67** |
+| startup, 40 ms RTT | connect to first screen | 201 ms | **64 ms** |
+| flood (`seq 1 1000000`) | time to last line | 0.88 s | **0.40 s** |
+| flood | server CPU | 0.85 s | **0.39 s** |
+| flood | datagrams down | 46 | **17** |
+| flood | bytes down | 12.6 kB | 15.8 kB with scrollback; **2.7 kB** without |
 | redraw (full-screen, 20 fps, 6 s) | bytes down | 196 kB | **111 kB** |
-| redraw | server / client CPU | 0.11 / 0.08 s | **0.05 / 0.03 s** |
-| paging (`less`, 60 pages) | bytes down / up | 113 / 6.3 kB | **65 / 3.6 kB** |
+| redraw | server / client CPU | 0.11 / 0.08 s | **0.04 / 0.03 s** |
+| paging (`less`, 60 pages) | bytes down / up | 113 / 6.2 kB | **66 / 3.6 kB** |
 | idle (second minute) | datagrams / bytes per minute | 40 / 3.8 kB | **12 / 0.7 kB** |
-| lossy (10% loss, 40 ms, 200 kB/s; 72 noisy full redraws) | time to a frame, median / 90th percentile / worst | 0.13 / 0.89 / 1.49 s | **0.09 / 0.17 / 0.41 s** |
-| lossy | bytes down per 3 redraws | 93 kB | **29 kB** |
+| lossy (10% loss, 40 ms, 200 kB/s; 72 noisy full redraws) | time to a frame, median / 90th percentile / worst | 0.13 / 0.89 / 1.51 s | **0.09 / 0.17 / 0.41 s** |
+| lossy | bytes down per 3 redraws | 76 kB | **29 kB** |
 | slow (512 kbit/s, 100 ms, 8-packet queue) | time to each frame | 0.22 / 0.22 / 0.22 s | 0.22 / 0.22 / 0.22 s |
 | ecn (200 updates/s, 20 ms RTT) | frames/s, unmarked / CE-marked | 50 / 4 | 50 / 4 |
-| ecn | kB/s down, unmarked / CE-marked | 9.1 / 1.4 | **6.6 / 1.2** |
+| ecn | kB/s down, unmarked / CE-marked | 9.2 / 1.5 | **6.6 / 1.2** |
 
 In one line: about 7x lower echo latency on a fast link and a faster echo
 on a long one, an echo that hardly notices 10% loss (the 95th percentile
@@ -58,15 +58,15 @@ is 89 ms where mosh's is 274 ms), 3x faster startup, 40% fewer bytes per
 keystroke, about half the server CPU and time for output floods, 40%
 fewer bytes for redraws and paging, a third of the idle datagrams, and on
 a lossy link nine redraws in ten within 0.17 s where mosh needs 0.89 s,
-for less than a third of the bytes.
+for less than two-fifths of the bytes.
 
 Where rosh is not ahead:
 
 * **flood, bytes**: rosh also sends the lines that scrolled off the
   screen, for the client's scrollback, which mosh does not have. Without
-  it (`--scrollback 0`) rosh sends a fifth of mosh's bytes.
-* **lossy**: of the 72 redraws rosh was faster than mosh on 38, level
-  with it (within 2 ms) on 28, and slower on 6: redraws that lost a
+  it (`--scrollback 0`) rosh sends about a fifth of mosh's bytes.
+* **lossy**: of the 72 redraws rosh was faster than mosh on 41, level
+  with it (within 2 ms) on 25, and slower on 6: redraws that lost a
   datagram before the link was known to be lossy, where mosh's lost
   none.
 * **slow**, **roam**, and the frame rate under **ecn** marks are ties.
@@ -130,10 +130,10 @@ fall from 50 to 4 frames/s under CE marks.
 
 ## Other measurements
 
-* `cargo run --release --example emubench`: terminal emulation at about 38
+* `cargo run --release --example emubench`: terminal emulation at about 37
   MB/s (24 MB/s with local scrollback), 2000 full-screen diffs in about
-  430 ms.
-* Forwarding (`-L`) over SSP: 141 MB/s on loopback, 16.3 MB/s at 50 ms RTT.
+  426 ms.
+* Forwarding (`-L`) over SSP: 137 MB/s on loopback, 16.5 MB/s at 50 ms RTT.
 * `tests/net_fuzz.rs` (deterministic network fuzzing, see DESIGN.md) runs
   3000 seeded hostile-network sessions in about 43 s
   (`ROSH_FUZZ_SEEDS=3000`; 48 by default).
@@ -150,10 +150,10 @@ above does not, in the same run.
 mosh has one benchmark program (`src/examples/benchmark.cc`: for each
 keystroke, predict its echo, lay it over the screen, compute the output);
 `examples/predictbench.rs` is the same loop on rosh's client: 38 µs
-against 21 µs a keystroke (rustc 1.98.1; 19 µs on 1.99.0). The mosh paper
+against 22 µs a keystroke (rustc 1.98.1; 19 µs on 1.99.0). The mosh paper
 tested loss with 100 ms of round trip and 29% of datagrams lost each way,
-no local echo: here mosh's median is 154 ms (mean 240, 95th percentile
-583) and rosh's 102 ms (mean 132, 95th percentile 305). Its other result,
+no local echo: here mosh's median is 152 ms (mean 230, 95th percentile
+571) and rosh's 102 ms (mean 132, 95th percentile 305). Its other result,
 how many keystrokes show at once over half a second of round trip, comes
 out the same for both (95%; its traces of real typing are not published,
 so the typing is made up).
@@ -169,15 +169,15 @@ fade every few seconds, 320 kbit/s).
 
 | Workload | Metric | mosh 1.4 | rosh |
 |---|---|---|---|
-| typing, LTE | key-to-echo, median / p95 / slowest | 89.9 / 114 / 715 ms | **80.9 / 98.6 / 364 ms** |
-| typing, LTE | bytes per keystroke, up / down | 121 / 224 | 125 / **159** |
-| typing, two bars | key-to-echo, median / p95 / slowest | 512 / 931 / 1753 ms | **474** / 1107 / 1776 ms |
-| typing, two bars | bytes per keystroke, up / down | 195 / 223 | 251 / 251 |
-| agent output, LTE | screen age, median / p95 | 182 / 300 ms | **179 / 293 ms** |
+| typing, LTE | key-to-echo, median / p95 / slowest | 89.8 / 114 / 716 ms | **81.0 / 98.5 / 366 ms** |
+| typing, LTE | bytes per keystroke, up / down | 121 / 225 | **110 / 166** |
+| typing, two bars | key-to-echo, median / p95 / slowest | 520 / 929 / 2231 ms | **473** / 956 / **1776 ms** |
+| typing, two bars | bytes per keystroke, up / down | 195 / 222 | 251 / 245 |
+| agent output, LTE | screen age, median / p95 | 183 / 301 ms | **180 / 293 ms** |
 | agent output, LTE | kB/s down | 4.5 | **3.4** |
-| agent output, two bars | screen age, median / p95 | 485 / 1137 ms | 494 / **1118 ms** |
-| agent output, two bars | quarter-second marks never shown, of about 190 | 39 | **26** |
-| link gone for 2, 10, 30 s | fresh screen after it returns (median of 6 / 4 / 2 outages) | 75 / 76 / 80 ms | **68** / 78 / **68 ms** |
+| agent output, two bars | screen age, median / p95 | 470 / 1028 ms | 493 / 1080 ms |
+| agent output, two bars | quarter-second marks never shown, of about 190 | 30 | **24** |
+| link gone for 2, 10, 30 s | fresh screen after it returns (median of 6 / 4 / 2 outages) | 75 / 75 / 61 ms | **70** / 88 / 73 ms |
 | client's address changes | longest the screen stood still (median of 6 roams) | 124 ms | 124 ms |
 
 On two bars rosh's typical echo is sooner and its tail varies with where
@@ -185,8 +185,8 @@ keystrokes land relative to the fades; it spends more bytes there, on the
 second copies of keystrokes and echoes. An agent's output (prose arriving
 in bursts, a status line, blocks of tool output) is measured by how old
 what is on screen is as time goes by, so skipped frames count: rosh is
-fresher on LTE for fewer bytes, and level on two bars with a third fewer
-skipped marks and 20% fewer bytes. After an outage or an address change
+fresher on LTE for fewer bytes, and close on two bars with a fifth fewer
+skipped marks and 25% fewer bytes. After an outage or an address change
 both recover within a tenth of a second.
 
 ### Streams
@@ -199,17 +199,17 @@ comparison is with the link's own one-way delay.
 
 | Stream | Link | Arrives after, median / p95 | On the wire |
 |---|---|---|---|
-| speech codec, 240 bytes every 60 ms | LTE | 41 / 50 ms (the link: about 40) | 6.2 kB/s for 4.0 |
-| speech codec | two bars | 249 / 728 ms (the link: about 225) | 6.0 kB/s for 4.0 |
+| speech codec, 240 bytes every 60 ms | LTE | 41 / 50 ms (the link: about 40) | 6.1 kB/s for 4.0 |
+| speech codec | two bars | 247 / 716 ms (the link: about 225) | 6.1 kB/s for 4.0 |
 | 24 kHz PCM as base64 JSON, 16 kB every 250 ms | clean, 80 ms RTT | 41 / 41 ms | 51 kB/s for 64 |
 | PCM | LTE | 56 / 142 ms (down: 56 / 59) | 64 kB/s for 64 |
-| PCM | two bars | does not keep up: 8.3 s late | 23 kB/s for 64 |
+| PCM | two bars | does not keep up: 8.8 s late | 23 kB/s for 64 |
 
 A stream the link can carry arrives at the link's own pace. PCM at 512
 kbit/s over a 320 kbit/s link still cannot keep up in real time, but
 delivery-rate pacing and channel budgeting keep wire traffic below the
 link's capacity instead of flooding it (23 kB/s against 190 kB/s before,
-cutting median lag from 19 s to 8.3 s).
+cutting median lag from 19 s to 8.8 s).
 
 ## Caveats
 

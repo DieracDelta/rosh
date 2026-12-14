@@ -1,0 +1,8 @@
+    Finished `release` profile [optimized] target(s) in 0.02s
+     Running tests/net_fuzz.rs (target/release/deps/net_fuzz-163285bc624e83ba)
+
+running 1 test
+test protocol_survives_hostile_networks ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 43.04s
+

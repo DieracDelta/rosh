@@ -3,65 +3,65 @@
   "mosh": [
    {
     "echo_ms": {
-     "median": 89.4,
+     "median": 89.6,
      "p95": 113.9,
-     "worst": 714.9
+     "worst": 713.1
     },
     "never": 0,
     "up_bytes_per_key": 120.5,
-    "down_bytes_per_key": 224.0
+    "down_bytes_per_key": 224.2
+   },
+   {
+    "echo_ms": {
+     "median": 89.8,
+     "p95": 113.0,
+     "worst": 715.5
+    },
+    "never": 0,
+    "up_bytes_per_key": 119.9,
+    "down_bytes_per_key": 224.8
    },
    {
     "echo_ms": {
      "median": 89.9,
-     "p95": 114.2,
-     "worst": 714.8
+     "p95": 133.4,
+     "worst": 717.9
     },
     "never": 0,
-    "up_bytes_per_key": 120.5,
-    "down_bytes_per_key": 225.4
-   },
-   {
-    "echo_ms": {
-     "median": 89.9,
-     "p95": 117.9,
-     "worst": 702.8
-    },
-    "never": 0,
-    "up_bytes_per_key": 121.0,
-    "down_bytes_per_key": 224.0
+    "up_bytes_per_key": 121.4,
+    "down_bytes_per_key": 224.5
    }
   ],
   "rosh": [
    {
     "echo_ms": {
-     "median": 80.7,
-     "p95": 98.6,
-     "worst": 364.8
+     "median": 81.0,
+     "p95": 98.5,
+     "worst": 366.4
     },
     "never": 0,
-    "up_bytes_per_key": 124.1,
-    "down_bytes_per_key": 158.8
+    "up_bytes_per_key": 108.8,
+    "down_bytes_per_key": 166.4
    },
    {
     "echo_ms": {
-     "median": 80.9,
+     "median": 81.0,
      "p95": 98.6,
      "worst": 363.9
     },
     "never": 0,
-    "up_bytes_per_key": 125.3,
-    "down_bytes_per_key": 158.9
+    "up_bytes_per_key": 109.7,
+    "down_bytes_per_key": 167.0
    },
    {
     "echo_ms": {
      "median": 81.0,
      "p95": 98.5,
-     "worst": 362.9
+     "worst": 366.8
     },
     "never": 0,
-    "up_bytes_per_key": 125.2,
-    "down_bytes_per_key": 159.0
+    "up_bytes_per_key": 127.0,
+    "down_bytes_per_key": 159.1
    }
   ]
  },
@@ -69,65 +69,65 @@
   "mosh": [
    {
     "echo_ms": {
-     "median": 523.3,
-     "p95": 1337.4,
-     "worst": 2233.4
+     "median": 519.5,
+     "p95": 848.1,
+     "worst": 2497.9
     },
     "never": 0,
-    "up_bytes_per_key": 194.7,
-    "down_bytes_per_key": 228.7
+    "up_bytes_per_key": 195.6,
+    "down_bytes_per_key": 222.2
    },
    {
     "echo_ms": {
-     "median": 511.6,
-     "p95": 763.8,
-     "worst": 1698.2
+     "median": 512.8,
+     "p95": 929.4,
+     "worst": 1753.2
     },
     "never": 0,
-    "up_bytes_per_key": 195.7,
-    "down_bytes_per_key": 222.4
+    "up_bytes_per_key": 190.7,
+    "down_bytes_per_key": 220.2
    },
    {
     "echo_ms": {
-     "median": 511.7,
-     "p95": 930.5,
-     "worst": 1753.1
+     "median": 522.2,
+     "p95": 1334.8,
+     "worst": 2230.5
     },
     "never": 0,
     "up_bytes_per_key": 195.3,
-    "down_bytes_per_key": 222.8
+    "down_bytes_per_key": 228.7
    }
   ],
   "rosh": [
    {
     "echo_ms": {
-     "median": 473.9,
-     "p95": 1107.0,
-     "worst": 1775.5
+     "median": 473.0,
+     "p95": 765.8,
+     "worst": 1776.0
     },
     "never": 0,
-    "up_bytes_per_key": 251.3,
-    "down_bytes_per_key": 250.5
+    "up_bytes_per_key": 234.6,
+    "down_bytes_per_key": 239.4
+   },
+   {
+    "echo_ms": {
+     "median": 469.7,
+     "p95": 1106.8,
+     "worst": 1719.1
+    },
+    "never": 0,
+    "up_bytes_per_key": 262.5,
+    "down_bytes_per_key": 257.4
    },
    {
     "echo_ms": {
      "median": 475.2,
-     "p95": 1147.8,
-     "worst": 1776.8
+     "p95": 955.7,
+     "worst": 1775.5
     },
     "never": 0,
-    "up_bytes_per_key": 252.7,
-    "down_bytes_per_key": 255.1
-   },
-   {
-    "echo_ms": {
-     "median": 470.4,
-     "p95": 1106.7,
-     "worst": 1775.8
-    },
-    "never": 0,
-    "up_bytes_per_key": 234.7,
-    "down_bytes_per_key": 250.2
+    "up_bytes_per_key": 250.6,
+    "down_bytes_per_key": 245.0
    }
   ]
  },
@@ -135,76 +135,76 @@
   "mosh": [
    {
     "fresh_screen_ms": {
-     "median": 77.0,
-     "p95": 95.0,
-     "worst": 95.0
-    },
-    "first_datagram_down_ms": {
-     "median": 73.0,
-     "p95": 78.0,
-     "worst": 78.0
-    }
-   },
-   {
-    "fresh_screen_ms": {
-     "median": 73.0,
-     "p95": 93.0,
-     "worst": 93.0
-    },
-    "first_datagram_down_ms": {
-     "median": 72.0,
-     "p95": 75.0,
-     "worst": 75.0
-    }
-   },
-   {
-    "fresh_screen_ms": {
-     "median": 75.0,
+     "median": 71.0,
      "p95": 94.0,
      "worst": 94.0
     },
     "first_datagram_down_ms": {
-     "median": 70.0,
+     "median": 67.0,
+     "p95": 73.0,
+     "worst": 73.0
+    }
+   },
+   {
+    "fresh_screen_ms": {
+     "median": 84.0,
+     "p95": 88.0,
+     "worst": 88.0
+    },
+    "first_datagram_down_ms": {
+     "median": 62.0,
      "p95": 75.0,
      "worst": 75.0
+    }
+   },
+   {
+    "fresh_screen_ms": {
+     "median": 86.0,
+     "p95": 92.0,
+     "worst": 92.0
+    },
+    "first_datagram_down_ms": {
+     "median": 61.0,
+     "p95": 78.0,
+     "worst": 78.0
     }
    }
   ],
   "rosh": [
    {
     "fresh_screen_ms": {
-     "median": 61.0,
-     "p95": 77.0,
-     "worst": 77.0
+     "median": 70.0,
+     "p95": 81.0,
+     "worst": 81.0
     },
     "first_datagram_down_ms": {
-     "median": 61.0,
-     "p95": 77.0,
-     "worst": 77.0
-    }
-   },
-   {
-    "fresh_screen_ms": {
-     "median": 77.0,
-     "p95": 95.0,
-     "worst": 95.0
-    },
-    "first_datagram_down_ms": {
-     "median": 74.0,
+     "median": 70.0,
      "p95": 81.0,
      "worst": 81.0
     }
    },
    {
     "fresh_screen_ms": {
-     "median": 68.0,
-     "p95": 78.0,
-     "worst": 78.0
+     "median": 64.0,
+     "p95": 80.0,
+     "worst": 80.0
     },
     "first_datagram_down_ms": {
-     "median": 67.0,
-     "p95": 78.0,
-     "worst": 78.0
+     "median": 64.0,
+     "p95": 80.0,
+     "worst": 80.0
+    }
+   },
+   {
+    "fresh_screen_ms": {
+     "median": 74.0,
+     "p95": 84.0,
+     "worst": 84.0
+    },
+    "first_datagram_down_ms": {
+     "median": 65.0,
+     "p95": 76.0,
+     "worst": 76.0
     }
    }
   ]
@@ -213,12 +213,12 @@
   "mosh": [
    {
     "fresh_screen_ms": {
-     "median": 76.0,
-     "p95": 82.0,
-     "worst": 82.0
+     "median": 75.0,
+     "p95": 76.0,
+     "worst": 76.0
     },
     "first_datagram_down_ms": {
-     "median": 63.0,
+     "median": 74.0,
      "p95": 76.0,
      "worst": 76.0
     }
@@ -226,63 +226,63 @@
    {
     "fresh_screen_ms": {
      "median": 80.0,
-     "p95": 93.0,
-     "worst": 93.0
+     "p95": 85.0,
+     "worst": 85.0
     },
     "first_datagram_down_ms": {
-     "median": 73.0,
+     "median": 74.0,
      "p95": 80.0,
      "worst": 80.0
     }
    },
    {
     "fresh_screen_ms": {
-     "median": 69.0,
-     "p95": 71.0,
-     "worst": 71.0
+     "median": 66.0,
+     "p95": 70.0,
+     "worst": 70.0
     },
     "first_datagram_down_ms": {
-     "median": 69.0,
-     "p95": 71.0,
-     "worst": 71.0
+     "median": 65.0,
+     "p95": 70.0,
+     "worst": 70.0
     }
    }
   ],
   "rosh": [
    {
     "fresh_screen_ms": {
-     "median": 86.0,
-     "p95": 92.0,
-     "worst": 92.0
+     "median": 88.0,
+     "p95": 93.0,
+     "worst": 93.0
     },
     "first_datagram_down_ms": {
-     "median": 69.0,
-     "p95": 71.0,
-     "worst": 71.0
+     "median": 68.0,
+     "p95": 74.0,
+     "worst": 74.0
     }
    },
    {
     "fresh_screen_ms": {
-     "median": 78.0,
-     "p95": 78.0,
-     "worst": 78.0
+     "median": 89.0,
+     "p95": 94.0,
+     "worst": 94.0
     },
     "first_datagram_down_ms": {
-     "median": 78.0,
-     "p95": 78.0,
-     "worst": 78.0
+     "median": 71.0,
+     "p95": 76.0,
+     "worst": 76.0
     }
    },
    {
     "fresh_screen_ms": {
-     "median": 76.0,
+     "median": 84.0,
      "p95": 91.0,
      "worst": 91.0
     },
     "first_datagram_down_ms": {
-     "median": 70.0,
-     "p95": 76.0,
-     "worst": 76.0
+     "median": 64.0,
+     "p95": 73.0,
+     "worst": 73.0
     }
    }
   ]
@@ -291,76 +291,76 @@
   "mosh": [
    {
     "fresh_screen_ms": {
-     "median": 79.0,
-     "p95": 79.0,
-     "worst": 79.0
+     "median": 56.0,
+     "p95": 56.0,
+     "worst": 56.0
     },
     "first_datagram_down_ms": {
-     "median": 79.0,
-     "p95": 79.0,
-     "worst": 79.0
+     "median": 56.0,
+     "p95": 56.0,
+     "worst": 56.0
     }
    },
    {
     "fresh_screen_ms": {
-     "median": 81.0,
-     "p95": 81.0,
-     "worst": 81.0
+     "median": 75.0,
+     "p95": 75.0,
+     "worst": 75.0
     },
     "first_datagram_down_ms": {
-     "median": 81.0,
-     "p95": 81.0,
-     "worst": 81.0
+     "median": 74.0,
+     "p95": 74.0,
+     "worst": 74.0
     }
    },
    {
     "fresh_screen_ms": {
-     "median": 80.0,
-     "p95": 80.0,
-     "worst": 80.0
+     "median": 61.0,
+     "p95": 61.0,
+     "worst": 61.0
     },
     "first_datagram_down_ms": {
-     "median": 80.0,
-     "p95": 80.0,
-     "worst": 80.0
+     "median": 61.0,
+     "p95": 61.0,
+     "worst": 61.0
     }
    }
   ],
   "rosh": [
    {
     "fresh_screen_ms": {
-     "median": 63.0,
-     "p95": 63.0,
-     "worst": 63.0
+     "median": 65.0,
+     "p95": 65.0,
+     "worst": 65.0
     },
     "first_datagram_down_ms": {
-     "median": 63.0,
-     "p95": 63.0,
-     "worst": 63.0
+     "median": 65.0,
+     "p95": 65.0,
+     "worst": 65.0
     }
    },
    {
     "fresh_screen_ms": {
-     "median": 68.0,
-     "p95": 68.0,
-     "worst": 68.0
+     "median": 76.0,
+     "p95": 76.0,
+     "worst": 76.0
     },
     "first_datagram_down_ms": {
-     "median": 68.0,
-     "p95": 68.0,
-     "worst": 68.0
+     "median": 75.0,
+     "p95": 75.0,
+     "worst": 75.0
     }
    },
    {
     "fresh_screen_ms": {
-     "median": 69.0,
-     "p95": 69.0,
-     "worst": 69.0
+     "median": 73.0,
+     "p95": 73.0,
+     "worst": 73.0
     },
     "first_datagram_down_ms": {
-     "median": 69.0,
-     "p95": 69.0,
-     "worst": 69.0
+     "median": 73.0,
+     "p95": 73.0,
+     "worst": 73.0
     }
    }
   ]
@@ -369,7 +369,7 @@
   "mosh": [
    {
     "longest_still_ms": {
-     "median": 124.0,
+     "median": 123.0,
      "p95": 124.0,
      "worst": 124.0
     },
@@ -378,14 +378,14 @@
    {
     "longest_still_ms": {
      "median": 124.0,
-     "p95": 165.0,
-     "worst": 165.0
+     "p95": 166.0,
+     "worst": 166.0
     },
     "usual_still_ms": 41
    },
    {
     "longest_still_ms": {
-     "median": 124.0,
+     "median": 165.0,
      "p95": 165.0,
      "worst": 165.0
     },
@@ -396,22 +396,22 @@
    {
     "longest_still_ms": {
      "median": 124.0,
-     "p95": 164.0,
-     "worst": 164.0
+     "p95": 165.0,
+     "worst": 165.0
     },
     "usual_still_ms": 41
    },
    {
     "longest_still_ms": {
      "median": 124.0,
-     "p95": 164.0,
-     "worst": 164.0
+     "p95": 165.0,
+     "worst": 165.0
     },
     "usual_still_ms": 41
    },
    {
     "longest_still_ms": {
-     "median": 124.0,
+     "median": 123.0,
      "p95": 165.0,
      "worst": 165.0
     },
@@ -425,6 +425,21 @@
     "screen_age_ms": {
      "median": 128.4,
      "p95": 238.4,
+     "worst": 248.8
+    },
+    "behind_ms": {
+     "median": 8.4,
+     "p95": 8.5,
+     "worst": 8.8
+    },
+    "marks_never_shown": 0,
+    "down_kbytes_per_s": 6.4,
+    "down_pkts_per_s": 40.8
+   },
+   {
+    "screen_age_ms": {
+     "median": 128.4,
+     "p95": 238.4,
      "worst": 248.7
     },
     "behind_ms": {
@@ -444,22 +459,7 @@
     },
     "behind_ms": {
      "median": 8.4,
-     "p95": 8.7,
-     "worst": 8.8
-    },
-    "marks_never_shown": 0,
-    "down_kbytes_per_s": 6.4,
-    "down_pkts_per_s": 40.8
-   },
-   {
-    "screen_age_ms": {
-     "median": 128.4,
-     "p95": 238.4,
-     "worst": 248.8
-    },
-    "behind_ms": {
-     "median": 8.4,
-     "p95": 8.4,
+     "p95": 8.5,
      "worst": 8.8
     },
     "marks_never_shown": 0,
@@ -472,27 +472,27 @@
     "screen_age_ms": {
      "median": 128.4,
      "p95": 238.4,
-     "worst": 248.7
+     "worst": 248.8
     },
     "behind_ms": {
      "median": 8.4,
      "p95": 8.5,
-     "worst": 8.7
+     "worst": 8.8
     },
     "marks_never_shown": 0,
-    "down_kbytes_per_s": 4.9,
+    "down_kbytes_per_s": 4.8,
     "down_pkts_per_s": 40.8
    },
    {
     "screen_age_ms": {
      "median": 128.4,
      "p95": 238.4,
-     "worst": 248.9
+     "worst": 248.7
     },
     "behind_ms": {
      "median": 8.4,
      "p95": 8.5,
-     "worst": 8.9
+     "worst": 8.7
     },
     "marks_never_shown": 0,
     "down_kbytes_per_s": 4.8,
@@ -519,13 +519,13 @@
   "mosh": [
    {
     "screen_age_ms": {
-     "median": 179.5,
-     "p95": 290.4,
-     "worst": 316.6
+     "median": 179.4,
+     "p95": 290.5,
+     "worst": 316.5
     },
     "behind_ms": {
-     "median": 59.5,
-     "p95": 80.4,
+     "median": 59.4,
+     "p95": 79.4,
      "worst": 81.6
     },
     "marks_never_shown": 0,
@@ -534,14 +534,14 @@
    },
    {
     "screen_age_ms": {
-     "median": 178.4,
-     "p95": 289.4,
-     "worst": 317.5
+     "median": 180.5,
+     "p95": 291.5,
+     "worst": 316.5
     },
     "behind_ms": {
-     "median": 58.4,
-     "p95": 77.5,
-     "worst": 80.4
+     "median": 62.6,
+     "p95": 80.5,
+     "worst": 81.7
     },
     "marks_never_shown": 0,
     "down_kbytes_per_s": 4.1,
@@ -549,30 +549,45 @@
    },
    {
     "screen_age_ms": {
-     "median": 178.6,
-     "p95": 289.6,
-     "worst": 319.5
+     "median": 178.4,
+     "p95": 289.5,
+     "worst": 315.5
     },
     "behind_ms": {
-     "median": 59.4,
-     "p95": 78.6,
-     "worst": 80.5
+     "median": 58.4,
+     "p95": 77.5,
+     "worst": 81.6
     },
     "marks_never_shown": 0,
-    "down_kbytes_per_s": 4.2,
-    "down_pkts_per_s": 23.7
+    "down_kbytes_per_s": 4.1,
+    "down_pkts_per_s": 23.6
    }
   ],
   "rosh": [
    {
     "screen_age_ms": {
-     "median": 180.4,
-     "p95": 290.5,
+     "median": 178.6,
+     "p95": 289.4,
      "worst": 315.7
     },
     "behind_ms": {
+     "median": 59.4,
+     "p95": 78.6,
+     "worst": 80.4
+    },
+    "marks_never_shown": 0,
+    "down_kbytes_per_s": 3.3,
+    "down_pkts_per_s": 23.8
+   },
+   {
+    "screen_age_ms": {
+     "median": 178.6,
+     "p95": 289.5,
+     "worst": 314.6
+    },
+    "behind_ms": {
      "median": 60.4,
-     "p95": 80.4,
+     "p95": 79.4,
      "worst": 80.7
     },
     "marks_never_shown": 0,
@@ -581,33 +596,18 @@
    },
    {
     "screen_age_ms": {
-     "median": 178.7,
-     "p95": 289.7,
-     "worst": 315.6
+     "median": 180.4,
+     "p95": 290.6,
+     "worst": 316.5
     },
     "behind_ms": {
-     "median": 60.4,
-     "p95": 78.4,
-     "worst": 80.5
+     "median": 62.5,
+     "p95": 80.4,
+     "worst": 81.6
     },
     "marks_never_shown": 0,
     "down_kbytes_per_s": 3.3,
     "down_pkts_per_s": 23.8
-   },
-   {
-    "screen_age_ms": {
-     "median": 180.4,
-     "p95": 291.4,
-     "worst": 316.6
-    },
-    "behind_ms": {
-     "median": 62.4,
-     "p95": 80.4,
-     "worst": 81.7
-    },
-    "marks_never_shown": 0,
-    "down_kbytes_per_s": 3.3,
-    "down_pkts_per_s": 23.7
    }
   ]
  },
@@ -615,14 +615,29 @@
   "mosh": [
    {
     "screen_age_ms": {
-     "median": 182.4,
-     "p95": 300.2,
-     "worst": 591.4
+     "median": 182.6,
+     "p95": 300.5,
+     "worst": 592.4
     },
     "behind_ms": {
-     "median": 60.6,
-     "p95": 84.6,
-     "worst": 241.3
+     "median": 60.1,
+     "p95": 84.9,
+     "worst": 225.7
+    },
+    "marks_never_shown": 3,
+    "down_kbytes_per_s": 4.4,
+    "down_pkts_per_s": 24.0
+   },
+   {
+    "screen_age_ms": {
+     "median": 184.3,
+     "p95": 302.5,
+     "worst": 586.4
+    },
+    "behind_ms": {
+     "median": 62.0,
+     "p95": 87.0,
+     "worst": 262.0
     },
     "marks_never_shown": 3,
     "down_kbytes_per_s": 4.5,
@@ -630,76 +645,61 @@
    },
    {
     "screen_age_ms": {
-     "median": 183.8,
-     "p95": 301.9,
-     "worst": 592.3
+     "median": 183.1,
+     "p95": 300.4,
+     "worst": 587.4
     },
     "behind_ms": {
-     "median": 61.2,
-     "p95": 84.8,
-     "worst": 262.3
+     "median": 60.2,
+     "p95": 83.1,
+     "worst": 261.0
     },
     "marks_never_shown": 3,
     "down_kbytes_per_s": 4.5,
-    "down_pkts_per_s": 24.1
-   },
-   {
-    "screen_age_ms": {
-     "median": 182.1,
-     "p95": 300.2,
-     "worst": 586.4
-    },
-    "behind_ms": {
-     "median": 58.6,
-     "p95": 82.3,
-     "worst": 263.8
-    },
-    "marks_never_shown": 3,
-    "down_kbytes_per_s": 4.4,
     "down_pkts_per_s": 24.0
    }
   ],
   "rosh": [
    {
     "screen_age_ms": {
-     "median": 178.9,
-     "p95": 292.6,
-     "worst": 555.4
+     "median": 178.4,
+     "p95": 291.7,
+     "worst": 489.0
     },
     "behind_ms": {
-     "median": 57.7,
-     "p95": 82.7,
-     "worst": 252.6
-    },
-    "marks_never_shown": 1,
-    "down_kbytes_per_s": 3.4,
-    "down_pkts_per_s": 24.0
-   },
-   {
-    "screen_age_ms": {
-     "median": 179.7,
-     "p95": 293.1,
-     "worst": 496.5
-    },
-    "behind_ms": {
-     "median": 59.9,
-     "p95": 83.7,
-     "worst": 259.7
+     "median": 57.0,
+     "p95": 80.8,
+     "worst": 256.7
     },
     "marks_never_shown": 0,
     "down_kbytes_per_s": 3.4,
-    "down_pkts_per_s": 24.0
+    "down_pkts_per_s": 23.9
    },
    {
     "screen_age_ms": {
-     "median": 179.0,
-     "p95": 292.2,
-     "worst": 499.0
+     "median": 180.5,
+     "p95": 293.9,
+     "worst": 495.0
     },
     "behind_ms": {
-     "median": 58.3,
-     "p95": 83.3,
-     "worst": 259.7
+     "median": 59.6,
+     "p95": 84.0,
+     "worst": 256.2
+    },
+    "marks_never_shown": 0,
+    "down_kbytes_per_s": 3.5,
+    "down_pkts_per_s": 23.9
+   },
+   {
+    "screen_age_ms": {
+     "median": 180.0,
+     "p95": 293.1,
+     "worst": 487.8
+    },
+    "behind_ms": {
+     "median": 58.4,
+     "p95": 84.6,
+     "worst": 252.6
     },
     "marks_never_shown": 0,
     "down_kbytes_per_s": 3.4,
@@ -711,95 +711,95 @@
   "mosh": [
    {
     "screen_age_ms": {
-     "median": 494.1,
-     "p95": 1234.3,
-     "worst": 1645.5
+     "median": 466.5,
+     "p95": 894.7,
+     "worst": 1581.6
     },
     "behind_ms": {
-     "median": 341.1,
-     "p95": 450.4,
-     "worst": 529.5
+     "median": 327.6,
+     "p95": 445.8,
+     "worst": 531.3
     },
-    "marks_never_shown": 44,
+    "marks_never_shown": 25,
     "down_kbytes_per_s": 1.5,
-    "down_pkts_per_s": 4.1
+    "down_pkts_per_s": 4.2
    },
    {
     "screen_age_ms": {
-     "median": 478.3,
-     "p95": 1136.6,
-     "worst": 1646.6
+     "median": 469.9,
+     "p95": 1028.1,
+     "worst": 1643.4
     },
     "behind_ms": {
-     "median": 332.7,
-     "p95": 452.2,
-     "worst": 680.9
+     "median": 331.1,
+     "p95": 446.6,
+     "worst": 523.0
+    },
+    "marks_never_shown": 30,
+    "down_kbytes_per_s": 1.5,
+    "down_pkts_per_s": 4.2
+   },
+   {
+    "screen_age_ms": {
+     "median": 478.0,
+     "p95": 1132.1,
+     "worst": 1645.1
+    },
+    "behind_ms": {
+     "median": 332.5,
+     "p95": 448.0,
+     "worst": 508.5
     },
     "marks_never_shown": 33,
     "down_kbytes_per_s": 1.5,
-    "down_pkts_per_s": 4.3
-   },
-   {
-    "screen_age_ms": {
-     "median": 484.8,
-     "p95": 1105.2,
-     "worst": 1644.2
-    },
-    "behind_ms": {
-     "median": 334.7,
-     "p95": 440.6,
-     "worst": 495.0
-    },
-    "marks_never_shown": 39,
-    "down_kbytes_per_s": 1.5,
-    "down_pkts_per_s": 4.1
+    "down_pkts_per_s": 4.2
    }
   ],
   "rosh": [
    {
     "screen_age_ms": {
-     "median": 494.3,
-     "p95": 1118.1,
-     "worst": 1627.2
-    },
-    "behind_ms": {
-     "median": 349.1,
-     "p95": 486.2,
-     "worst": 528.8
-    },
-    "marks_never_shown": 26,
-    "down_kbytes_per_s": 1.2,
-    "down_pkts_per_s": 4.5
-   },
-   {
-    "screen_age_ms": {
-     "median": 493.5,
-     "p95": 1119.5,
+     "median": 488.2,
+     "p95": 1080.2,
      "worst": 1624.7
     },
     "behind_ms": {
-     "median": 343.3,
-     "p95": 482.9,
-     "worst": 527.8
+     "median": 343.4,
+     "p95": 479.8,
+     "worst": 526.8
     },
-    "marks_never_shown": 27,
+    "marks_never_shown": 24,
+    "down_kbytes_per_s": 1.1,
+    "down_pkts_per_s": 4.5
+   },
+   {
+    "screen_age_ms": {
+     "median": 497.2,
+     "p95": 1149.3,
+     "worst": 1626.4
+    },
+    "behind_ms": {
+     "median": 358.2,
+     "p95": 486.4,
+     "worst": 533.9
+    },
+    "marks_never_shown": 28,
     "down_kbytes_per_s": 1.2,
     "down_pkts_per_s": 4.5
    },
    {
     "screen_age_ms": {
-     "median": 482.0,
-     "p95": 1080.9,
-     "worst": 1628.8
+     "median": 492.9,
+     "p95": 986.3,
+     "worst": 1626.3
     },
     "behind_ms": {
-     "median": 334.5,
-     "p95": 475.8,
-     "worst": 529.8
+     "median": 356.0,
+     "p95": 485.2,
+     "worst": 533.8
     },
-    "marks_never_shown": 25,
+    "marks_never_shown": 22,
     "down_kbytes_per_s": 1.1,
-    "down_pkts_per_s": 4.5
+    "down_pkts_per_s": 4.6
    }
   ]
  }
