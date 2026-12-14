@@ -928,10 +928,32 @@ impl Framebuffer {
         self.clipboard = Some(Arc::from(s));
     }
 
+    fn cell_pixel_size(&self) -> Option<(u32, u32)> {
+        let (xp, yp) = self.pixel_size;
+        let w = u32::try_from(self.width()).ok()?;
+        let h = u32::try_from(self.height()).ok()?;
+        if xp == 0 || yp == 0 || w == 0 || h == 0 {
+            return None;
+        }
+        let cw = u32::from(xp) / w;
+        let ch = u32::from(yp) / h;
+        (cw > 0 && ch > 0).then_some((cw, ch))
+    }
+
     pub fn apply_kitty_graphics(&mut self, payload: &str) {
         let row = self.ds.cursor_row();
         let col = self.ds.cursor_col();
-        self.kitty_graphics.apply(row, col, payload);
+        let cell_px = self.cell_pixel_size();
+        if let Some((rows, cols)) = self.kitty_graphics.apply(row, col, cell_px, payload) {
+            if rows > 1 {
+                let down = (rows.min(self.height()) - 1) as i64;
+                self.move_rows_autoscroll(down);
+            }
+            if cols > 0 {
+                let target_col = col.saturating_add(cols).min(self.width().saturating_sub(1));
+                self.ds.move_col(target_col as i64, false, false);
+            }
+        }
     }
 
     pub fn clear_kitty_graphics(&mut self) {

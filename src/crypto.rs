@@ -140,7 +140,7 @@ fn b64_val(b: u8) -> Option<u32> {
     }
 }
 
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let raw = s.as_bytes();
     let trimmed = if let Some(t) = raw.strip_suffix(b"==") {
         if !raw.len().is_multiple_of(4) {

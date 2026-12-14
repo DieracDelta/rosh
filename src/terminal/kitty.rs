@@ -25,6 +25,12 @@ pub struct KittyImage {
     pub col: usize,
     pub revision: u64,
     bytes: usize,
+    /// Intrinsic or cropped pixel dimensions (for cursor advancement).
+    width_px: Option<u32>,
+    height_px: Option<u32>,
+    display_rows: Option<u32>,
+    display_cols: Option<u32>,
+    advance_cursor: bool,
     /// Raw APC payloads (starting with `'G'`, without `ESC _` or `ESC \`).
     pub chunks: Vec<Arc<str>>,
 }
@@ -61,8 +67,16 @@ struct Control<'a> {
     action: Option<&'a str>,
     delete: Option<&'a str>,
     medium: Option<&'a str>,
+    format: Option<u32>,
     image_id: Option<u32>,
     image_number: Option<u32>,
+    width_px: Option<u32>,
+    height_px: Option<u32>,
+    crop_w: Option<u32>,
+    crop_h: Option<u32>,
+    display_cols: Option<u32>,
+    display_rows: Option<u32>,
+    no_cursor_move: bool,
     more: bool,
     has_more_key: bool,
 }
@@ -79,8 +93,16 @@ fn parse_control(payload: &str) -> Option<Control<'_>> {
             "a" => ctrl.action = Some(v),
             "d" => ctrl.delete = Some(v),
             "t" => ctrl.medium = Some(v),
+            "f" => ctrl.format = v.parse::<u32>().ok(),
             "i" => ctrl.image_id = v.parse::<u32>().ok(),
             "I" => ctrl.image_number = v.parse::<u32>().ok(),
+            "s" => ctrl.width_px = v.parse::<u32>().ok().filter(|&n| n > 0),
+            "v" => ctrl.height_px = v.parse::<u32>().ok().filter(|&n| n > 0),
+            "w" => ctrl.crop_w = v.parse::<u32>().ok().filter(|&n| n > 0),
+            "h" => ctrl.crop_h = v.parse::<u32>().ok().filter(|&n| n > 0),
+            "c" => ctrl.display_cols = v.parse::<u32>().ok().filter(|&n| n > 0),
+            "r" => ctrl.display_rows = v.parse::<u32>().ok().filter(|&n| n > 0),
+            "C" => ctrl.no_cursor_move = v == "1",
             "m" => {
                 ctrl.has_more_key = true;
                 ctrl.more = v == "1";
@@ -89,6 +111,66 @@ fn parse_control(payload: &str) -> Option<Control<'_>> {
         }
     }
     Some(ctrl)
+}
+
+/// Extract `(width, height)` from a base64-encoded PNG `IHDR` header when
+/// `f=100` is sent without explicit `s=`/`v=` keys.
+fn png_dimensions(payload: &str) -> Option<(u32, u32)> {
+    let (_, data) = payload.split_once(';')?;
+    let prefix = data.get(..32)?;
+    let bytes = crate::crypto::base64_decode(prefix)?;
+    if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Compute `(rows, cols)` occupied by a placed image, per Kitty graphics rules.
+fn placement_cells(
+    width_px: Option<u32>,
+    height_px: Option<u32>,
+    display_rows: Option<u32>,
+    display_cols: Option<u32>,
+    cell_px: Option<(u32, u32)>,
+) -> Option<(usize, usize)> {
+    let (rows, cols) = match (display_rows, display_cols) {
+        (Some(r), Some(c)) => (r, c),
+        (Some(r), None) => {
+            let c = match (width_px, height_px, cell_px) {
+                (Some(w), Some(h), Some((cw, ch))) => {
+                    let num = u64::from(r) * u64::from(ch) * u64::from(w);
+                    let den = u64::from(h) * u64::from(cw);
+                    u32::try_from(num.div_ceil(den)).unwrap_or(u32::MAX)
+                }
+                _ => 0,
+            };
+            (r, c)
+        }
+        (None, Some(c)) => {
+            let r = match (width_px, height_px, cell_px) {
+                (Some(w), Some(h), Some((cw, ch))) => {
+                    let num = u64::from(c) * u64::from(cw) * u64::from(h);
+                    let den = u64::from(w) * u64::from(ch);
+                    u32::try_from(num.div_ceil(den)).unwrap_or(u32::MAX)
+                }
+                _ => 0,
+            };
+            (r, c)
+        }
+        (None, None) => {
+            let (cw, ch) = cell_px?;
+            let r = height_px.map_or(0, |h| h.div_ceil(ch));
+            let c = width_px.map_or(0, |w| w.div_ceil(cw));
+            (r, c)
+        }
+    };
+    if rows == 0 && cols == 0 {
+        None
+    } else {
+        Some((rows as usize, cols as usize))
+    }
 }
 
 /// If `payload` is a Kitty graphics capability query (`a=q`), return the
@@ -226,16 +308,23 @@ impl KittyGraphicsState {
         self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
     }
 
-    pub fn apply(&mut self, row: usize, col: usize, payload: &str) {
+    /// Apply a Kitty graphics APC payload at `(row, col)`. Returns
+    /// `Some((rows, cols))` when the command placed an image without `C=1`
+    /// and the terminal should advance the cursor across the placement.
+    pub fn apply(
+        &mut self,
+        row: usize,
+        col: usize,
+        cell_px: Option<(u32, u32)>,
+        payload: &str,
+    ) -> Option<(usize, usize)> {
         if payload.len() > MAX_PAYLOAD_BYTES {
             self.in_progress = None;
-            return;
+            return None;
         }
-        let Some(ctrl) = parse_control(payload) else {
-            return;
-        };
+        let ctrl = parse_control(payload)?;
         if ctrl.action == Some("q") {
-            return;
+            return None;
         }
         if ctrl.action == Some("d") {
             match ctrl.delete {
@@ -247,24 +336,34 @@ impl KittyGraphicsState {
                 }
                 _ => {}
             }
-            return;
+            return None;
         }
 
         // Continuation chunk (`m=1` or `m=0` with no `a=` and no `i=`).
         if ctrl.has_more_key && ctrl.action.is_none() && ctrl.image_id.is_none() {
             if let Some(mut pending) = self.in_progress.take() {
                 if pending.bytes.saturating_add(payload.len()) > MAX_TOTAL_BYTES {
-                    return;
+                    return None;
                 }
                 pending.bytes = pending.bytes.saturating_add(payload.len());
                 pending.chunks.push(Arc::from(payload));
                 if ctrl.more {
                     self.in_progress = Some(pending);
                 } else {
+                    let advance = pending.advance_cursor.then(|| {
+                        placement_cells(
+                            pending.width_px,
+                            pending.height_px,
+                            pending.display_rows,
+                            pending.display_cols,
+                            cell_px,
+                        )
+                    });
                     self.insert_completed(pending);
+                    return advance.flatten();
                 }
             }
-            return;
+            return None;
         }
 
         // Placement of an already-uploaded image (`a=p` with `i=N`).
@@ -281,12 +380,37 @@ impl KittyGraphicsState {
                     existing.bytes = existing.bytes.saturating_add(payload.len());
                     self.total_bytes = self.total_bytes.saturating_add(payload.len());
                     existing.chunks.push(Arc::from(payload));
+                    if !ctrl.no_cursor_move {
+                        return placement_cells(
+                            ctrl.crop_w.or(existing.width_px),
+                            ctrl.crop_h.or(existing.height_px),
+                            ctrl.display_rows,
+                            ctrl.display_cols,
+                            cell_px,
+                        );
+                    }
                 }
             }
-            return;
+            return None;
         }
 
         // Start of a new transmission/placement (`a=T`, `a=t`, or default).
+        let png_dims =
+            if ctrl.format == Some(100) && (ctrl.width_px.is_none() || ctrl.height_px.is_none()) {
+                png_dimensions(payload)
+            } else {
+                None
+            };
+        let width_px = ctrl
+            .crop_w
+            .or(ctrl.width_px)
+            .or_else(|| png_dims.map(|(w, _)| w));
+        let height_px = ctrl
+            .crop_h
+            .or(ctrl.height_px)
+            .or_else(|| png_dims.map(|(_, h)| h));
+        let advance_cursor = ctrl.action == Some("T") && !ctrl.no_cursor_move;
+
         let key = match ctrl.image_id {
             Some(id) => u64::from(id),
             None => {
@@ -302,13 +426,29 @@ impl KittyGraphicsState {
             col,
             revision: self.next_revision,
             bytes: payload.len(),
+            width_px,
+            height_px,
+            display_rows: ctrl.display_rows,
+            display_cols: ctrl.display_cols,
+            advance_cursor,
             chunks: vec![Arc::from(payload)],
         };
         if ctrl.more {
             self.in_progress = Some(entry);
+            None
         } else {
             self.in_progress = None;
+            let advance = advance_cursor.then(|| {
+                placement_cells(
+                    width_px,
+                    height_px,
+                    ctrl.display_rows,
+                    ctrl.display_cols,
+                    cell_px,
+                )
+            });
             self.insert_completed(entry);
+            advance.flatten()
         }
     }
 

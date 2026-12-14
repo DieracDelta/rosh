@@ -1237,4 +1237,45 @@ mod tests {
         );
         assert!(fb.kitty_graphics().is_empty());
     }
+
+    #[test]
+    fn kitty_placement_advances_cursor_and_scrolls() {
+        let mut fb = Framebuffer::new(80, 24);
+        fb.set_pixel_size(800, 480); // 10x20 px cells
+        let mut p = Parser::default();
+        let mut out = Vec::new();
+
+        // 160x120 px = 16x6 cells placed at row 2, col 32 -> cursor moves to
+        // (7, 48), and trailing \r\n lands on row 8 right below the image.
+        p.feed(
+            &mut fb,
+            &mut out,
+            b"\x1b[3;33H\x1b_Ga=T,q=2,f=100,s=160,v=120;AAAA\x1b\\\r\n",
+        );
+        assert_eq!(fb.kitty_graphics().images().len(), 1);
+        assert_eq!(fb.kitty_graphics().images()[0].row, 2);
+        assert_eq!(fb.kitty_graphics().images()[0].col, 32);
+        assert_eq!((fb.ds.cursor_row(), fb.ds.cursor_col()), (8, 0));
+
+        // C=1 suppresses cursor movement.
+        p.feed(
+            &mut fb,
+            &mut out,
+            b"\x1b_Ga=T,q=2,C=1,f=100,s=160,v=120;AAAA\x1b\\",
+        );
+        assert_eq!((fb.ds.cursor_row(), fb.ds.cursor_col()), (8, 0));
+
+        // Multi-chunk placement near bottom (row 20 on 24-row screen) advances
+        // only on m=0 and scrolls the image anchor up to fit.
+        p.feed(
+            &mut fb,
+            &mut out,
+            b"\x1b[21;1H\x1b_Ga=T,q=2,f=24,m=1,s=160,v=120;AAAA\x1b\\",
+        );
+        assert_eq!((fb.ds.cursor_row(), fb.ds.cursor_col()), (20, 0));
+        p.feed(&mut fb, &mut out, b"\x1b_Gm=0;BBBB\x1b\\\r\n");
+        // 6 rows at row 20 -> scrolled 2 lines on placement (row 18) + 1 on \r\n (row 17).
+        assert_eq!(fb.kitty_graphics().images().back().map(|i| i.row), Some(17));
+        assert_eq!((fb.ds.cursor_row(), fb.ds.cursor_col()), (23, 0));
+    }
 }
