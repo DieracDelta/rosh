@@ -690,6 +690,9 @@ impl Client {
         let (first, lines) = state.history_since(self.injected_end);
         let rows = self.term_rows.max(1);
         let mut out = String::from("\x1b[r\x1b[0m\x1b[?7l\x1b[?25l");
+        if self.display.has_kitty_graphics && !self.local.kitty_graphics().is_empty() {
+            out.push_str(crate::terminal::kitty::DELETE_ALL_SEQ);
+        }
         let mut push = |line: &str| {
             out.push_str("\x1b[H\x1b[2K");
             out.push_str(line);

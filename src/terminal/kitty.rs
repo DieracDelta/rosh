@@ -141,6 +141,91 @@ impl KittyGraphicsState {
         self.in_progress = None;
     }
 
+    /// Remove images whose anchor row falls within `start..=end`.
+    pub fn clear_rows(&mut self, start: usize, end: usize) {
+        if self
+            .in_progress
+            .as_ref()
+            .is_some_and(|p| p.row >= start && p.row <= end)
+        {
+            self.in_progress = None;
+        }
+        let mut removed_bytes = 0usize;
+        self.images.retain(|img| {
+            if img.row >= start && img.row <= end {
+                removed_bytes += img.bytes;
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+    }
+
+    /// Shift images up by `n` rows within `top..=bottom` (scrolling up / DL),
+    /// evicting any that scroll past `top`.
+    pub fn delete_lines(&mut self, top: usize, bottom: usize, n: usize) {
+        if n == 0 {
+            return;
+        }
+        if let Some(p) = &mut self.in_progress
+            && p.row >= top
+            && p.row <= bottom
+        {
+            if p.row < top + n {
+                self.in_progress = None;
+            } else {
+                p.row -= n;
+            }
+        }
+        let mut removed_bytes = 0usize;
+        self.images.retain_mut(|img| {
+            if img.row < top || img.row > bottom {
+                return true;
+            }
+            if img.row < top + n {
+                removed_bytes += img.bytes;
+                false
+            } else {
+                img.row -= n;
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+    }
+
+    /// Shift images down by `n` rows within `top..=bottom` (scrolling down / IL),
+    /// evicting any that scroll past `bottom`.
+    pub fn insert_lines(&mut self, top: usize, bottom: usize, n: usize) {
+        if n == 0 {
+            return;
+        }
+        if let Some(p) = &mut self.in_progress
+            && p.row >= top
+            && p.row <= bottom
+        {
+            if p.row + n > bottom {
+                self.in_progress = None;
+            } else {
+                p.row += n;
+            }
+        }
+        let mut removed_bytes = 0usize;
+        self.images.retain_mut(|img| {
+            if img.row < top || img.row > bottom {
+                return true;
+            }
+            if img.row + n > bottom {
+                removed_bytes += img.bytes;
+                false
+            } else {
+                img.row += n;
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+    }
+
     pub fn apply(&mut self, row: usize, col: usize, payload: &str) {
         if payload.len() > MAX_PAYLOAD_BYTES {
             self.in_progress = None;

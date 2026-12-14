@@ -700,17 +700,20 @@ impl vte::Perform for Performer<'_> {
                         for y in row + 1..h {
                             self.fb.reset_row(y);
                         }
+                        self.fb.clear_kitty_graphics_rows(row, h.saturating_sub(1));
                     }
                     1 => {
                         for y in 0..row {
                             self.fb.reset_row(y);
                         }
                         self.clear_line(row, 0, col);
+                        self.fb.clear_kitty_graphics_rows(0, row);
                     }
                     2 | 3 => {
                         for y in 0..h {
                             self.fb.reset_row(y);
                         }
+                        self.fb.clear_kitty_graphics();
                     }
                     _ => {}
                 }

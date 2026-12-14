@@ -602,6 +602,8 @@ fn emit_kitty_graphics_diff(
             for img in curr.images() {
                 emit_image(frame, img);
             }
+        } else if !prev.is_empty() {
+            frame.out.push_str(super::kitty::DELETE_ALL_SEQ);
         }
         return;
     }
@@ -873,5 +875,37 @@ mod tests {
         let diff = Display::for_wire().new_frame(true, &b, &c);
         assert!(diff.contains("\x1b_Ga=d,d=A,q=2\x1b\\"), "{diff:?}");
         check_roundtrip(&b, &c);
+    }
+
+    #[test]
+    fn kitty_graphics_clear_on_erase_and_scroll_off() {
+        let mut a = Framebuffer::new(20, 6);
+        feed(&mut a, b"\x1b[3;2H\x1b_Ga=T,f=100,q=2;AAAA\x1b\\");
+        assert_eq!(a.kitty_graphics().images().len(), 1);
+        assert_eq!(a.kitty_graphics().images()[0].row, 2);
+
+        // `clear` (CSI 2 J) clears the image and emits delete-all.
+        let mut cleared = a.clone();
+        feed(&mut cleared, b"\x1b[H\x1b[2J");
+        assert!(cleared.kitty_graphics().is_empty());
+        let diff = Display::for_wire().new_frame(true, &a, &cleared);
+        assert!(diff.contains("\x1b_Ga=d,d=A,q=2\x1b\\"), "{diff:?}");
+        let repaint = Display::for_wire().new_frame(false, &a, &cleared);
+        assert!(repaint.contains("\x1b_Ga=d,d=A,q=2\x1b\\"), "{repaint:?}");
+
+        // Fish-style clear (`CSI H` + `CSI 0 J`) also clears it.
+        let mut fish_cleared = a.clone();
+        feed(&mut fish_cleared, b"\x1b[H\x1b[J");
+        assert!(fish_cleared.kitty_graphics().is_empty());
+
+        // Scrolling shifts the image up and evicts it once past row 0.
+        let mut scrolled = a.clone();
+        feed(&mut scrolled, b"\x1b[2S");
+        assert_eq!(scrolled.kitty_graphics().images().len(), 1);
+        assert_eq!(scrolled.kitty_graphics().images()[0].row, 0);
+        feed(&mut scrolled, b"\x1b[1S");
+        assert!(scrolled.kitty_graphics().is_empty());
+        let off = Display::for_wire().new_frame(true, &a, &scrolled);
+        assert!(off.contains("\x1b_Ga=d,d=A,q=2\x1b\\"), "{off:?}");
     }
 }

@@ -604,6 +604,7 @@ impl Framebuffer {
         let blank = self.new_rows(n);
         self.rows.drain(bottom + 1 - n..=bottom);
         self.rows.splice(before_row..before_row, blank);
+        self.kitty_graphics.insert_lines(before_row, bottom, n);
     }
 
     pub fn delete_line(&mut self, row: usize, count: usize) {
@@ -638,6 +639,7 @@ impl Framebuffer {
         blank.extend(blank_rows(width, n - blank.len(), bg));
         let at = bottom + 1 - n;
         self.rows.splice(at..at, blank);
+        self.kitty_graphics.delete_lines(row, bottom, n);
     }
 
     pub fn insert_cell(&mut self, row: usize, col: usize) {
@@ -719,6 +721,8 @@ impl Framebuffer {
                     self.scrolled_off
                         .extend(removed.iter().map(|r| Rc::new(r.trimmed())));
                 }
+                self.kitty_graphics
+                    .delete_lines(0, old_height.saturating_sub(1), excess);
                 self.ds.cursor_row -= excess;
                 if let Some((r, c)) = self.ds.combining {
                     self.ds.combining = r.checked_sub(excess).map(|r| (r, c));
@@ -928,6 +932,14 @@ impl Framebuffer {
         let row = self.ds.cursor_row();
         let col = self.ds.cursor_col();
         self.kitty_graphics.apply(row, col, payload);
+    }
+
+    pub fn clear_kitty_graphics(&mut self) {
+        self.kitty_graphics.clear();
+    }
+
+    pub fn clear_kitty_graphics_rows(&mut self, start: usize, end: usize) {
+        self.kitty_graphics.clear_rows(start, end);
     }
 
     #[must_use]
