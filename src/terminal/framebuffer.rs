@@ -619,26 +619,25 @@ impl Framebuffer {
         }
         let bg = self.ds.background();
         let width = self.width();
-        let removed: Vec<Rc<Row>> = self.rows.drain(row..row + n).collect();
-        let mut blank = Vec::with_capacity(n);
+        // Move the outgoing rows into the vacated slots in place. The
+        // common one-line scroll needs no temporary removed/blank vectors.
+        self.rows[row..=bottom].rotate_left(n);
         let record = self.record_scrollback && row == 0 && self.alt.is_none();
-        for mut r in removed {
+        for r in &mut self.rows[bottom + 1 - n..=bottom] {
             if record {
                 // Scrollback keeps only the used part of the line.
                 self.scrolled_off.push(Rc::new(r.trimmed()));
             }
             // Recycle rows nobody else holds: avoids an allocation and a
             // free per scrolled line.
-            if let Some(row) = Rc::get_mut(&mut r)
+            if let Some(row) = Rc::get_mut(r)
                 && row.cells.len() == width
             {
                 row.recycle(bg);
-                blank.push(r);
+            } else {
+                *r = Rc::new(Row::new(width, bg));
             }
         }
-        blank.extend(blank_rows(width, n - blank.len(), bg));
-        let at = bottom + 1 - n;
-        self.rows.splice(at..at, blank);
         self.kitty_graphics.delete_lines(row, bottom, n);
     }
 

@@ -3,6 +3,7 @@
 //! processed long enough ago that its echo should be on screen).
 
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use super::display::{Display, render_line};
@@ -19,7 +20,7 @@ pub const ECHO_TIMEOUT: u64 = 50;
 /// if it is actually sent) and as text on the client.
 #[derive(Debug, Clone)]
 enum HistoryLine {
-    Row(std::rc::Rc<super::cell::Row>),
+    Row(Rc<super::cell::Row>),
     Text(Arc<str>),
 }
 
@@ -55,7 +56,8 @@ pub struct Complete {
     input_history: VecDeque<(u64, u64)>,
     /// Lines that scrolled off the top of the primary screen, with
     /// `history_end` the absolute index one past the newest.
-    history: VecDeque<HistoryLine>,
+    /// Snapshots of the same scrollback share the deque as well as its rows.
+    history: Rc<VecDeque<HistoryLine>>,
     history_end: u64,
     history_cap: usize,
     /// Server-to-client channel events (forwarding): a reliable log; the
@@ -92,7 +94,7 @@ impl Complete {
             parser: None,
             user_input: UserInput::default(),
             input_history: VecDeque::new(),
-            history: VecDeque::new(),
+            history: Rc::default(),
             history_end: 0,
             history_cap: 0,
             channel: VecDeque::new(),
@@ -186,15 +188,14 @@ impl Complete {
             return;
         }
         self.history_end += rows.len() as u64;
-        self.history.extend(rows.into_iter().map(HistoryLine::Row));
-        self.trim_history();
+        self.append_history(rows.into_iter().map(HistoryLine::Row));
     }
 
     fn push_history(&mut self, start: u64, lines: Vec<Arc<str>>) {
         let held_start = self.history_end - self.history.len() as u64;
         if start > self.history_end {
             // Lines were skipped: start over from here.
-            self.history.clear();
+            self.history = Rc::default();
             self.history_end = start;
         } else if start < held_start {
             return;
@@ -204,16 +205,22 @@ impl Complete {
             return;
         }
         let skip = usize::try_from(self.history_end - start).unwrap_or(usize::MAX);
-        self.history
-            .extend(lines.into_iter().skip(skip).map(HistoryLine::Text));
+        self.append_history(lines.into_iter().skip(skip).map(HistoryLine::Text));
         self.history_end = new_end;
-        self.trim_history();
     }
 
-    fn trim_history(&mut self) {
+    fn append_history(&mut self, lines: impl ExactSizeIterator<Item = HistoryLine>) {
         let cap = self.history_cap.max(1);
-        if self.history.len() > cap {
-            self.history.drain(..self.history.len() - cap);
+        let n = lines.len();
+        // Trim before growing. A burst replacing the entire history need
+        // not copy the old deque or allocate space for the discarded lines.
+        if n >= cap {
+            self.history = Rc::new(lines.skip(n - cap).collect());
+        } else {
+            let history = Rc::make_mut(&mut self.history);
+            let drop = history.len().saturating_sub(cap - n);
+            history.drain(..drop);
+            history.extend(lines);
         }
     }
 
@@ -620,6 +627,25 @@ mod tests {
         client.apply_diff(&d).expect("apply");
         assert_eq!(client.fb().text(), server.fb().text());
         assert_eq!(client.history_since(0), server.history_since(0));
+    }
+
+    #[test]
+    fn snapshots_share_scrollback_until_it_changes() {
+        let mut term = Complete::new(10, 2);
+        term.set_scrollback(3);
+        term.act_host(b"a\r\nb\r\nc\r\nd");
+        let old = term.clone();
+        term.act_host(b"!");
+        assert!(Rc::ptr_eq(&term.history, &old.history));
+        term.act_host(b"\r\ne");
+        assert_eq!(old.history_since(0), (0, vec!["a".into(), "b".into()]));
+        assert_eq!(term.history_end(), 3);
+        term.act_host(b"\r\nf\r\ng\r\nh\r\ni\r\nj");
+        assert_eq!(
+            term.history_since(0),
+            (5, vec!["f".into(), "g".into(), "h".into()])
+        );
+        assert_eq!(old.history_end(), 2);
     }
 
     #[test]

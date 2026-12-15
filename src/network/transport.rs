@@ -238,6 +238,9 @@ struct SenderCore {
     pace_carry: f64,
     next_ack_time: u64,
     next_send_time: Option<u64>,
+    /// Neither a small follow-up nor a pipelined send could go out. The
+    /// frame deadline alone cannot make this update sendable again.
+    update_blocked: bool,
     mindelay_clock: Option<u64>,
     send_mindelay: u64,
     pending_data_ack: bool,
@@ -298,6 +301,7 @@ impl SenderCore {
             pace_carry: 0.0,
             next_ack_time: now,
             next_send_time: Some(now),
+            update_blocked: false,
             mindelay_clock: None,
             send_mindelay: 8,
             pending_data_ack: false,
@@ -581,7 +585,12 @@ impl SenderCore {
                 let timeout = inf.sent_at + conn.rto() + ACK_DELAY;
                 wake = Some(wake.map_or(timeout, |w| w.min(timeout)));
             }
-            if diff_from_back && let Some(t) = self.next_send_time {
+            // Keep pacing and recovery deadlines live, but don't poll on
+            // an expired frame timer while waiting for window space.
+            if diff_from_back
+                && !self.update_blocked
+                && let Some(t) = self.next_send_time
+            {
                 wake = Some(wake.map_or(t, |w| w.min(t)));
             }
             self.next_send_time = wake;
@@ -1094,10 +1103,12 @@ pub struct Sender<S: SyncState> {
 impl<S: SyncState> Sender<S> {
     fn new(initial: S, now: u64) -> Self {
         let mut sent = VecDeque::new();
+        let mut base = initial.clone();
+        base.subtract(&initial);
         sent.push_back(Timestamped {
             timestamp: now,
             num: 0,
-            state: initial.clone(),
+            state: base,
         });
         Self {
             core: SenderCore::new(now),
@@ -1131,9 +1142,11 @@ impl<S: SyncState> Sender<S> {
         }
     }
 
+    // Sent snapshots are already trimmed to the previous ack. Only an
+    // advancing ack can change their common prefix; don't clone the whole
+    // acknowledged terminal on every wait_time and tick.
     fn rationalize_states(&mut self) {
         let known = self.sent[0].state.clone();
-        self.current.subtract(&known);
         for s in &mut self.sent {
             s.state.subtract(&known);
         }
@@ -1141,7 +1154,8 @@ impl<S: SyncState> Sender<S> {
 
     fn calculate_timers(&mut self, now: u64, conn: &Connection) {
         self.update_assumed_receiver_state(now, conn);
-        self.rationalize_states();
+        // The caller can replace current with an untrimmed snapshot.
+        self.current.subtract(&self.sent[0].state);
         self.core.ack_in_flight_through(self.sent[0].num, now, conn);
         self.core
             .in_flight
@@ -1232,11 +1246,13 @@ impl<S: SyncState> Sender<S> {
                 // state.
                 self.assumed = 0;
             } else {
-                if send_due
-                    && !self.current.same_as(&self.back().state)
-                    && (self.send_behind(now, conn, out) || self.send_pipeline(now, conn, out))
-                {
-                    emitted = true;
+                if send_due && !self.current.same_as(&self.back().state) {
+                    // Fragment work also gets us here, e.g. when the first
+                    // paced fragment finally lets a small update follow it.
+                    let sent =
+                        self.send_behind(now, conn, out) || self.send_pipeline(now, conn, out);
+                    self.core.update_blocked = !sent;
+                    emitted |= sent;
                 }
                 if !emitted && ack_due {
                     self.core.send_in_flight_ack(now, conn, out);
@@ -1448,8 +1464,11 @@ impl<S: SyncState> Sender<S> {
     fn process_acknowledgment_through(&mut self, ack_num: u64, now: u64, conn: &Connection) {
         // Ignore acks for states we have already culled.
         if self.sent.iter().any(|s| s.num == ack_num) {
-            while self.sent.len() > 1 && self.sent[0].num < ack_num {
-                self.sent.pop_front();
+            if self.sent[0].num < ack_num {
+                while self.sent.len() > 1 && self.sent[0].num < ack_num {
+                    self.sent.pop_front();
+                }
+                self.rationalize_states();
             }
             self.assumed = 0;
         }
@@ -1645,11 +1664,13 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
     }
 
     pub const fn current_state_mut(&mut self) -> &mut L {
+        // A replacement update might now fit behind the pending one.
+        self.sender.core.update_blocked = false;
         &mut self.sender.current
     }
 
     pub fn set_current_state(&mut self, s: L) {
-        self.sender.current = s;
+        *self.current_state_mut() = s;
     }
 
     /// The newest local state the peer has acknowledged.
@@ -1777,6 +1798,8 @@ impl<L: SyncState, R: SyncState> Transport<L, R> {
             roamed: rx.roamed,
         };
         if rx.fresh {
+            // Acks and fragment reports can both free window space.
+            self.sender.core.update_blocked = false;
             if rx.restart {
                 self.sender.restart_from_acked(now, &self.conn);
             }

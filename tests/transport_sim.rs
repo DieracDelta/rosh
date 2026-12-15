@@ -767,6 +767,41 @@ fn a_stream_gets_back_to_its_pace_after_a_stall() {
 }
 
 #[test]
+fn blocked_redraws_wait_for_progress_and_recover() {
+    let (w, h) = (160, 50);
+    let mut sim = Sim::new(w, h, 5, 0.0, 44);
+    sim.run_until_converged(1000);
+    for _ in 0..500 {
+        sim.step();
+    }
+    sim.down.loss = 1.0;
+    sim.up.loss = 1.0;
+    for seed in 1..=4 {
+        sim.host_output(&big_screen_text(w, h, seed));
+        for _ in 0..100 {
+            sim.step();
+        }
+    }
+    sim.host_output(b"\x1b[Hfinal");
+    // A millisecond-per-step simulator hides an expired poll deadline.
+    // Run immediately due work again at the *same* time, like the server.
+    for _ in 0..1500 {
+        sim.step();
+        let now = sim.now;
+        if sim.server.wait_time(now) == Some(0) {
+            let sent = sim.server.tick(now);
+            assert!(
+                !sent.is_empty() || sim.server.wait_time(now) != Some(0),
+                "no progress and still due at {now} ms"
+            );
+        }
+    }
+    sim.down.loss = 0.0;
+    sim.up.loss = 0.0;
+    sim.run_until_converged(10_000);
+}
+
+#[test]
 fn small_updates_follow_a_large_one_without_waiting_for_its_ack() {
     let (w, h) = (200, 60);
     let delay = 200;
