@@ -2,7 +2,6 @@
 
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use unicode_segmentation::GraphemeCursor;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -401,7 +400,28 @@ pub fn char_width(c: char) -> Option<usize> {
     c.width()
 }
 
-static NEXT_ROW_ID: AtomicU64 = AtomicU64::new(1);
+/// Row lineage IDs never repeat within a process. 32-bit MIPS and PowerPC
+/// have no 64-bit atomics, so there a mutex guards the counter; a 32-bit
+/// counter could wrap in a long session and make the diff see a scroll that
+/// did not happen.
+#[cfg(target_has_atomic = "64")]
+fn next_row_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_ROW_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ROW_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+fn next_row_id() -> u64 {
+    use std::sync::Mutex;
+    static NEXT_ROW_ID: Mutex<u64> = Mutex::new(1);
+    let mut next = NEXT_ROW_ID
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = *next;
+    *next += 1;
+    id
+}
 
 /// A row of cells.
 ///
@@ -430,7 +450,7 @@ impl Row {
         Self {
             cells: vec![Cell::blank(bg); width],
             wrap: false,
-            id: NEXT_ROW_ID.fetch_add(1, Ordering::Relaxed),
+            id: next_row_id(),
         }
     }
 
@@ -447,7 +467,7 @@ impl Row {
     /// Reset and give the row a new identity (it is a new line now).
     pub fn recycle(&mut self, bg: Color) {
         self.reset(bg);
-        self.id = NEXT_ROW_ID.fetch_add(1, Ordering::Relaxed);
+        self.id = next_row_id();
     }
 
     /// Copy of the row without trailing blank cells.

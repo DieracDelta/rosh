@@ -83,7 +83,8 @@ pub fn wait(
         .collect();
     let ts = timeout_ms.map(|ms| rustix::event::Timespec {
         tv_sec: i64::try_from(ms / 1000).unwrap_or(i64::MAX),
-        tv_nsec: i64::try_from((ms % 1000) * 1_000_000).unwrap_or(0),
+        // c_long: 32 bits on 32-bit targets such as MIPS32, 64 elsewhere.
+        tv_nsec: rustix::event::Nsecs::try_from((ms % 1000) * 1_000_000).unwrap_or(0),
     });
     match poll(&mut pfds, ts.as_ref()) {
         Ok(_) => {}
