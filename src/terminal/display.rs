@@ -615,23 +615,34 @@ fn emit_kitty_graphics_diff(
         return;
     }
 
+    // The client already has an image's data when only its placements
+    // changed (`a=d,d=a` then `a=p`, or scrolling): delete its placements
+    // (lowercase `d=i` keeps the data) and place it again, instead of
+    // sending the whole image again.
+    let placement_only = |old: &super::kitty::KittyImage, new: &super::kitty::KittyImage| {
+        old.key == new.key
+            && old.explicit_id.is_some()
+            && old.data_id == new.data_id
+            && !new.data_places()
+    };
+
     // Find removed or replaced images from `prev`. If any removed/replaced
     // image lacked an explicit Kitty image ID, fall back to delete-all + redraw.
     let mut removed_ids = Vec::new();
     let mut need_full_redraw = false;
     for old in prev.images() {
-        let same = curr
-            .images()
-            .iter()
-            .find(|n| n.key == old.key)
-            .is_some_and(|n| n.row == old.row && n.col == old.col && n.chunks == old.chunks);
-        if !same {
-            if let Some(id) = old.explicit_id {
-                removed_ids.push(id);
-            } else {
-                need_full_redraw = true;
-                break;
-            }
+        let next = curr.images().iter().find(|n| n.key == old.key);
+        let same = next.is_some_and(|n| {
+            n.placed == old.placed && n.row == old.row && n.col == old.col && n.chunks == old.chunks
+        });
+        if same || next.is_some_and(|n| placement_only(old, n)) {
+            continue;
+        }
+        if let Some(id) = old.explicit_id {
+            removed_ids.push(id);
+        } else {
+            need_full_redraw = true;
+            break;
         }
     }
 
@@ -647,13 +658,30 @@ fn emit_kitty_graphics_diff(
         let _ = write!(frame.out, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\");
     }
     for img in curr.images() {
-        let unchanged = prev
-            .images()
-            .iter()
-            .find(|o| o.key == img.key)
-            .is_some_and(|o| o.row == img.row && o.col == img.col && o.chunks == img.chunks);
-        if !unchanged {
-            emit_image(frame, img);
+        let old = prev.images().iter().find(|o| o.key == img.key);
+        let unchanged = old.is_some_and(|o| {
+            o.placed == img.placed && o.row == img.row && o.col == img.col && o.chunks == img.chunks
+        });
+        if unchanged {
+            continue;
+        }
+        match (old, img.explicit_id) {
+            (Some(old), Some(id)) if placement_only(old, img) => {
+                if old.placed {
+                    let _ = write!(frame.out, "\x1b_Ga=d,d=i,i={id},q=2\x1b\\");
+                }
+                if img.placed {
+                    frame.append_silent_move(img.row as i64, img.col as i64);
+                    for chunk in img.placement_chunks() {
+                        frame.out.push_str("\x1b_");
+                        frame.out.push_str(chunk);
+                        frame.out.push_str("\x1b\\");
+                    }
+                    frame.cursor_x = -1;
+                    frame.cursor_y = -1;
+                }
+            }
+            _ => emit_image(frame, img),
         }
     }
 }
@@ -875,6 +903,75 @@ mod tests {
         let diff = Display::for_wire().new_frame(true, &b, &c);
         assert!(diff.contains("\x1b_Ga=d,d=A,q=2\x1b\\"), "{diff:?}");
         check_roundtrip(&b, &c);
+    }
+
+    /// pi-tui's alt-screen redraws (chorus's TUI): an image is uploaded
+    /// once, then each redraw deletes the placements (`d=a`, data kept) and
+    /// places it again (`a=p,i=N`). The image must stay, and the client only
+    /// gets the placement, not the data again.
+    #[test]
+    fn kitty_placement_only_redraws_keep_the_image() {
+        let a = Framebuffer::new(20, 6);
+        let mut b = a.clone();
+        feed(
+            &mut b,
+            b"\x1b[2;1H\x1b_Ga=T,f=100,i=42,q=2,c=4,r=2,C=1,m=1;AAAA\x1b\\\x1b_Gm=0;BBBB\x1b\\",
+        );
+        assert!(b.kitty_graphics().images()[0].placed);
+
+        // Placements deleted: hidden, its data kept.
+        let mut hidden = b.clone();
+        feed(&mut hidden, b"\x1b_Ga=d,d=a,q=2\x1b\\");
+        let img = &hidden.kitty_graphics().images()[0];
+        assert!(!img.placed);
+        assert!(img.chunks[0].starts_with("Ga=t,"), "{:?}", img.chunks[0]);
+        let diff = Display::for_wire().new_frame(true, &b, &hidden);
+        assert!(diff.contains("\x1b_Ga=d,d=i,i=42,q=2\x1b\\"), "{diff:?}");
+        assert!(
+            !diff.contains("d=I") && !diff.contains("d=A") && !diff.contains("AAAA"),
+            "{diff:?}"
+        );
+
+        // Placed again, one row lower: shown, and only the placement is sent.
+        let mut c = b.clone();
+        feed(
+            &mut c,
+            b"\x1b_Ga=d,d=a,q=2\x1b\\\x1b[3;1H\x1b_Ga=p,i=42,c=4,r=2,C=1,q=2\x1b\\",
+        );
+        let img = &c.kitty_graphics().images()[0];
+        assert!(img.placed);
+        assert_eq!(img.row, 2);
+        let diff = Display::for_wire().new_frame(true, &b, &c);
+        assert!(diff.contains("\x1b_Ga=d,d=i,i=42,q=2\x1b\\"), "{diff:?}");
+        assert!(
+            diff.contains("\x1b_Ga=p,i=42,c=4,r=2,C=1,q=2\x1b\\"),
+            "{diff:?}"
+        );
+        assert!(
+            !diff.contains("d=I") && !diff.contains("d=A") && !diff.contains("AAAA"),
+            "{diff:?}"
+        );
+        check_roundtrip(&b, &c);
+
+        // A client starting fresh gets the data (transmit only) and the placement.
+        let full = Display::for_wire().new_frame(false, &a, &c);
+        assert!(
+            full.contains("Ga=t,f=100,i=42") && full.contains("BBBB"),
+            "{full:?}"
+        );
+        assert!(full.contains("Ga=p,i=42"), "{full:?}");
+        let mut fresh = Framebuffer::new(20, 6);
+        feed(&mut fresh, full.as_bytes());
+        assert!(fresh.kitty_graphics().images()[0].placed);
+        assert_eq!(fresh.kitty_graphics().images()[0].row, 2);
+
+        // Erasing the screen while it is hidden keeps the data, and freeing
+        // it (uppercase) removes it.
+        let mut erased = hidden.clone();
+        feed(&mut erased, b"\x1b[H\x1b[J\x1b[3S");
+        assert_eq!(erased.kitty_graphics().images().len(), 1);
+        feed(&mut erased, b"\x1b_Ga=d,d=I,i=42,q=2\x1b\\");
+        assert!(erased.kitty_graphics().is_empty());
     }
 
     #[test]

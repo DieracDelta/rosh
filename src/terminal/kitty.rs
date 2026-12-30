@@ -31,8 +31,70 @@ pub struct KittyImage {
     display_rows: Option<u32>,
     display_cols: Option<u32>,
     advance_cursor: bool,
-    /// Raw APC payloads (starting with `'G'`, without `ESC _` or `ESC \`).
+    /// Raw APC payloads (starting with `'G'`, without `ESC _` or `ESC \`):
+    /// the transmission (`data_chunks` of them), then any `a=p` placements.
     pub chunks: Vec<Arc<str>>,
+    /// How many leading `chunks` carry the image data.
+    data_chunks: usize,
+    /// Identity of the transmitted data: unchanged while only its
+    /// placements change, so the client keeps the data it already has.
+    pub data_id: u64,
+    /// Shown on screen. Lowercase deletes (`a=d,d=a`, `a=d,d=i`) remove the
+    /// placements but keep the data, which a later `a=p,i=N` shows again.
+    pub placed: bool,
+}
+
+impl KittyImage {
+    /// The chunks that only place it (after the data).
+    #[must_use]
+    pub fn placement_chunks(&self) -> &[Arc<str>] {
+        &self.chunks[self.data_chunks.min(self.chunks.len())..]
+    }
+
+    /// Whether the data's own first chunk also places it (`a=T`).
+    #[must_use]
+    pub fn data_places(&self) -> bool {
+        self.chunks
+            .first()
+            .and_then(|chunk| parse_control(chunk))
+            .is_some_and(|ctrl| ctrl.action == Some("T"))
+    }
+
+    /// Take it off the screen, keeping the data: the placements go, and an
+    /// `a=T` transmission becomes `a=t` (transmit only), so replaying the
+    /// data on its own shows nothing.
+    fn unplace(&mut self) -> usize {
+        if !self.placed {
+            return 0;
+        }
+        self.placed = false;
+        let before = self.bytes;
+        let dropped: usize = self.placement_chunks().iter().map(|c| c.len()).sum();
+        self.chunks.truncate(self.data_chunks);
+        if let Some(first) = self.chunks.first_mut() {
+            let (header, rest) = first
+                .split_once(';')
+                .map_or((&**first, None), |(h, r)| (h, Some(r)));
+            if header.split(',').any(|kv| kv == "a=T" || kv == "Ga=T") {
+                let header: Vec<&str> = header
+                    .split(',')
+                    .map(|kv| match kv {
+                        "a=T" => "a=t",
+                        "Ga=T" => "Ga=t",
+                        other => other,
+                    })
+                    .collect();
+                let mut rewritten = header.join(",");
+                if let Some(rest) = rest {
+                    rewritten.push(';');
+                    rewritten.push_str(rest);
+                }
+                *first = Arc::from(rewritten);
+            }
+        }
+        self.bytes = self.bytes.saturating_sub(dropped);
+        before - self.bytes
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -42,6 +104,7 @@ pub struct KittyGraphicsState {
     in_progress: Option<KittyImage>,
     next_anon_key: u64,
     next_revision: u64,
+    next_data_id: u64,
 }
 
 impl PartialEq for KittyGraphicsState {
@@ -49,6 +112,7 @@ impl PartialEq for KittyGraphicsState {
         self.images.len() == other.images.len()
             && self.images.iter().zip(&other.images).all(|(a, b)| {
                 a.key == b.key
+                    && a.placed == b.placed
                     && a.row == b.row
                     && a.col == b.col
                     && a.chunks.len() == b.chunks.len()
@@ -234,7 +298,7 @@ impl KittyGraphicsState {
         }
         let mut removed_bytes = 0usize;
         self.images.retain(|img| {
-            if img.row >= start && img.row <= end {
+            if img.placed && img.row >= start && img.row <= end {
                 removed_bytes += img.bytes;
                 false
             } else {
@@ -262,7 +326,7 @@ impl KittyGraphicsState {
         }
         let mut removed_bytes = 0usize;
         self.images.retain_mut(|img| {
-            if img.row < top || img.row > bottom {
+            if !img.placed || img.row < top || img.row > bottom {
                 return true;
             }
             if img.row < top + n {
@@ -294,7 +358,7 @@ impl KittyGraphicsState {
         }
         let mut removed_bytes = 0usize;
         self.images.retain_mut(|img| {
-            if img.row < top || img.row > bottom {
+            if !img.placed || img.row < top || img.row > bottom {
                 return true;
             }
             if img.row + n > bottom {
@@ -328,8 +392,17 @@ impl KittyGraphicsState {
         }
         if ctrl.action == Some("d") {
             match ctrl.delete {
-                None | Some("a" | "A") => self.clear(),
-                Some("i" | "I" | "p" | "P") => {
+                Some("A") => self.clear(),
+                // Placements only (the protocol's default): the data stays
+                // for a later `a=p` (pi-tui's redraws send `d=a`, then
+                // `a=p` for each image it already uploaded).
+                None | Some("a") => self.unplace_where(|_| true),
+                Some("i") => {
+                    if let Some(id) = ctrl.image_id {
+                        self.unplace_where(|img| img.key == u64::from(id));
+                    }
+                }
+                Some("I" | "p" | "P") => {
                     if let Some(id) = ctrl.image_id {
                         self.remove_by_key(u64::from(id));
                     }
@@ -374,6 +447,7 @@ impl KittyGraphicsState {
                     && self.total_bytes.saturating_add(payload.len()) <= MAX_TOTAL_BYTES
                 {
                     self.next_revision = self.next_revision.wrapping_add(1);
+                    existing.placed = true;
                     existing.row = row;
                     existing.col = col;
                     existing.revision = self.next_revision;
@@ -432,6 +506,10 @@ impl KittyGraphicsState {
             display_cols: ctrl.display_cols,
             advance_cursor,
             chunks: vec![Arc::from(payload)],
+            data_chunks: 1,
+            data_id: 0,
+            // `a=t` (and the default action) only transmits.
+            placed: ctrl.action == Some("T"),
         };
         if ctrl.more {
             self.in_progress = Some(entry);
@@ -463,7 +541,19 @@ impl KittyGraphicsState {
         }
     }
 
-    fn insert_completed(&mut self, entry: KittyImage) {
+    /// Delete the placements of the images `which` selects, keeping their data.
+    fn unplace_where(&mut self, which: impl Fn(&KittyImage) -> bool) {
+        let mut freed = 0usize;
+        for img in self.images.iter_mut().filter(|img| which(img)) {
+            freed += img.unplace();
+        }
+        self.total_bytes = self.total_bytes.saturating_sub(freed);
+    }
+
+    fn insert_completed(&mut self, mut entry: KittyImage) {
+        entry.data_chunks = entry.chunks.len();
+        self.next_data_id = self.next_data_id.wrapping_add(1);
+        entry.data_id = self.next_data_id;
         self.remove_by_key(entry.key);
         while self.images.len() >= MAX_IMAGES
             || self.total_bytes.saturating_add(entry.bytes) > MAX_TOTAL_BYTES
