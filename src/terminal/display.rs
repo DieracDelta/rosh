@@ -585,13 +585,20 @@ fn emit_kitty_graphics_diff(
     if initialized && prev == curr {
         return;
     }
-    let emit_image = |frame: &mut FrameState, img: &super::kitty::KittyImage| {
-        frame.append_silent_move(img.row as i64, img.col as i64);
-        for chunk in &img.chunks {
+    let push_chunks = |frame: &mut FrameState, chunks: &[std::sync::Arc<str>]| {
+        for chunk in chunks {
             frame.out.push_str("\x1b_");
             frame.out.push_str(chunk);
             frame.out.push_str("\x1b\\");
         }
+    };
+    // Its data, its animation (frames, then playback), then its placements.
+    let emit_image = |frame: &mut FrameState, img: &super::kitty::KittyImage| {
+        frame.append_silent_move(img.row as i64, img.col as i64);
+        push_chunks(frame, img.data_chunks());
+        push_chunks(frame, &img.frames);
+        push_chunks(frame, &img.controls);
+        push_chunks(frame, img.placement_chunks());
         frame.cursor_x = -1;
         frame.cursor_y = -1;
     };
@@ -619,11 +626,34 @@ fn emit_kitty_graphics_diff(
     // changed (`a=d,d=a` then `a=p`, or scrolling): delete its placements
     // (lowercase `d=i` keeps the data) and place it again, instead of
     // sending the whole image again.
+    // The same data, and frames only added to (a frame sent twice is two).
     let placement_only = |old: &super::kitty::KittyImage, new: &super::kitty::KittyImage| {
         old.key == new.key
             && old.explicit_id.is_some()
             && old.data_id == new.data_id
             && !new.data_places()
+            && new.frames.len() >= old.frames.len()
+            && new.frames[..old.frames.len()] == old.frames[..]
+    };
+    // Only frames added or playback changed: drawn as it was, however placed.
+    let animation_only = |old: &super::kitty::KittyImage, new: &super::kitty::KittyImage| {
+        old.key == new.key
+            && old.explicit_id.is_some()
+            && old.data_id == new.data_id
+            && new.placed == old.placed
+            && new.row == old.row
+            && new.col == old.col
+            && new.chunks == old.chunks
+            && new.frames.len() >= old.frames.len()
+            && new.frames[..old.frames.len()] == old.frames[..]
+    };
+    let same = |old: &super::kitty::KittyImage, new: &super::kitty::KittyImage| {
+        new.placed == old.placed
+            && new.row == old.row
+            && new.col == old.col
+            && new.chunks == old.chunks
+            && new.frames.len() == old.frames.len()
+            && new.controls == old.controls
     };
 
     // Find removed or replaced images from `prev`. If any removed/replaced
@@ -632,10 +662,7 @@ fn emit_kitty_graphics_diff(
     let mut need_full_redraw = false;
     for old in prev.images() {
         let next = curr.images().iter().find(|n| n.key == old.key);
-        let same = next.is_some_and(|n| {
-            n.placed == old.placed && n.row == old.row && n.col == old.col && n.chunks == old.chunks
-        });
-        if same || next.is_some_and(|n| placement_only(old, n)) {
+        if next.is_some_and(|n| same(old, n) || animation_only(old, n) || placement_only(old, n)) {
             continue;
         }
         if let Some(id) = old.explicit_id {
@@ -659,14 +686,33 @@ fn emit_kitty_graphics_diff(
     }
     for img in curr.images() {
         let old = prev.images().iter().find(|o| o.key == img.key);
-        let unchanged = old.is_some_and(|o| {
-            o.placed == img.placed && o.row == img.row && o.col == img.col && o.chunks == img.chunks
-        });
-        if unchanged {
+        if old.is_some_and(|o| same(o, img)) {
             continue;
         }
         match (old, img.explicit_id) {
+            (Some(old), Some(_)) if animation_only(old, img) => {
+                push_chunks(frame, &img.frames[old.frames.len()..]);
+                for control in &img.controls {
+                    if !old.controls.contains(control) {
+                        push_chunks(frame, std::slice::from_ref(control));
+                    }
+                }
+            }
             (Some(old), Some(id)) if placement_only(old, img) => {
+                // The frames it has not had, and the playback commands changed.
+                push_chunks(frame, &img.frames[old.frames.len()..]);
+                for control in &img.controls {
+                    if !old.controls.contains(control) {
+                        push_chunks(frame, std::slice::from_ref(control));
+                    }
+                }
+                let placements_changed = old.placed != img.placed
+                    || old.row != img.row
+                    || old.col != img.col
+                    || old.placement_chunks() != img.placement_chunks();
+                if !placements_changed {
+                    continue;
+                }
                 if old.placed {
                     let _ = write!(frame.out, "\x1b_Ga=d,d=i,i={id},q=2\x1b\\");
                 }
@@ -972,6 +1018,89 @@ mod tests {
         assert_eq!(erased.kitty_graphics().images().len(), 1);
         feed(&mut erased, b"\x1b_Ga=d,d=I,i=42,q=2\x1b\\");
         assert!(erased.kitty_graphics().is_empty());
+    }
+
+    /// Kitty animation (Ghostty 1.4 plays it): frames, compositions and
+    /// playback reach a new client whole, and an update sends only what the
+    /// client has not had, since a frame sent twice is two frames.
+    #[test]
+    fn kitty_animation_reaches_clients_once() {
+        let count = |s: &str, pat: &str| s.matches(pat).count();
+        let empty = Framebuffer::new(30, 8);
+        let mut a = empty.clone();
+        feed(
+            &mut a,
+            b"\x1b[2;1H\x1b_Ga=T,f=100,i=7,q=2,c=4,r=2,C=1;BASE\x1b\\\x1b_Ga=f,i=7,f=100,z=500,q=2;F2\x1b\\\x1b_Ga=f,i=7,f=100,z=500,q=2,m=1;F3a\x1b\\\x1b_Gm=0;F3b\x1b\\\x1b_Ga=a,i=7,s=3,v=1,q=2\x1b\\",
+        );
+        let img = &a.kitty_graphics().images()[0];
+        assert_eq!(img.frames.len(), 3, "two frames, the second in two chunks");
+        assert_eq!(img.controls.len(), 1);
+
+        // A new client: data, frames, playback, once each.
+        let full = Display::for_wire().new_frame(false, &empty, &a);
+        assert_eq!(count(&full, "BASE"), 1, "{full:?}");
+        assert_eq!(count(&full, "Ga=f,i=7"), 2, "{full:?}");
+        assert_eq!(count(&full, "Gm=0;F3b"), 1, "{full:?}");
+        assert!(
+            full.find("BASE") < full.find("F2") && full.find("F3b") < full.find("s=3"),
+            "{full:?}"
+        );
+        let mut fresh = empty.clone();
+        feed(&mut fresh, full.as_bytes());
+        assert_eq!(fresh.kitty_graphics(), a.kitty_graphics());
+
+        // Another frame: only it.
+        let mut b = a.clone();
+        feed(&mut b, b"\x1b_Ga=f,i=7,f=100,z=500,q=2;F4\x1b\\");
+        let diff = Display::for_wire().new_frame(true, &a, &b);
+        assert_eq!(count(&diff, "Ga=f"), 1, "{diff:?}");
+        assert!(
+            diff.contains("F4") && !diff.contains("BASE") && !diff.contains("F2"),
+            "{diff:?}"
+        );
+        assert!(
+            !diff.contains("d=i") && !diff.contains("d=I") && !diff.contains("d=A"),
+            "{diff:?}"
+        );
+        let mut replay = a.clone();
+        feed(&mut replay, diff.as_bytes());
+        assert_eq!(replay.kitty_graphics(), b.kitty_graphics());
+
+        // A TUI's redraw (delete placements, place again): no frame again.
+        let mut c = b.clone();
+        feed(
+            &mut c,
+            b"\x1b_Ga=d,d=a,q=2\x1b\\\x1b[3;1H\x1b_Ga=p,i=7,c=4,r=2,C=1,q=2\x1b\\",
+        );
+        assert_eq!(c.kitty_graphics().images()[0].frames.len(), 4, "kept");
+        let diff = Display::for_wire().new_frame(true, &b, &c);
+        assert!(!diff.contains("Ga=f") && !diff.contains("BASE"), "{diff:?}");
+        assert!(
+            diff.contains("Ga=d,d=i,i=7") && diff.contains("Ga=p,i=7"),
+            "{diff:?}"
+        );
+
+        // Stepping it by hand: one command kept, only the step sent.
+        let mut d = c.clone();
+        for n in 1..=20 {
+            feed(&mut d, format!("\x1b_Ga=a,i=7,c={n},q=2\x1b\\").as_bytes());
+        }
+        assert_eq!(
+            d.kitty_graphics().images()[0].controls.len(),
+            2,
+            "play state and current frame"
+        );
+        let diff = Display::for_wire().new_frame(true, &c, &d);
+        assert_eq!(count(&diff, "Ga=a"), 1, "{diff:?}");
+        assert!(diff.contains("c=20") && !diff.contains("Ga=p"), "{diff:?}");
+
+        // Frames of an image not here are not kept; freeing it frees them.
+        let mut e = d.clone();
+        feed(
+            &mut e,
+            b"\x1b_Ga=f,i=99,f=100;X\x1b\\\x1b_Ga=d,d=I,i=7,q=2\x1b\\",
+        );
+        assert!(e.kitty_graphics().is_empty());
     }
 
     #[test]

@@ -42,9 +42,49 @@ pub struct KittyImage {
     /// Shown on screen. Lowercase deletes (`a=d,d=a`, `a=d,d=i`) remove the
     /// placements but keep the data, which a later `a=p,i=N` shows again.
     pub placed: bool,
+    /// Its animation's frames (`a=f`, with their continuation chunks) and
+    /// compositions (`a=c`), in order. Only ever appended to: a client is sent
+    /// the ones it has not had, since a frame sent twice is two frames.
+    pub frames: Vec<Arc<str>>,
+    /// Its playback commands (`a=a`), the latest of each kind
+    /// (`animation_control_kind`).
+    pub controls: Vec<Arc<str>>,
+}
+
+/// Most animation frames and compositions kept per image.
+const MAX_FRAME_CHUNKS: usize = 4096;
+
+/// What a playback command (`a=a`) sets, to keep only the latest of each kind:
+/// its keys other than the action, image and quiet ones, and the frame `r` it is
+/// about (a frame's gap is per frame). A client stepping an animation itself
+/// (`a=a,c=N` every tick) then keeps one command, not one per tick.
+fn animation_control_kind(payload: &str) -> String {
+    let body = payload.strip_prefix('G').unwrap_or(payload);
+    let header = body.split(';').next().unwrap_or(body);
+    let mut keys: Vec<&str> = Vec::new();
+    let mut frame = "";
+    for pair in header.split(',') {
+        let (key, val) = pair.split_once('=').unwrap_or((pair, ""));
+        match key {
+            "a" | "i" | "I" | "q" | "p" => {}
+            "r" => {
+                frame = val;
+                keys.push(key);
+            }
+            _ => keys.push(key),
+        }
+    }
+    keys.sort_unstable();
+    format!("{}/{frame}", keys.join(","))
 }
 
 impl KittyImage {
+    /// The chunks that carry its data (before the placements).
+    #[must_use]
+    pub fn data_chunks(&self) -> &[Arc<str>] {
+        &self.chunks[..self.data_chunks.min(self.chunks.len())]
+    }
+
     /// The chunks that only place it (after the data).
     #[must_use]
     pub fn placement_chunks(&self) -> &[Arc<str>] {
@@ -105,6 +145,8 @@ pub struct KittyGraphicsState {
     next_anon_key: u64,
     next_revision: u64,
     next_data_id: u64,
+    /// A frame (`a=f`) arriving in chunks: its image's key, chunks, bytes.
+    frame_in_progress: Option<(u64, Vec<Arc<str>>, usize)>,
 }
 
 impl PartialEq for KittyGraphicsState {
@@ -113,6 +155,8 @@ impl PartialEq for KittyGraphicsState {
             && self.images.iter().zip(&other.images).all(|(a, b)| {
                 a.key == b.key
                     && a.placed == b.placed
+                    && a.frames.len() == b.frames.len()
+                    && a.controls == b.controls
                     && a.row == b.row
                     && a.col == b.col
                     && a.chunks.len() == b.chunks.len()
@@ -285,6 +329,7 @@ impl KittyGraphicsState {
         self.images.clear();
         self.total_bytes = 0;
         self.in_progress = None;
+        self.frame_in_progress = None;
     }
 
     /// Remove images whose anchor row falls within `start..=end`.
@@ -412,8 +457,19 @@ impl KittyGraphicsState {
             return None;
         }
 
-        // Continuation chunk (`m=1` or `m=0` with no `a=` and no `i=`).
+        // Continuation chunk (`m=1` or `m=0` with no `a=` and no `i=`): of a
+        // frame being sent, else of an upload.
         if ctrl.has_more_key && ctrl.action.is_none() && ctrl.image_id.is_none() {
+            if let Some((key, mut chunks, bytes)) = self.frame_in_progress.take() {
+                chunks.push(Arc::from(payload));
+                let bytes = bytes.saturating_add(payload.len());
+                if ctrl.more {
+                    self.frame_in_progress = Some((key, chunks, bytes));
+                } else {
+                    self.add_frames(key, chunks, bytes);
+                }
+                return None;
+            }
             if let Some(mut pending) = self.in_progress.take() {
                 if pending.bytes.saturating_add(payload.len()) > MAX_TOTAL_BYTES {
                     return None;
@@ -468,6 +524,24 @@ impl KittyGraphicsState {
             return None;
         }
 
+        // Animation (`a=f` frames, `a=c` compositions, `a=a` playback) of an
+        // image already here: kept with it, so a redraw or a new client gets the
+        // whole animation. Of an image not here: nothing to keep.
+        if matches!(ctrl.action, Some("f" | "a" | "c")) {
+            let key = ctrl.image_id.map(u64::from)?;
+            if !self.images.iter().any(|img| img.key == key) {
+                return None;
+            }
+            match ctrl.action {
+                Some("f") if ctrl.more => {
+                    self.frame_in_progress = Some((key, vec![Arc::from(payload)], payload.len()));
+                }
+                Some("a") => self.set_control(key, payload),
+                _ => self.add_frames(key, vec![Arc::from(payload)], payload.len()),
+            }
+            return None;
+        }
+
         // Start of a new transmission/placement (`a=T`, `a=t`, or default).
         let png_dims =
             if ctrl.format == Some(100) && (ctrl.width_px.is_none() || ctrl.height_px.is_none()) {
@@ -510,6 +584,8 @@ impl KittyGraphicsState {
             data_id: 0,
             // `a=t` (and the default action) only transmits.
             placed: ctrl.action == Some("T"),
+            frames: Vec::new(),
+            controls: Vec::new(),
         };
         if ctrl.more {
             self.in_progress = Some(entry);
@@ -530,9 +606,57 @@ impl KittyGraphicsState {
         }
     }
 
+    /// Append one frame or composition (`chunks`, `bytes` long) to image
+    /// `key`'s animation; past the budgets it is not kept.
+    fn add_frames(&mut self, key: u64, chunks: Vec<Arc<str>>, bytes: usize) {
+        if self.total_bytes.saturating_add(bytes) > MAX_TOTAL_BYTES {
+            return;
+        }
+        let Some(img) = self.images.iter_mut().find(|img| img.key == key) else {
+            return;
+        };
+        if img.frames.len() + chunks.len() > MAX_FRAME_CHUNKS {
+            return;
+        }
+        img.frames.extend(chunks);
+        img.bytes = img.bytes.saturating_add(bytes);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+    }
+
+    /// A playback command for image `key`: it replaces the last of its kind.
+    fn set_control(&mut self, key: u64, payload: &str) {
+        let Some(img) = self.images.iter_mut().find(|img| img.key == key) else {
+            return;
+        };
+        let kind = animation_control_kind(payload);
+        let mut freed = 0usize;
+        img.controls.retain(|c| {
+            let same = animation_control_kind(c) == kind;
+            if same {
+                freed += c.len();
+            }
+            !same
+        });
+        img.bytes = img.bytes.saturating_sub(freed);
+        self.total_bytes = self.total_bytes.saturating_sub(freed);
+        if self.total_bytes.saturating_add(payload.len()) > MAX_TOTAL_BYTES {
+            return;
+        }
+        img.controls.push(Arc::from(payload));
+        img.bytes = img.bytes.saturating_add(payload.len());
+        self.total_bytes = self.total_bytes.saturating_add(payload.len());
+    }
+
     fn remove_by_key(&mut self, key: u64) {
         if self.in_progress.as_ref().is_some_and(|p| p.key == key) {
             self.in_progress = None;
+        }
+        if self
+            .frame_in_progress
+            .as_ref()
+            .is_some_and(|(k, _, _)| *k == key)
+        {
+            self.frame_in_progress = None;
         }
         if let Some(pos) = self.images.iter().position(|img| img.key == key)
             && let Some(removed) = self.images.remove(pos)
